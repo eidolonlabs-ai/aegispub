@@ -108,7 +108,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				},
 				"serverInfo": map[string]any{
 					"name":    "aegispub",
-					"version": "1.0.0",
+					"version": config.Version,
 				},
 			},
 		})

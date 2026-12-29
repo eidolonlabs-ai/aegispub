@@ -38,7 +38,7 @@ func main() {
 	case "migrate":
 		runMigrate(os.Args[2:])
 	case "version":
-		fmt.Println("aegispub 1.0.0")
+		fmt.Println("aegispub " + config.Version)
 	default:
 		fmt.Fprintf(os.Stderr, "usage: aegispub [serve | migrate gotosocial --source-dsn ... | version]\n")
 		os.Exit(2)

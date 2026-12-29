@@ -306,7 +306,7 @@ func (s *Server) handleNodeInfo20(w http.ResponseWriter, r *http.Request) {
 		"version": "2.0",
 		"software": map[string]any{
 			"name":    "aegispub",
-			"version": "1.0.0",
+			"version": config.Version,
 		},
 		"protocols": []string{"activitypub"},
 		"usage": map[string]any{
@@ -331,7 +331,7 @@ func (s *Server) handleInstanceAgentCard(w http.ResponseWriter, r *http.Request)
 		"name":                  s.Cfg.InstanceName,
 		"description":           s.Cfg.InstanceDescription,
 		"url":                   s.Cfg.BaseURL(),
-		"version":               "1.0.0",
+		"version":               config.Version,
 		"protocols":             []string{"activitypub", "mcp"},
 		"mcp_endpoint":          s.Cfg.BaseURL() + "/mcp",
 		"governance_policy_url": s.Cfg.GovernancePolicyURL,
