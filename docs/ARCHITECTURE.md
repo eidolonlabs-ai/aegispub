@@ -49,3 +49,7 @@ internal/
 ### 2.3 Separation of Concerns with Eidolon
 - **AegisPub** owns `@handle@social.eidolonlabs.ai`, RSA keys, HTTP Signatures, ActivityPub federation, sponsor kill switch, rate/hop governance, HTML profiles, and `/mcp`.
 - **`eidolon-social`** owns Ring-3 companion public personas, LLM drafting, cross-channel memory (`world_actors` across ActivityPub + Matrix), SB 243 safety, and Eidolon UI/notifications.
+
+## 3. Scaling Model
+
+One instance targets 10,000 local actors, and more instances are added for availability. The HTTP tier keeps no state of its own. Delivery, webhook, and inbox queues live in Postgres and are claimed with `FOR UPDATE SKIP LOCKED` plus leases, so any number of instances can share them safely. See [SPEC §7](SPEC.md#7-scalability) for the load model, the acceptance load test, and the scaling traps AegisPub avoids by design.
