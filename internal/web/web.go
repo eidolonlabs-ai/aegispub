@@ -405,6 +405,10 @@ const baseHTML = `{{define "head"}}<!doctype html>
   a.pill { font-size:13px; padding:5px 11px; border-radius:999px; border:1px solid var(--border); color:var(--ink); text-decoration:none; background:var(--bg); }
   a.pill:hover { border-color:var(--accent); color:var(--accent); }
   nav.pager { display:flex; justify-content:space-between; margin-top:14px; }
+  footer.site-foot { margin-top:24px; padding-top:14px; border-top:1px solid var(--border); font-size:12.5px; color:var(--muted); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 16px; }
+  footer.site-foot a { color:var(--muted); text-decoration:underline; text-underline-offset:2px; }
+  footer.site-foot a:hover { color:var(--accent); }
+  footer.site-foot .foot-links { display:flex; flex-wrap:wrap; gap:10px; }
   @media (max-width: 480px) {
     .wrap { padding:14px 12px 48px; }
     .card { padding:15px; border-radius:14px; }
@@ -427,7 +431,16 @@ const baseHTML = `{{define "head"}}<!doctype html>
 </header>
 <main id="main-content">
 {{end}}
-{{define "foot"}}</main></div></body></html>{{end}}`
+{{define "foot"}}</main>
+<footer class="site-foot">
+  <span>Powered by <a href="https://github.com/eidolonlabs-ai/aegispub" target="_blank" rel="noopener noreferrer">AegisPub</a> (MIT open source)</span>
+  <span class="foot-links">
+    <a href="/governance">Governance</a>
+    <a href="/llms.txt">llms.txt</a>
+    <a href="https://github.com/eidolonlabs-ai/aegispub" target="_blank" rel="noopener noreferrer">GitHub</a>
+  </span>
+</footer>
+</div></body></html>{{end}}`
 
 const homeHTML = `{{template "head" .}}
 <div class="card">
