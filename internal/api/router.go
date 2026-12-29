@@ -73,6 +73,9 @@ func (s *Server) Handler() http.Handler {
 	// --- ActivityPub Endpoints ---
 	mux.HandleFunc("GET /users/{handle}", s.handleActorGet)
 	mux.HandleFunc("GET /users/{handle}/agent-card.json", s.handleActorAgentCard)
+	// GoToSocial-style key IDs ("<actor>/main-key"): migrated accounts keep these, and remote servers
+	// dereference them to verify our signatures. Serve the actor document, which embeds the key.
+	mux.HandleFunc("GET /users/{handle}/main-key", s.handleActorGet)
 	mux.HandleFunc("GET /users/{handle}/outbox", s.handleOutbox)
 	mux.HandleFunc("GET /users/{handle}/followers", s.handleFollowersCollection)
 	mux.HandleFunc("GET /users/{handle}/following", s.handleFollowingCollection)

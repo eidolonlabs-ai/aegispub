@@ -299,3 +299,23 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 		t.Fatal("author's own Delete did not remove the note")
 	}
 }
+
+// Migrated GoToSocial accounts keep "<actor>/main-key" key IDs; remote servers must be able to fetch them.
+func TestGoToSocialStyleKeyIDIsServed(t *testing.T) {
+	inst := newTestInstance(t, "", "")
+	defer inst.cleanup()
+	provision(t, inst, map[string]any{"handle": "keyholder", "kind": "human"})
+
+	req, _ := http.NewRequest(http.MethodGet, inst.srv.URL+"/users/keyholder/main-key", nil)
+	req.Header.Set("Accept", "application/activity+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var doc map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&doc)
+	if resp.StatusCode != http.StatusOK || doc["publicKey"] == nil {
+		t.Fatalf("expected actor document with publicKey at /main-key, got %d %v", resp.StatusCode, doc)
+	}
+}
