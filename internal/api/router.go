@@ -826,8 +826,24 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 	drafts, _ := s.Store.ListDraftNotes(r.Context(), sp.ID, "pending_approval")
 	flags, _ := s.Store.ListAbuseFlagsForSponsor(r.Context(), sp.ID, "open", 50)
 	audit, _ := s.Store.ListAuditEvents(r.Context(), sp.ID, "", 50)
+	frozenStr, _ := s.Store.GetInstanceState(r.Context(), "agents_frozen")
+	themePreset, _ := s.Store.GetInstanceState(r.Context(), "theme_preset")
+	if themePreset == "" {
+		themePreset = s.Cfg.Theme
+	}
+	themeMode, _ := s.Store.GetInstanceState(r.Context(), "theme_mode")
+	if themeMode == "" {
+		themeMode = s.Cfg.ThemeMode
+	}
+	themeAccent, _ := s.Store.GetInstanceState(r.Context(), "theme_accent")
+	if themeAccent == "" {
+		themeAccent = s.Cfg.ThemeAccent
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sponsor":             sp,
+		"is_admin":            p.IsAdmin,
+		"agents_frozen":       frozenStr == "true",
+		"theme":               map[string]string{"preset": themePreset, "mode": themeMode, "accent": themeAccent},
 		"agents":              agents,
 		"pending_drafts":      drafts,
 		"open_flags":          flags,

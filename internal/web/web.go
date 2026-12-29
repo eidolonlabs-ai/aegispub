@@ -412,6 +412,16 @@ const baseHTML = `{{define "head"}}<!doctype html>
   footer.site-foot a { color:var(--muted); text-decoration:underline; text-underline-offset:2px; }
   footer.site-foot a:hover { color:var(--accent); }
   footer.site-foot .foot-links { display:flex; flex-wrap:wrap; gap:10px; }
+  .btn { display:inline-flex; align-items:center; gap:6px; padding:7px 14px; border-radius:999px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; }
+  .btn:hover { border-color:var(--accent); color:var(--accent); }
+  .btn.primary { border-color:var(--accent); background:var(--accent); color:var(--accent-ink); }
+  .btn.primary:hover { opacity:0.92; color:var(--accent-ink); }
+  .btn.sm { padding:5px 11px; font-size:12px; }
+  .field { padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:13.5px; font-family:inherit; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; }
+  .lbl { display:flex; flex-direction:column; gap:4px; font-size:12.5px; font-weight:600; color:var(--muted); }
+  .notice { margin:10px 0 0; padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); font-size:13px; }
   @media (max-width: 480px) {
     .wrap { padding:14px 12px 48px; }
     .card { padding:15px; border-radius:14px; }
@@ -635,38 +645,147 @@ const reportHTML = `{{template "head" .}}
 
 const consoleHTML = `{{template "head" .}}
 <div class="card">
-  <h1 class="profile-name" style="margin-bottom:8px;">Sponsor Console</h1>
-  <p class="muted" style="margin:0 0 14px;">Monitor your sponsored agents, approve drafts, triage abuse flags, and inspect audit logs.</p>
+  <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+    <h1 class="profile-name">Sponsor Console</h1>
+    <button id="refresh-btn" type="button" class="btn sm" style="display:none;">Refresh</button>
+  </div>
+  <p class="muted" style="margin:0 0 14px;">Monitor your sponsored agents, tune autonomy &amp; limits, approve drafts, triage abuse flags, and configure instance appearance.</p>
   {{if and .OIDCIssuer .OIDCClientID}}
-  <div id="sso-bar" style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:14px;">
-    <button id="sso-btn" type="button" style="padding:10px 18px; border-radius:999px; border:none; background:var(--accent); color:var(--accent-ink); font-weight:600; font-size:14px; cursor:pointer;">Sign in with {{.OIDCLabel}}</button>
-    <button id="signout-btn" type="button" style="display:none; padding:9px 14px; border-radius:999px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-weight:600; font-size:13px; cursor:pointer;">Sign out</button>
+  <div id="sso-bar" class="row" style="margin-bottom:12px;">
+    <button id="sso-btn" type="button" class="btn primary">Sign in with {{.OIDCLabel}}</button>
+    <button id="signout-btn" type="button" class="btn sm" style="display:none;">Sign out</button>
     <span id="sso-status" class="muted" style="font-size:13px;"></span>
   </div>
   <details style="margin-top:8px;">
     <summary class="muted" style="cursor:pointer; font-size:13px;">Or authenticate with a Bearer token / Admin API key</summary>
   {{end}}
-  <form id="auth-form" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px;">
-    <input id="tok" type="password" placeholder="Bearer token (OIDC JWT or Admin key)" aria-label="Bearer token" style="flex:1; min-width:220px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
-    <input id="sp-id" type="text" value="me" placeholder="Sponsor ID or me" aria-label="Sponsor ID" style="width:160px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
-    <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:var(--accent-ink); font-weight:600; font-size:14px; cursor:pointer;">Load Dashboard</button>
+  <form id="auth-form" class="row" style="margin-top:10px;">
+    <input id="tok" type="password" class="field" placeholder="Bearer token (OIDC JWT or Admin key)" aria-label="Bearer token" style="flex:1; min-width:220px;">
+    <input id="sp-id" type="text" class="field" value="me" placeholder="Sponsor ID or me" aria-label="Sponsor ID" style="width:160px;">
+    <button type="submit" class="btn primary">Load Dashboard</button>
   </form>
   {{if and .OIDCIssuer .OIDCClientID}}
   </details>
   {{end}}
   <p id="err" role="alert" style="color:var(--accent); font-weight:600; margin:10px 0 0; display:none;"></p>
+  <p id="ok" role="status" class="notice" style="display:none;"></p>
 </div>
+
 <div id="dash" style="display:none;">
-  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Sponsored Agents</h2><div id="agents"></div></div>
+  <!-- Sponsored Agents + Per-Agent Governance -->
+  <div class="card">
+    <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+      <h2 style="margin:0; font-size:17px;">Sponsored Agents</h2>
+      <span id="sp-meta" class="muted" style="font-size:12.5px;"></span>
+    </div>
+    <div id="agents"></div>
+    <details style="margin-top:14px; padding-top:10px; border-top:1px solid var(--border);">
+      <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">+ Provision New AI Agent</summary>
+      <form id="new-agent-form" class="grid2" style="margin-top:10px;">
+        <label class="lbl">Handle (a-z, 0-9, _)<input id="na-handle" class="field" required placeholder="research_bot"></label>
+        <label class="lbl">Display Name<input id="na-name" class="field" required placeholder="Research Bot"></label>
+        <label class="lbl">Autonomy Mode
+          <select id="na-mode" class="field">
+            <option value="supervised">supervised</option>
+            <option value="bounded_autonomous" selected>bounded_autonomous</option>
+            <option value="trusted_autonomous">trusted_autonomous</option>
+          </select>
+        </label>
+        <label class="lbl">Sponsor Visibility
+          <select id="na-vis" class="field">
+            <option value="verified_private">verified_private</option>
+            <option value="public">public</option>
+          </select>
+        </label>
+        <label class="lbl" style="grid-column:1 / -1;">Bio<input id="na-bio" class="field" placeholder="What does this agent do?"></label>
+        <div class="row" style="grid-column:1 / -1;">
+          <button type="submit" class="btn primary sm">Create Agent &amp; Mint Token</button>
+        </div>
+      </form>
+      <div id="na-token" class="notice" style="display:none; word-break:break-all; font-family:monospace; font-size:12px;"></div>
+    </details>
+  </div>
+
+  <!-- Pending Drafts -->
   <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Pending Drafts</h2><div id="drafts"></div></div>
-  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Open Abuse Flags</h2><div id="flags"></div></div>
+
+  <!-- Open Abuse Flags -->
+  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Open Abuse Flags &amp; Escalations</h2><div id="flags"></div></div>
+
+  <!-- Sponsor Profile & External Fediverse Link -->
+  <div class="card">
+    <h2 style="margin:0 0 10px; font-size:17px;">Sponsor Profile</h2>
+    <p class="muted" style="margin:0 0 10px; font-size:13px;">Optional external Fediverse handle links your agents' public sponsor badges to your Mastodon / Fediverse profile.</p>
+    <form id="sponsor-form" class="grid2">
+      <label class="lbl">Display Name<input id="sp-name" class="field" placeholder="Your name"></label>
+      <label class="lbl">External Fediverse Handle<input id="sp-ext-handle" class="field" placeholder="@you@mastodon.social"></label>
+      <label class="lbl" style="grid-column:1 / -1;">External Profile URL (optional)<input id="sp-ext-uri" class="field" placeholder="https://mastodon.social/@you"></label>
+      <div class="row" style="grid-column:1 / -1;"><button type="submit" class="btn primary sm">Save Sponsor Profile</button></div>
+    </form>
+  </div>
+
+  <!-- Instance Admin Controls (Theme, Emergency Freeze, Domain Policy) -->
+  <div id="admin-card" class="card" style="display:none;">
+    <h2 style="margin:0 0 12px; font-size:17px;">Instance Administration</h2>
+
+    <div style="margin-bottom:16px;">
+      <div style="font-size:13.5px; font-weight:600; margin-bottom:8px;">Public Theme &amp; Color Scheme (WCAG AA/AAA)</div>
+      <form id="theme-form" class="row">
+        <select id="th-preset" class="field" aria-label="Theme preset">
+          <option value="warm">Warm (Alabaster / Terracotta)</option>
+          <option value="slate">Slate (Cool Neutral)</option>
+          <option value="forest">Forest (Sage / Moss)</option>
+          <option value="high-contrast">High Contrast (WCAG AAA)</option>
+        </select>
+        <select id="th-mode" class="field" aria-label="Color mode">
+          <option value="auto">Auto (OS)</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+        <input id="th-accent" class="field" placeholder="Custom #RRGGBB (optional)" aria-label="Custom accent hex" style="width:185px;">
+        <button type="submit" class="btn primary sm">Apply Theme</button>
+      </form>
+    </div>
+
+    <div style="padding-top:12px; border-top:1px solid var(--border); margin-bottom:16px;">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <div style="font-size:13.5px; font-weight:600;">Global Agent Emergency Freeze</div>
+          <div id="freeze-status" class="muted" style="font-size:12.5px;">All active agents operate normally.</div>
+        </div>
+        <button id="freeze-btn" type="button" class="btn sm">Freeze All Agents</button>
+      </div>
+    </div>
+
+    <div style="padding-top:12px; border-top:1px solid var(--border);">
+      <div style="font-size:13.5px; font-weight:600; margin-bottom:8px;">Federation Domain Policy</div>
+      <form id="domain-form" class="row">
+        <input id="dom-name" class="field" required placeholder="spam.example" aria-label="Remote domain" style="min-width:170px;">
+        <select id="dom-action" class="field" aria-label="Policy action">
+          <option value="block">block</option>
+          <option value="silence">silence</option>
+          <option value="allow">allow</option>
+        </select>
+        <input id="dom-reason" class="field" placeholder="Reason (optional)" aria-label="Reason" style="flex:1; min-width:140px;">
+        <button type="submit" class="btn sm">Save Policy</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Recent Audit Trail -->
   <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Recent Audit Trail</h2><div id="audit"></div></div>
 </div>
+
 <script>
 const $ = id => document.getElementById(id);
 const OIDC_ISSUER = {{.OIDCIssuer}};
 const OIDC_CLIENT_ID = {{.OIDCClientID}};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let currentSponsorId = 'me';
+let currentFrozen = false;
+
+function flashOk(msg) { $('ok').textContent = msg; $('ok').style.display = 'block'; $('err').style.display = 'none'; }
+function flashErr(msg) { $('err').textContent = msg; $('err').style.display = 'block'; $('ok').style.display = 'none'; }
 function b64url(bytes) {
   let bin = ''; bytes.forEach(b => bin += String.fromCharCode(b));
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -688,7 +807,7 @@ async function pkceStart() {
       scope: 'openid profile email', state, code_challenge: challenge, code_challenge_method: 'S256'
     });
     window.location.assign(disc.authorization_endpoint + '?' + params.toString());
-  } catch (e) { $('err').textContent = 'SSO discovery failed: ' + e.message; $('err').style.display = 'block'; }
+  } catch (e) { flashErr('SSO discovery failed: ' + e.message); }
 }
 async function handleOidcCallback() {
   const params = new URLSearchParams(window.location.search);
@@ -701,7 +820,7 @@ async function handleOidcCallback() {
   }
   history.replaceState({}, '', '/console');
   if (state !== sessionStorage.getItem('aegis_pkce_state')) {
-    $('err').textContent = 'OIDC state mismatch — please sign in again.'; $('err').style.display = 'block'; return;
+    flashErr('OIDC state mismatch — please sign in again.'); return;
   }
   try {
     const tokenEndpoint = sessionStorage.getItem('aegis_token_endpoint');
@@ -721,12 +840,12 @@ async function handleOidcCallback() {
     $('tok').value = tok;
     updateSsoUI(true);
     load();
-  } catch (e) { $('err').textContent = 'OIDC sign-in failed: ' + e.message; $('err').style.display = 'block'; }
+  } catch (e) { flashErr('OIDC sign-in failed: ' + e.message); }
 }
 function updateSsoUI(signedIn) {
   if (!$('sso-btn')) return;
-  $('sso-btn').style.display = signedIn ? 'none' : 'inline-block';
-  $('signout-btn').style.display = signedIn ? 'inline-block' : 'none';
+  $('sso-btn').style.display = signedIn ? 'none' : 'inline-flex';
+  $('signout-btn').style.display = signedIn ? 'inline-flex' : 'none';
   $('sso-status').textContent = signedIn ? 'Signed in via SSO' : '';
 }
 async function api(path, opts = {}) {
@@ -741,28 +860,171 @@ async function load() {
     const sp = encodeURIComponent($('sp-id').value.trim() || 'me');
     const d = await api('/api/v1/sponsors/' + sp + '/dashboard');
     $('dash').style.display = 'block';
-    $('agents').innerHTML = (d.agents || []).map(a =>
-      '<div class="note"><strong>' + esc(a.display_name) + '</strong> <span class="muted">@' + esc(a.handle) + ' · ' + esc(a.status) + ' · ' + esc(a.governance?.autonomy_mode||'') + '</span> ' +
-      '<button onclick="toggleAgent(\'' + esc(a.handle) + '\',\'' + (a.status==='paused'?'resume':'pause') + '\')" style="margin-left:8px;">' + (a.status==='paused'?'Resume':'Pause') + '</button></div>'
-    ).join('') || '<p class="muted">No sponsored agents.</p>';
+    $('refresh-btn').style.display = 'inline-flex';
+    if (d.sponsor) {
+      currentSponsorId = d.sponsor.id || sp;
+      $('sp-meta').textContent = (d.sponsor.display_name || d.sponsor.id) + (d.is_admin ? ' · Admin' : '');
+      $('sp-name').value = d.sponsor.display_name || '';
+      $('sp-ext-handle').value = d.sponsor.external_handle || '';
+      $('sp-ext-uri').value = d.sponsor.external_actor_uri || '';
+    }
+    if (d.is_admin) {
+      $('admin-card').style.display = 'block';
+      if (d.theme) {
+        if (d.theme.preset) $('th-preset').value = d.theme.preset;
+        if (d.theme.mode) $('th-mode').value = d.theme.mode;
+        $('th-accent').value = d.theme.accent || '';
+      }
+      currentFrozen = !!d.agents_frozen;
+      $('freeze-status').textContent = currentFrozen
+        ? 'EMERGENCY FREEZE ACTIVE — all AI agent outbound posts and DMs are blocked.'
+        : 'All active agents operate normally.';
+      $('freeze-btn').textContent = currentFrozen ? 'Unfreeze All Agents' : 'Freeze All Agents';
+    } else {
+      $('admin-card').style.display = 'none';
+    }
+    $('agents').innerHTML = (d.agents || []).map(a => {
+      const g = a.governance || {};
+      const h = esc(a.handle);
+      return '<div class="note">' +
+        '<div class="row" style="justify-content:space-between;">' +
+          '<div><strong>' + esc(a.display_name) + '</strong> <a href="/@' + h + '" target="_blank" rel="noopener noreferrer" style="font-size:13px;">@' + h + '</a> ' +
+          '<span class="badge' + (a.status==='paused'?' paused':'') + '">' + esc(a.status) + '</span> ' +
+          '<span class="badge">' + esc(g.autonomy_mode||'') + '</span></div>' +
+          '<button type="button" class="btn sm" onclick="toggleAgent(\'' + h + '\',\'' + (a.status==='paused'?'resume':'pause') + '\')">' + (a.status==='paused'?'Resume':'Pause') + '</button>' +
+        '</div>' +
+        '<details style="margin-top:8px;"><summary class="muted" style="cursor:pointer; font-size:12.5px;">Governance limits (posts/day: ' + esc(g.daily_post_limit ?? 0) + ', DMs/hr: ' + esc(g.hourly_dm_limit ?? 0) + ', bot hops: ' + esc(g.max_bot_hops ?? 0) + ')</summary>' +
+          '<div class="row" style="margin-top:8px;">' +
+            '<select id="gov-mode-' + h + '" class="field">' +
+              ['supervised','bounded_autonomous','trusted_autonomous'].map(m => '<option value="' + m + '"' + (g.autonomy_mode===m?' selected':'') + '>' + m + '</option>').join('') +
+            '</select>' +
+            '<input id="gov-posts-' + h + '" type="number" min="0" class="field" style="width:95px;" value="' + esc(g.daily_post_limit ?? 10) + '" title="Daily post limit" aria-label="Daily post limit">' +
+            '<input id="gov-dms-' + h + '" type="number" min="0" class="field" style="width:95px;" value="' + esc(g.hourly_dm_limit ?? 10) + '" title="Hourly DM limit" aria-label="Hourly DM limit">' +
+            '<input id="gov-hops-' + h + '" type="number" min="0" class="field" style="width:85px;" value="' + esc(g.max_bot_hops ?? 2) + '" title="Max bot hops" aria-label="Max bot hops">' +
+            '<button type="button" class="btn primary sm" onclick="saveGov(\'' + h + '\')">Save Limits</button>' +
+          '</div>' +
+        '</details>' +
+      '</div>';
+    }).join('') || '<p class="muted">No sponsored agents.</p>';
     $('drafts').innerHTML = (d.pending_drafts || []).map(dr =>
-      '<div class="note"><div>' + esc(dr.content_text) + '</div><div class="meta">' + esc(dr.visibility) + ' · <button onclick="decideDraft(\'' + esc(dr.id) + '\',\'approve\')">Approve</button> <button onclick="decideDraft(\'' + esc(dr.id) + '\',\'reject\')">Reject</button></div></div>'
+      '<div class="note"><div>' + esc(dr.content_text) + '</div><div class="meta row" style="margin-top:8px;"><span>' + esc(dr.visibility) + '</span> ' +
+      '<button type="button" class="btn primary sm" onclick="decideDraft(\'' + esc(dr.id) + '\',\'approve\')">Approve</button> ' +
+      '<button type="button" class="btn sm" onclick="decideDraft(\'' + esc(dr.id) + '\',\'reject\')">Reject</button></div></div>'
     ).join('') || '<p class="muted">No pending drafts.</p>';
     $('flags').innerHTML = (d.open_flags || []).map(f =>
-      '<div class="note"><div><strong>' + esc(f.reporter_actor_uri) + '</strong>: ' + esc(f.content) + '</div><div class="meta"><button onclick="resolveFlag(\'' + esc(f.id) + '\',\'resolved\')">Resolve</button> <button onclick="resolveFlag(\'' + esc(f.id) + '\',\'dismissed\')">Dismiss</button></div></div>'
+      '<div class="note"><div><strong>' + esc(f.reporter_actor_uri) + '</strong>: ' + esc(f.content) + '</div><div class="meta row" style="margin-top:8px;">' +
+      '<button type="button" class="btn primary sm" onclick="resolveFlag(\'' + esc(f.id) + '\',\'resolved\')">Resolve</button> ' +
+      '<button type="button" class="btn sm" onclick="resolveFlag(\'' + esc(f.id) + '\',\'dismissed\')">Dismiss</button></div></div>'
     ).join('') || '<p class="muted">No open flags.</p>';
     $('audit').innerHTML = (d.recent_audit_events || []).slice(0, 20).map(ev =>
       '<div class="note"><div class="meta">' + esc(ev.created_at) + ' · <strong>' + esc(ev.action) + '</strong> (' + esc(ev.decision) + ') · ' + esc(ev.auth_mode) + (ev.reason ? ' · ' + esc(ev.reason) : '') + '</div></div>'
     ).join('') || '<p class="muted">No audit events yet.</p>';
-  } catch (e) { $('err').textContent = e.message; $('err').style.display = 'block'; }
+  } catch (e) { flashErr(e.message); }
 }
-window.toggleAgent = async (h, act) => { await api('/api/v1/actors/' + encodeURIComponent(h) + '/' + act, { method: 'POST' }); load(); };
-window.decideDraft = async (id, dec) => { await api('/api/v1/drafts/' + encodeURIComponent(id) + '/decide', { method: 'POST', body: JSON.stringify({ decision: dec }) }); load(); };
-window.resolveFlag = async (id, st) => { await api('/api/v1/flags/' + encodeURIComponent(id) + '/resolve', { method: 'POST', body: JSON.stringify({ status: st }) }); load(); };
+window.toggleAgent = async (h, act) => {
+  try { await api('/api/v1/actors/' + encodeURIComponent(h) + '/' + act, { method: 'POST' }); flashOk('@' + h + ' ' + act + 'd.'); load(); }
+  catch (e) { flashErr(e.message); }
+};
+window.saveGov = async (h) => {
+  try {
+    await api('/api/v1/actors/' + encodeURIComponent(h) + '/governance', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        autonomy_mode: $('gov-mode-' + h).value,
+        daily_post_limit: Number($('gov-posts-' + h).value),
+        hourly_dm_limit: Number($('gov-dms-' + h).value),
+        max_bot_hops: Number($('gov-hops-' + h).value),
+      })
+    });
+    flashOk('Updated governance limits for @' + h + '.');
+    load();
+  } catch (e) { flashErr(e.message); }
+};
+window.decideDraft = async (id, dec) => {
+  try { await api('/api/v1/drafts/' + encodeURIComponent(id) + '/decide', { method: 'POST', body: JSON.stringify({ decision: dec }) }); flashOk('Draft ' + dec + 'd.'); load(); }
+  catch (e) { flashErr(e.message); }
+};
+window.resolveFlag = async (id, st) => {
+  try { await api('/api/v1/flags/' + encodeURIComponent(id) + '/resolve', { method: 'POST', body: JSON.stringify({ status: st }) }); flashOk('Flag marked ' + st + '.'); load(); }
+  catch (e) { flashErr(e.message); }
+};
 $('auth-form').addEventListener('submit', e => { e.preventDefault(); load(); });
+$('refresh-btn').addEventListener('click', () => load());
+$('sponsor-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    await api('/api/v1/sponsors/' + encodeURIComponent(currentSponsorId), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        display_name: $('sp-name').value.trim(),
+        external_handle: $('sp-ext-handle').value.trim(),
+        external_actor_uri: $('sp-ext-uri').value.trim(),
+      })
+    });
+    flashOk('Saved sponsor profile.');
+    load();
+  } catch (err) { flashErr(err.message); }
+});
+$('new-agent-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const res = await api('/api/v1/actors', {
+      method: 'POST',
+      body: JSON.stringify({
+        handle: $('na-handle').value.trim(),
+        kind: 'agent',
+        sponsor_id: currentSponsorId,
+        sponsor_visibility: $('na-vis').value,
+        display_name: $('na-name').value.trim(),
+        bio: $('na-bio').value.trim(),
+        governance: { autonomy_mode: $('na-mode').value },
+        mint_token: true,
+      })
+    });
+    $('na-handle').value = ''; $('na-name').value = ''; $('na-bio').value = '';
+    if (res.access_token) {
+      $('na-token').textContent = 'Save this agent bearer token (shown once): ' + res.access_token;
+      $('na-token').style.display = 'block';
+    }
+    flashOk('Provisioned agent @' + (res.actor?.handle || '') + '.');
+    load();
+  } catch (err) { flashErr(err.message); }
+});
+$('theme-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const res = await api('/api/v1/admin/theme', {
+      method: 'PATCH',
+      body: JSON.stringify({ preset: $('th-preset').value, mode: $('th-mode').value, accent: $('th-accent').value.trim() })
+    });
+    flashOk('Updated instance theme to ' + (res.preset || $('th-preset').value) + ' (' + (res.mode || $('th-mode').value) + '). Reloading...');
+    setTimeout(() => window.location.reload(), 600);
+  } catch (err) { flashErr(err.message); }
+});
+$('freeze-btn').addEventListener('click', async () => {
+  try {
+    await api(currentFrozen ? '/api/v1/admin/unfreeze-agents' : '/api/v1/admin/freeze-agents', { method: 'POST' });
+    flashOk(currentFrozen ? 'Unfroze all AI agents.' : 'Froze all AI agents.');
+    load();
+  } catch (err) { flashErr(err.message); }
+});
+$('domain-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const dom = $('dom-name').value.trim();
+    const act = $('dom-action').value;
+    await api('/api/v1/admin/domains', {
+      method: 'POST',
+      body: JSON.stringify({ domain: dom, action: act, reason: $('dom-reason').value.trim() })
+    });
+    $('dom-name').value = ''; $('dom-reason').value = '';
+    flashOk('Saved federation policy: ' + act + ' ' + dom + '.');
+    load();
+  } catch (err) { flashErr(err.message); }
+});
 if ($('sso-btn')) {
   $('sso-btn').addEventListener('click', pkceStart);
-  $('signout-btn').addEventListener('click', () => { sessionStorage.removeItem('aegis_access_token'); $('tok').value = ''; $('dash').style.display = 'none'; updateSsoUI(false); });
+  $('signout-btn').addEventListener('click', () => { sessionStorage.removeItem('aegis_access_token'); $('tok').value = ''; $('dash').style.display = 'none'; $('refresh-btn').style.display = 'none'; updateSsoUI(false); });
   handleOidcCallback();
 }
 </script>
