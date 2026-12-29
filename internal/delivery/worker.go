@@ -12,6 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
@@ -122,7 +127,28 @@ func (w *Worker) privateKey(ctx context.Context, actorID string) (string, *rsa.P
 	return actor.PublicKeyURI, key, nil
 }
 
-func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
+func (w *Worker) tracer() trace.Tracer {
+	if w.Telemetry != nil && w.Telemetry.Tracer != nil {
+		return w.Telemetry.Tracer
+	}
+	return otel.Tracer("aegispub")
+}
+
+func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) (retErr error) {
+	ctx, span := w.tracer().Start(ctx, "aegispub.delivery", trace.WithAttributes(
+		attribute.String("aegis.job_id", job.ID),
+		attribute.String("aegis.actor_id", job.LocalActorID),
+		attribute.String("aegis.target_inbox", job.TargetInbox),
+		attribute.Int("aegis.attempt", job.Attempt),
+	))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
+
 	keyID, privKey, err := w.privateKey(ctx, job.LocalActorID)
 	if err != nil {
 		return jobs.Permanent(err)

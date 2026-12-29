@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/auth"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
@@ -160,6 +162,26 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 	})
 	if decision == "denied" && e.Telemetry != nil && e.Telemetry.Metrics != nil {
 		e.Telemetry.Metrics.GovernanceDenials.Add(ctx, 1)
+	}
+	if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
+		attrs := []attribute.KeyValue{
+			attribute.String("aegis.action", action),
+			attribute.String("aegis.decision", decision),
+			attribute.String("aegis.auth_mode", string(mode)),
+			attribute.String("aegis.target_type", targetType),
+			attribute.String("aegis.target_id", targetID),
+		}
+		if sponsorID != "" {
+			attrs = append(attrs, attribute.String("aegis.sponsor_id", sponsorID))
+		}
+		if actingActorID != "" {
+			attrs = append(attrs, attribute.String("aegis.acting_actor_id", actingActorID))
+		}
+		if reason != "" {
+			attrs = append(attrs, attribute.String("aegis.reason", reason))
+		}
+		span.SetAttributes(attrs...)
+		span.AddEvent("aegis.audit", trace.WithAttributes(attrs...))
 	}
 }
 

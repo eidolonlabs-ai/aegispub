@@ -17,6 +17,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/microcosm-cc/bluemonday"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/auth"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
@@ -123,7 +127,27 @@ func (s *Service) RunInboxLoop(ctx context.Context) { s.inboxPool.Run(ctx) }
 // ProcessInboxBatch synchronously processes every queued inbound activity (tests and one-shot tools).
 func (s *Service) ProcessInboxBatch(ctx context.Context) (int, error) { return s.inboxPool.Drain(ctx) }
 
-func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) error {
+func (s *Service) tracer() trace.Tracer {
+	if s.Telemetry != nil && s.Telemetry.Tracer != nil {
+		return s.Telemetry.Tracer
+	}
+	return otel.Tracer("aegispub")
+}
+
+func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) (retErr error) {
+	ctx, span := s.tracer().Start(ctx, "aegispub.inbox.process", trace.WithAttributes(
+		attribute.String("aegis.item_id", it.ID),
+		attribute.String("aegis.remote_actor_uri", it.RemoteActorURI),
+		attribute.String("aegis.target_handle", it.TargetHandle),
+	))
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
+
 	remote, err := s.Store.GetRemoteActorByURI(ctx, it.RemoteActorURI)
 	if err != nil {
 		return jobs.Permanent(fmt.Errorf("remote actor %s not cached: %w", it.RemoteActorURI, err))
@@ -132,7 +156,11 @@ func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) err
 	if err := json.Unmarshal([]byte(it.ActivityJSON), &activity); err != nil {
 		return jobs.Permanent(err)
 	}
-	switch actType, _ := activity["type"].(string); actType {
+	actType, _ := activity["type"].(string)
+	if actType != "" {
+		span.SetAttributes(attribute.String("aegis.activity_type", actType))
+	}
+	switch actType {
 	case "Follow":
 		s.handleInboundFollow(ctx, remote, activity, it.TargetHandle)
 	case "Undo":

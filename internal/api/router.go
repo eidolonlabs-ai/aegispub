@@ -159,7 +159,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/admin/theme", s.handleUpdateTheme)
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
-	return otelhttp.NewHandler(withRequestID(withAccessLog(s.withPublicRateLimit(mux))), "aegispub.http")
+	return otelhttp.NewHandler(
+		withRequestID(withAccessLog(s.withPublicRateLimit(mux))),
+		"aegispub.http",
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			return r.URL.Path != "/healthz" && r.URL.Path != "/readyz"
+		}),
+	)
 }
 
 // withPublicRateLimit limits unauthenticated requests per client IP. Inboxes have their own
