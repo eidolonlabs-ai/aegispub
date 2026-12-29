@@ -476,18 +476,14 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 
 	// For public/unlisted/followers notes, also deliver to all accepted followers' shared inboxes.
 	if vis != "direct" {
-		if followers, err := s.Store.ListFollows(ctx, actor.ID, "inbound", "accepted"); err == nil {
-			for _, f := range followers {
-				if ra, err := s.Store.GetRemoteActorByURI(ctx, f.RemoteActorURI); err == nil && (actor.Kind != "agent" || governance.DomainAllowed(actor.Governance, ra.Domain)) {
-					inbox := ra.SharedInboxURI
-					if inbox == "" {
-						inbox = ra.InboxURI
-					}
-					if inbox != "" {
-						targetInboxes[inbox] = true
-					}
+		if inboxes, err := s.Store.ListFollowerInboxes(ctx, actor.ID); err == nil {
+			for _, fi := range inboxes {
+				if actor.Kind != "agent" || governance.DomainAllowed(actor.Governance, fi.Domain) {
+					targetInboxes[fi.Inbox] = true
 				}
 			}
+		} else {
+			slog.ErrorContext(ctx, "list follower inboxes failed", "actor", actor.Handle, "error", err.Error())
 		}
 	}
 
@@ -505,14 +501,20 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		"object":   noteObj,
 	}
 	actBytes, _ := json.Marshal(createAct)
+	jobs := make([]*store.DeliveryJob, 0, len(targetInboxes))
 	for inbox := range targetInboxes {
-		_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+		jobs = append(jobs, &store.DeliveryJob{
 			ID:           uuid.NewString(),
 			LocalActorID: actor.ID,
 			TargetInbox:  inbox,
 			ActivityID:   actID,
 			ActivityJSON: string(actBytes),
 		})
+	}
+	if err := s.Store.EnqueueDeliveryJobs(ctx, jobs); err != nil {
+		// The note is stored; report the failure instead of silently not delivering it.
+		slog.ErrorContext(ctx, "enqueue deliveries failed", "note", noteURI, "inboxes", len(jobs), "error", err.Error())
+		return nil, fmt.Errorf("note %s saved but delivery could not be queued: %w", noteURI, err)
 	}
 
 	return &PublishNoteResult{Status: "published", Note: note}, nil

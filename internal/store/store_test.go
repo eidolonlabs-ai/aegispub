@@ -2,6 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +24,7 @@ func seedActor(t *testing.T, s *Store, id string) {
 
 func TestClaimIsExclusiveAndLeasesExpire(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, ":memory:")
+	s, err := openTestStore(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +92,7 @@ func TestClaimIsExclusiveAndLeasesExpire(t *testing.T) {
 
 func TestPruneAndMigrationsIdempotent(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, ":memory:")
+	s, err := openTestStore(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,4 +110,30 @@ func TestPruneAndMigrationsIdempotent(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("prune removed %d rows (err %v), want 1", n, err)
 	}
+}
+
+func openTestStore(ctx context.Context, t *testing.T) (*Store, error) {
+	admin := os.Getenv("AEGIS_TEST_POSTGRES_URL")
+	if admin == "" {
+		return Open(ctx, ":memory:")
+	}
+	name := fmt.Sprintf("aegis_store_test_%d", time.Now().UnixNano())
+	adminDB, err := sql.Open("pgx", admin)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := adminDB.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
+		return nil, err
+	}
+	u, _ := url.Parse(admin)
+	u.Path = "/" + name
+	s, err := Open(ctx, u.String())
+	t.Cleanup(func() {
+		if s != nil {
+			_ = s.Close()
+		}
+		_, _ = adminDB.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
+		_ = adminDB.Close()
+	})
+	return s, err
 }

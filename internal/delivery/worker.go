@@ -30,7 +30,14 @@ type Worker struct {
 	Client    *http.Client
 
 	pool *jobs.Pool[*store.DeliveryJob]
-	keys sync.Map // actorID -> *rsa.PrivateKey
+	keys sync.Map // actorID -> signingIdentity
+}
+
+// signingIdentity caches an actor's key ID and parsed private key (refreshed every 5 minutes).
+type signingIdentity struct {
+	keyID   string
+	key     *rsa.PrivateKey
+	fetched time.Time
 }
 
 // NewWorker creates an outbound ActivityPub delivery worker backed by an SSRF-safe HTTP client.
@@ -93,28 +100,30 @@ func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
 	_ = w.Store.FailDeliveryJob(ctx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
 }
 
-func (w *Worker) privateKey(ctx context.Context, actorID string) (*store.Actor, *rsa.PrivateKey, error) {
+func (w *Worker) privateKey(ctx context.Context, actorID string) (string, *rsa.PrivateKey, error) {
+	if v, ok := w.keys.Load(actorID); ok {
+		if id := v.(signingIdentity); time.Since(id.fetched) < 5*time.Minute {
+			return id.keyID, id.key, nil
+		}
+	}
 	actor, err := w.Store.GetActorByID(ctx, actorID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("load local actor: %w", err)
-	}
-	if k, ok := w.keys.Load(actorID); ok {
-		return actor, k.(*rsa.PrivateKey), nil
+		return "", nil, fmt.Errorf("load local actor: %w", err)
 	}
 	privPEM, err := w.Sealer.Open(actor.RSAPrivateKeyEnc, actor.ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unseal actor private key: %w", err)
+		return "", nil, fmt.Errorf("unseal actor private key: %w", err)
 	}
 	key, err := crypto.ParseRSAPrivateKey(string(privPEM))
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse actor private key: %w", err)
+		return "", nil, fmt.Errorf("parse actor private key: %w", err)
 	}
-	w.keys.Store(actorID, key)
-	return actor, key, nil
+	w.keys.Store(actorID, signingIdentity{keyID: actor.PublicKeyURI, key: key, fetched: time.Now()})
+	return actor.PublicKeyURI, key, nil
 }
 
 func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
-	actor, privKey, err := w.privateKey(ctx, job.LocalActorID)
+	keyID, privKey, err := w.privateKey(ctx, job.LocalActorID)
 	if err != nil {
 		return jobs.Permanent(err)
 	}
@@ -128,7 +137,7 @@ func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
 	req.Header.Set("Accept", "application/activity+json, application/ld+json")
 	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", w.Cfg.BaseURL()))
 
-	if err := crypto.SignRequest(req, body, actor.PublicKeyURI, privKey, time.Now().UTC()); err != nil {
+	if err := crypto.SignRequest(req, body, keyID, privKey, time.Now().UTC()); err != nil {
 		return jobs.Permanent(err)
 	}
 

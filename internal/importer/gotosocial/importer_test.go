@@ -15,7 +15,7 @@ import (
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
-	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 )
 
 // fixtureSchema mirrors the columns the importer reads from the production GoToSocial schema
@@ -81,7 +81,7 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		"https://mastodon.social/users/GlassReef/inbox", "https://mastodon.social/inbox", nil, nil)
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F1', 'https://mastodon.social/follows/1', 'R1', 'G1')`)
 
-	dst, err := store.Open(ctx, ":memory:")
+	dst, err := storetest.Open(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}

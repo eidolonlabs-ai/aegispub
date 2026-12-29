@@ -238,3 +238,61 @@ func (s *Store) CountDirectMentionsSince(ctx context.Context, localActorID, hand
 		localActorID, `%"`+escaped+`"%`, since).Scan(&n)
 	return n, err
 }
+
+// EnqueueDeliveryJobs inserts many delivery jobs in one transaction (fan-out of a single post).
+func (s *Store) EnqueueDeliveryJobs(ctx context.Context, jobs []*DeliveryJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.PrepareContext(ctx, s.rebind(`INSERT INTO delivery_jobs (id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?, '', 'pending', ?, ?)`))
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().UTC()
+	for _, j := range jobs {
+		if j.MaxAttempts <= 0 {
+			j.MaxAttempts = 8
+		}
+		if _, err := stmt.ExecContext(ctx, j.ID, j.LocalActorID, j.TargetInbox, j.ActivityID, j.ActivityJSON, j.MaxAttempts, now, now, now); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// FollowerInbox is a deduplicated delivery target for an actor's accepted followers.
+type FollowerInbox struct {
+	Inbox  string
+	Domain string
+}
+
+// ListFollowerInboxes returns distinct follower inboxes (shared inbox preferred) in one query.
+func (s *Store) ListFollowerInboxes(ctx context.Context, localActorID string) ([]FollowerInbox, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT DISTINCT
+			CASE WHEN ra.shared_inbox_uri <> '' THEN ra.shared_inbox_uri ELSE ra.inbox_uri END, ra.domain
+		FROM follows f JOIN remote_actors ra ON ra.uri = f.remote_actor_uri
+		WHERE f.local_actor_id = ? AND f.direction = 'inbound' AND f.state = 'accepted'`), localActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FollowerInbox
+	for rows.Next() {
+		var fi FollowerInbox
+		if err := rows.Scan(&fi.Inbox, &fi.Domain); err != nil {
+			return nil, err
+		}
+		if fi.Inbox != "" {
+			out = append(out, fi)
+		}
+	}
+	return out, rows.Err()
+}

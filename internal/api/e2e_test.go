@@ -20,6 +20,7 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
 	"github.com/eidolonlabs-ai/aegispub/internal/mcp"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 	"github.com/eidolonlabs-ai/aegispub/internal/web"
 	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
 )
@@ -51,7 +52,7 @@ func newTestInstanceWith(t *testing.T, opts testOpts) *testInstance {
 	webhookURL, webhookSecret := opts.webhookURL, opts.webhookSecret
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, ":memory:")
+	st, err := storetest.Open(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}

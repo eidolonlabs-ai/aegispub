@@ -115,6 +115,18 @@ Every request to `/api/v1/*` and `/mcp` resolves a typed `auth.Principal`:
 
 **Acceptance load test** (it must pass before the target is claimed): simulate 10,000 actors, with one agent followed by 1,000 actors spread across 200 fake remote servers. On a single 1 vCPU / 512 MB machine against Postgres, it must sustain at least **200 outbound deliveries per second**, answer inbound `POST /inbox` within **200 ms for 95% of requests**, and use less than 300 MB of memory.
 
+**Result (2026-12-28, `internal/api/load_test.go`, `-tags loadtest`).** Setup: Go limited to 1 CPU (`GOMAXPROCS=1`), Postgres 16 in Docker, and the 200 fake remote servers running in the same process with 20–40 ms of inbox latency each.
+
+| Measure | Target | Result |
+| :--- | :--- | :--- |
+| Outbound deliveries | ≥ 200/s | **615/s** (5,000 in 8.1 s; publishing 25 posts took 3.4 s) |
+| Inbound `POST /inbox` latency | p95 < 200 ms | **p95 38.5 ms** (p50 21.9 ms, p99 43.4 ms; 892 req/s; every request accepted) |
+| Memory | < 300 MB | **14 MB heap**, 45 MB from the OS |
+
+Caveat: a laptop core is faster than a Fly shared vCPU, and Postgres had its own cores. The run should be repeated on a 1× shared-cpu / 512 MB Fly machine before the target is called met in production.
+
+The first run reached only 155 deliveries/s. The pool claimed new work only every 200 ms, so it now refills as soon as a slot frees. Fan-out also ran one query per follower and one insert per job; it now uses one join query and one batched transaction.
+
 ### 7.2 Load model
 
 Load comes from federation fan-out, not from how many users there are:
@@ -141,7 +153,19 @@ Load comes from federation fan-out, not from how many users there are:
 4. **No large blobs in hot rows:** avatars live in object storage (S3-compatible, such as Tigris or R2) or in a separate `media` table. The `actors` table holds only a URL or ID.
 5. **Bounded tables:** a pruning job deletes inbox dedup records older than 7 days, delivered jobs older than 3 days, and dead-letter jobs older than 30 days. Audit events are kept for a configurable retention period (default unlimited).
 6. **Stateless HTTP tier:** in-process data is cache only (remote actors, JWKS). Any instance can serve any request.
-7. **Postgres pool:** `pgxpool` with a configurable maximum (default 20 connections per instance). Every hot query has a supporting index (the outbox, inbox, follows, and due-job queries are already indexed).
+7. **Postgres pool:** a `database/sql` pool over pgx, sized by `AEGIS_DB_MAX_CONNS` (default 20 per instance). Every hot query has a supporting index (the outbox, inbox, follows, and due-job queries are already indexed).
+
+### 7.4.1 Tuning knobs
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `AEGIS_DELIVERY_CONCURRENCY` | 32 | Concurrent outbound deliveries per instance |
+| `AEGIS_DELIVERY_PER_HOST` | 4 | Concurrent deliveries to any single remote host |
+| `AEGIS_INBOX_CONCURRENCY` | 16 | Concurrent inbound activity processors |
+| `AEGIS_INBOX_RATE_PER_MIN` | 600 | Inbound POSTs per remote host per minute (0 disables the limit) |
+| `AEGIS_PUBLIC_RATE_PER_MIN` | 300 | Unauthenticated requests per client IP per minute (0 disables the limit) |
+| `AEGIS_TRUST_PROXY_HEADERS` | false | Take the client IP from `Fly-Client-IP` / `X-Forwarded-For` (set this to true behind Fly or another trusted proxy) |
+| `AEGIS_DB_MAX_CONNS` | 20 | Postgres connections per instance |
 
 ### 7.5 Beyond one Postgres (not built; listed so nothing blocks it)
 

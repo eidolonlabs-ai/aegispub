@@ -17,11 +17,12 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 )
 
 func TestOIDC_OBO_ClientCreds_And_NativeToken(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, ":memory:")
+	st, err := storetest.Open(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}

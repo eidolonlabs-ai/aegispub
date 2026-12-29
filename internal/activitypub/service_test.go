@@ -10,7 +10,7 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
-	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
 )
 
@@ -31,7 +31,7 @@ func TestFetchRemoteActorRejectsForeignID(t *testing.T) {
 	}))
 	defer evil.Close()
 
-	st, err := store.Open(ctx, ":memory:")
+	st, err := storetest.Open(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}

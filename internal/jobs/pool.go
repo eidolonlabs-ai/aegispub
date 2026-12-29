@@ -41,6 +41,7 @@ type Pool[T any] struct {
 
 	once    sync.Once
 	sem     chan struct{}
+	wake    chan struct{}
 	hostMu  sync.Mutex
 	hostSem map[string]chan struct{}
 	wg      sync.WaitGroup
@@ -61,6 +62,7 @@ func (p *Pool[T]) init() {
 			p.Breaker = NewBreaker(5, time.Minute, time.Hour)
 		}
 		p.sem = make(chan struct{}, p.Concurrency)
+		p.wake = make(chan struct{}, 1)
 		p.hostSem = map[string]chan struct{}{}
 	})
 }
@@ -100,7 +102,15 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 		p.sem <- struct{}{}
 		p.wg.Add(1)
 		go func(item T, host string) {
-			defer func() { <-p.sem; p.wg.Done() }()
+			defer func() {
+				<-p.sem
+				p.wg.Done()
+				// A freed slot claims more work immediately instead of waiting for the next tick.
+				select {
+				case p.wake <- struct{}{}:
+				default:
+				}
+			}()
 			slot := p.hostSlot(host)
 			slot <- struct{}{}
 			err := p.Handle(ctx, item)
@@ -129,7 +139,15 @@ func (p *Pool[T]) Run(ctx context.Context) {
 			p.wg.Wait()
 			return
 		case <-t.C:
-			_, _ = p.dispatch(ctx)
+		case <-p.wake:
+		}
+		// Keep claiming while batches come back full (a backlog exists and slots are free).
+		for {
+			free := cap(p.sem) - len(p.sem)
+			n, err := p.dispatch(ctx)
+			if err != nil || n == 0 || n < free {
+				break
+			}
 		}
 	}
 }
