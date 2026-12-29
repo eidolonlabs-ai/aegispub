@@ -76,6 +76,52 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	return s, nil
 }
 
+type sqlQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type txCtxKey struct{}
+
+func (s *Store) q(ctx context.Context) sqlQuerier {
+	if tx, ok := ctx.Value(txCtxKey{}).(*sql.Tx); ok && tx != nil {
+		return tx
+	}
+	return s.db
+}
+
+// WithSponsorScope runs fn inside a transaction with PostgreSQL Row-Level Security (RLS)
+// strictly scoped to sponsorID (SET LOCAL app.rls_bypass = 'off', app.sponsor_id = sponsorID).
+// On SQLite (which has no RLS), fn runs directly with ctx.
+func (s *Store) WithSponsorScope(ctx context.Context, sponsorID string, fn func(ctx context.Context) error) error {
+	if !s.isPG {
+		return fn(ctx)
+	}
+	if strings.TrimSpace(sponsorID) == "" {
+		return errors.New("sponsor_id is required for RLS sponsor scope")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('app.rls_bypass', 'off', true), set_config('app.sponsor_id', $1, true)`, sponsorID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	txCtx := context.WithValue(ctx, txCtxKey{}, tx)
+	if err := fn(txCtx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// IsPostgres reports whether this Store is backed by PostgreSQL.
+func (s *Store) IsPostgres() bool {
+	return s.isPG
+}
+
 // Close closes the underlying database pool.
 func (s *Store) Close() error {
 	return s.db.Close()
@@ -122,7 +168,10 @@ func (s *Store) migrate(ctx context.Context) error {
 	sort.Strings(names)
 
 	for _, name := range names {
-		version := strings.TrimSuffix(name, ".sql")
+		if strings.HasSuffix(name, ".pg.sql") && !s.isPG {
+			continue
+		}
+		version := strings.TrimSuffix(strings.TrimSuffix(name, ".pg.sql"), ".sql")
 		var n int
 		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`), version).Scan(&n); err != nil {
 			return err
@@ -220,7 +269,7 @@ func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
 }
 
 func (s *Store) GetSponsorByID(ctx context.Context, id string) (*Sponsor, error) {
-	return s.scanSponsor(s.db.QueryRowContext(ctx, s.rebind(
+	return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
 		`SELECT id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
 		 FROM sponsors WHERE id = ?`), id))
 }
@@ -233,7 +282,7 @@ func (s *Store) GetSponsorByExternalRef(ctx context.Context, ref string) (*Spons
 
 func (s *Store) UpdateSponsorProfile(ctx context.Context, sp *Sponsor) error {
 	sp.UpdatedAt = time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, s.rebind(
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE sponsors SET display_name = ?, email = ?, external_handle = ?, external_actor_uri = ?, webhook_url = ?, updated_at = ? WHERE id = ?`),
 		sp.DisplayName, sp.Email, sp.ExternalHandle, sp.ExternalActorURI, sp.WebhookURL, sp.UpdatedAt, sp.ID)
 	if err != nil {
@@ -404,7 +453,7 @@ func (s *Store) ListSponsoredAgents(ctx context.Context, sponsorID string, publi
 		q += " AND sponsor_visibility = 'public'"
 	}
 	q += " ORDER BY handle ASC"
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), sponsorID)
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), sponsorID)
 	if err != nil {
 		return nil, err
 	}
@@ -1038,7 +1087,7 @@ func (s *Store) ListDraftNotes(ctx context.Context, sponsorID, status string) ([
 		args = append(args, status)
 	}
 	q += " ORDER BY created_at DESC LIMIT 100"
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1191,7 +1240,7 @@ func (s *Store) ListAbuseFlagsForSponsor(ctx context.Context, sponsorID, status 
 	}
 	q += " ORDER BY f.created_at DESC LIMIT ?"
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1248,7 +1297,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, sponsorID, action string, l
 	}
 	q += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), args...)
 	if err != nil {
 		return nil, err
 	}

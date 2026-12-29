@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -817,15 +818,28 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
-	sp, err := s.Store.GetSponsorByID(r.Context(), id)
-	if err != nil {
+	var (
+		sp     *store.Sponsor
+		agents []*store.Actor
+		drafts []*store.DraftNote
+		flags  []*store.AbuseFlag
+		audit  []*store.AuditEvent
+	)
+	if err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
+		var err error
+		sp, err = s.Store.GetSponsorByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		agents, _ = s.Store.ListSponsoredAgents(ctx, sp.ID, false)
+		drafts, _ = s.Store.ListDraftNotes(ctx, sp.ID, "pending_approval")
+		flags, _ = s.Store.ListAbuseFlagsForSponsor(ctx, sp.ID, "open", 50)
+		audit, _ = s.Store.ListAuditEvents(ctx, sp.ID, "", 50)
+		return nil
+	}); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	agents, _ := s.Store.ListSponsoredAgents(r.Context(), sp.ID, false)
-	drafts, _ := s.Store.ListDraftNotes(r.Context(), sp.ID, "pending_approval")
-	flags, _ := s.Store.ListAbuseFlagsForSponsor(r.Context(), sp.ID, "open", 50)
-	audit, _ := s.Store.ListAuditEvents(r.Context(), sp.ID, "", 50)
 	frozenStr, _ := s.Store.GetInstanceState(r.Context(), "agents_frozen")
 	themePreset, _ := s.Store.GetInstanceState(r.Context(), "theme_preset")
 	if themePreset == "" {
@@ -862,8 +876,12 @@ func (s *Server) handleSponsorFlags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := r.URL.Query().Get("status")
-	flags, err := s.Store.ListAbuseFlagsForSponsor(r.Context(), id, status, 100)
-	if err != nil {
+	var flags []*store.AbuseFlag
+	if err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
+		var err error
+		flags, err = s.Store.ListAbuseFlagsForSponsor(ctx, id, status, 100)
+		return err
+	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
