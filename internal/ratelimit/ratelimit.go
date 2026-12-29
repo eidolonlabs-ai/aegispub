@@ -34,6 +34,18 @@ func NewPerMinute(perMinute, burst int) *Keyed {
 	return &Keyed{limit: rate.Limit(float64(perMinute) / 60.0), burst: burst, entries: map[string]*entry{}, lastSweep: time.Now()}
 }
 
+// NewPerHour returns a limiter allowing perHour events per key with the given burst.
+// A non-positive perHour disables limiting (Allow always returns true).
+func NewPerHour(perHour, burst int) *Keyed {
+	if perHour <= 0 {
+		return nil
+	}
+	if burst <= 0 {
+		burst = perHour
+	}
+	return &Keyed{limit: rate.Limit(float64(perHour) / 3600.0), burst: burst, entries: map[string]*entry{}, lastSweep: time.Now()}
+}
+
 // Allow reports whether an event for key may happen now. A nil *Keyed allows everything.
 func (k *Keyed) Allow(key string) bool {
 	if k == nil {

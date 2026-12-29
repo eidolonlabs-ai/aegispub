@@ -52,8 +52,9 @@ type Service struct {
 	Client     *http.Client
 	Sanitizer  *bluemonday.Policy
 
-	inboxLimiter *ratelimit.Keyed
-	inboxPool    *jobs.Pool[*store.InboxItem]
+	inboxLimiter  *ratelimit.Keyed
+	senderLimiter *ratelimit.Keyed
+	inboxPool     *jobs.Pool[*store.InboxItem]
 	failedKeys   sync.Map // keyID -> time.Time of last failed fetch
 }
 
@@ -80,7 +81,8 @@ func NewService(
 		Telemetry:    tel,
 		Client:       client,
 		Sanitizer:    bluemonday.UGCPolicy(),
-		inboxLimiter: ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
+		inboxLimiter:  ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
+		senderLimiter: ratelimit.NewPerMinute(12, 6),
 	}
 	s.inboxPool = &jobs.Pool[*store.InboxItem]{
 		Concurrency: cfg.InboxConcurrency,
@@ -787,6 +789,16 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	if err != nil {
 		s.failedKeys.Store(parsedSig.KeyID, time.Now())
 		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+		return
+	}
+	// Per-remote-actor blocklist and rate limit (stops individual trolls on large instances).
+	if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remoteActor.URI, remoteActor.Handle); blocked {
+		http.Error(w, "actor blocked", http.StatusForbidden)
+		return
+	}
+	if !s.senderLimiter.Allow(remoteActor.URI) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "sender rate limited", http.StatusTooManyRequests)
 		return
 	}
 	pubKey, err := crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)

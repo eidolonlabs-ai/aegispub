@@ -487,9 +487,21 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 				if targetURI != "" {
 					lastInbound, _ = e.Store.LastInboundFrom(ctx, actor.ID, targetURI)
 				}
+				// Replying to a verified inbound note sent to this agent is never a cold DM,
+				// even when the remote sender does not follow the agent yet.
+				repliedToInbound := false
+				if req.InReplyToURI != "" {
+					if parent, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && parent != nil &&
+						parent.Direction == "inbound" && parent.RecipientActorID == actor.ID {
+						repliedToInbound = true
+						if lastInbound.IsZero() || parent.CreatedAt.After(lastInbound) {
+							lastInbound = parent.CreatedAt
+						}
+					}
+				}
 				// No cold DMs: the target must have written to this agent or follow it.
 				// A sponsor-approved draft may contact a stranger deliberately.
-				if !gov.AllowColdDMs && !req.SkipApproval && lastInbound.IsZero() {
+				if !gov.AllowColdDMs && !req.SkipApproval && !repliedToInbound && lastInbound.IsZero() {
 					follows := false
 					if targetURI != "" {
 						follows, _ = e.Store.HasFollow(ctx, actor.ID, targetURI, "inbound")

@@ -757,7 +757,7 @@ const consoleHTML = `{{template "head" .}}
       </div>
     </div>
 
-    <div style="padding-top:12px; border-top:1px solid var(--border);">
+    <div style="padding-top:12px; border-top:1px solid var(--border); margin-bottom:16px;">
       <div style="font-size:13.5px; font-weight:600; margin-bottom:8px;">Federation Domain Policy</div>
       <form id="domain-form" class="row">
         <input id="dom-name" class="field" required placeholder="spam.example" aria-label="Remote domain" style="min-width:170px;">
@@ -769,6 +769,17 @@ const consoleHTML = `{{template "head" .}}
         <input id="dom-reason" class="field" placeholder="Reason (optional)" aria-label="Reason" style="flex:1; min-width:140px;">
         <button type="submit" class="btn sm">Save Policy</button>
       </form>
+      <div id="domains-list" style="margin-top:8px;"></div>
+    </div>
+
+    <div style="padding-top:12px; border-top:1px solid var(--border);">
+      <div style="font-size:13.5px; font-weight:600; margin-bottom:8px;">Blocked Remote Actors</div>
+      <form id="block-actor-form" class="row">
+        <input id="ba-target" class="field" required placeholder="@troll@mastodon.social or https://..." aria-label="Remote actor handle or URI" style="flex:1; min-width:200px;">
+        <input id="ba-reason" class="field" placeholder="Reason (optional)" aria-label="Reason" style="min-width:140px;">
+        <button type="submit" class="btn sm">Block Actor</button>
+      </form>
+      <div id="blocked-actors-list" style="margin-top:8px;"></div>
     </div>
   </div>
 
@@ -880,6 +891,14 @@ async function load() {
         ? 'EMERGENCY FREEZE ACTIVE — all AI agent outbound posts and DMs are blocked.'
         : 'All active agents operate normally.';
       $('freeze-btn').textContent = currentFrozen ? 'Unfreeze All Agents' : 'Freeze All Agents';
+      $('domains-list').innerHTML = (d.domain_policies || []).map(dp =>
+        '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div><strong>' + esc(dp.domain) + '</strong> <span class="badge">' + esc(dp.action) + '</span>' + (dp.reason ? ' <span class="muted">— ' + esc(dp.reason) + '</span>' : '') + '</div>' +
+        '<button type="button" class="btn sm" onclick="deleteDomain(\'' + esc(dp.domain) + '\')">Remove</button></div>'
+      ).join('') || '<div class="muted" style="font-size:12.5px;">No domain policies configured.</div>';
+      $('blocked-actors-list').innerHTML = (d.blocked_actors || []).map(ba =>
+        '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><strong>' + esc(ba.handle || ba.actor_uri) + '</strong>' + (ba.reason ? ' <span class="muted">— ' + esc(ba.reason) + '</span>' : '') + '</div>' +
+        '<button type="button" class="btn sm" onclick="unblockActor(\'' + esc(ba.actor_uri) + '\')">Unblock</button></div>'
+      ).join('') || '<div class="muted" style="font-size:12.5px;">No blocked remote actors.</div>';
     } else {
       $('admin-card').style.display = 'none';
     }
@@ -946,6 +965,14 @@ window.decideDraft = async (id, dec) => {
 };
 window.resolveFlag = async (id, st) => {
   try { await api('/api/v1/flags/' + encodeURIComponent(id) + '/resolve', { method: 'POST', body: JSON.stringify({ status: st }) }); flashOk('Flag marked ' + st + '.'); load(); }
+  catch (e) { flashErr(e.message); }
+};
+window.deleteDomain = async (dom) => {
+  try { await api('/api/v1/admin/domains/' + encodeURIComponent(dom), { method: 'DELETE' }); flashOk('Removed domain policy for ' + dom + '.'); load(); }
+  catch (e) { flashErr(e.message); }
+};
+window.unblockActor = async (uri) => {
+  try { await api('/api/v1/admin/blocked-actors?actor_uri=' + encodeURIComponent(uri), { method: 'DELETE' }); flashOk('Unblocked ' + uri + '.'); load(); }
   catch (e) { flashErr(e.message); }
 };
 $('auth-form').addEventListener('submit', e => { e.preventDefault(); load(); });
@@ -1019,6 +1046,20 @@ $('domain-form').addEventListener('submit', async e => {
     });
     $('dom-name').value = ''; $('dom-reason').value = '';
     flashOk('Saved federation policy: ' + act + ' ' + dom + '.');
+    load();
+  } catch (err) { flashErr(err.message); }
+});
+$('block-actor-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const raw = $('ba-target').value.trim();
+    const isURI = raw.startsWith('http://') || raw.startsWith('https://');
+    await api('/api/v1/admin/blocked-actors', {
+      method: 'POST',
+      body: JSON.stringify({ actor_uri: isURI ? raw : '', handle: isURI ? '' : raw, reason: $('ba-reason').value.trim() })
+    });
+    $('ba-target').value = ''; $('ba-reason').value = '';
+    flashOk('Blocked remote actor ' + raw + '.');
     load();
   } catch (err) { flashErr(err.message); }
 });

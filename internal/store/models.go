@@ -240,6 +240,15 @@ type DomainPolicy struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// BlockedActor blocks an individual remote ActivityPub actor (by URI or @user@domain handle)
+// without defederating their entire home instance.
+type BlockedActor struct {
+	ActorURI  string    `json:"actor_uri"`
+	Handle    string    `json:"handle,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // AbuseFlag stores an inbound ActivityPub Flag escalated to admin and sponsor.
 type AbuseFlag struct {
 	ID               string    `json:"id"`

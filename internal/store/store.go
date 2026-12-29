@@ -1186,6 +1186,89 @@ func (s *Store) UpsertDomainPolicy(ctx context.Context, dp *DomainPolicy) error 
 	return err
 }
 
+func (s *Store) ListDomainPolicies(ctx context.Context) ([]*DomainPolicy, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT domain, action, reason, created_at FROM domain_policies ORDER BY domain ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*DomainPolicy
+	for rows.Next() {
+		var dp DomainPolicy
+		if err := rows.Scan(&dp.Domain, &dp.Action, &dp.Reason, &dp.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &dp)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteDomainPolicy(ctx context.Context, domain string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM domain_policies WHERE domain = ?`), strings.ToLower(strings.TrimSpace(domain)))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpsertBlockedActor(ctx context.Context, ba *BlockedActor) error {
+	if ba.CreatedAt.IsZero() {
+		ba.CreatedAt = time.Now().UTC()
+	}
+	uri := strings.TrimSpace(ba.ActorURI)
+	handle := strings.ToLower(strings.TrimSpace(ba.Handle))
+	if uri == "" {
+		uri = handle
+	}
+	q := s.rebind(`INSERT INTO blocked_actors (actor_uri, handle, reason, created_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(actor_uri) DO UPDATE SET handle = excluded.handle, reason = excluded.reason`)
+	_, err := s.db.ExecContext(ctx, q, uri, handle, ba.Reason, ba.CreatedAt)
+	return err
+}
+
+func (s *Store) DeleteBlockedActor(ctx context.Context, actorURI string) error {
+	clean := strings.TrimSpace(actorURI)
+	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM blocked_actors WHERE actor_uri = ? OR handle = ?`), clean, strings.ToLower(clean))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListBlockedActors(ctx context.Context) ([]*BlockedActor, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT actor_uri, handle, reason, created_at FROM blocked_actors ORDER BY created_at DESC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*BlockedActor
+	for rows.Next() {
+		var ba BlockedActor
+		if err := rows.Scan(&ba.ActorURI, &ba.Handle, &ba.Reason, &ba.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &ba)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) IsRemoteActorBlocked(ctx context.Context, actorURI, handle string) (bool, error) {
+	cleanURI := strings.TrimSpace(actorURI)
+	cleanHandle := strings.ToLower(strings.TrimSpace(handle))
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT COUNT(*) FROM blocked_actors WHERE actor_uri = ? OR (handle != '' AND (handle = ? OR handle = ?))`),
+		cleanURI, cleanHandle, strings.TrimPrefix(cleanHandle, "@"),
+	).Scan(&n)
+	return n > 0, err
+}
+
 func (s *Store) GetDomainPolicy(ctx context.Context, domain string) (*DomainPolicy, error) {
 	var dp DomainPolicy
 	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT domain, action, reason, created_at FROM domain_policies WHERE domain = ?`),

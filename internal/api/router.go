@@ -43,10 +43,15 @@ type Server struct {
 	Web        *web.Renderer
 	MCP        *mcp.Server
 	Telemetry  *telemetry.Telemetry
+
+	reportLimiter *ratelimit.Keyed
 }
 
 // Handler returns the instrumented root http.Handler.
 func (s *Server) Handler() http.Handler {
+	if s.reportLimiter == nil {
+		s.reportLimiter = ratelimit.NewPerHour(5, 5)
+	}
 	mux := http.NewServeMux()
 
 	// --- Health & Readiness ---
@@ -144,7 +149,12 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/v1/admin/freeze-agents", s.handleFreezeAgents)
 	mux.HandleFunc("POST /api/v1/admin/unfreeze-agents", s.handleUnfreezeAgents)
+	mux.HandleFunc("GET /api/v1/admin/domains", s.handleListDomainPolicies)
 	mux.HandleFunc("POST /api/v1/admin/domains", s.handleUpsertDomainPolicy)
+	mux.HandleFunc("DELETE /api/v1/admin/domains/{domain}", s.handleDeleteDomainPolicy)
+	mux.HandleFunc("GET /api/v1/admin/blocked-actors", s.handleListBlockedActors)
+	mux.HandleFunc("POST /api/v1/admin/blocked-actors", s.handleUpsertBlockedActor)
+	mux.HandleFunc("DELETE /api/v1/admin/blocked-actors", s.handleDeleteBlockedActor)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleCreateInvite)
 	mux.HandleFunc("PATCH /api/v1/admin/theme", s.handleUpdateTheme)
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
@@ -413,6 +423,12 @@ func (s *Server) handleReportFormPost(w http.ResponseWriter, r *http.Request) {
 	// Honeypot field for simple form bots: silently acknowledge without storing.
 	if strings.TrimSpace(r.FormValue("website")) != "" {
 		s.Web.HandleReportForm(w, r, actor, true, "")
+		return
+	}
+	if s.reportLimiter != nil && !s.reportLimiter.Allow(s.clientIP(r)) {
+		w.Header().Set("Retry-After", "720")
+		w.WriteHeader(http.StatusTooManyRequests)
+		s.Web.HandleReportForm(w, r, actor, false, "Too many reports submitted from this address. Please try again later.")
 		return
 	}
 	reason := strings.TrimSpace(r.FormValue("reason"))
@@ -853,7 +869,7 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 	if themeAccent == "" {
 		themeAccent = s.Cfg.ThemeAccent
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"sponsor":             sp,
 		"is_admin":            p.IsAdmin,
 		"agents_frozen":       frozenStr == "true",
@@ -862,7 +878,12 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 		"pending_drafts":      drafts,
 		"open_flags":          flags,
 		"recent_audit_events": audit,
-	})
+	}
+	if p.IsAdmin {
+		resp["domain_policies"], _ = s.Store.ListDomainPolicies(r.Context())
+		resp["blocked_actors"], _ = s.Store.ListBlockedActors(r.Context())
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSponsorFlags(w http.ResponseWriter, r *http.Request) {
@@ -1726,6 +1747,18 @@ func (s *Server) handleUnfreezeAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"agents_frozen": false})
 }
 
+func (s *Server) handleListDomainPolicies(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	items, err := s.Store.ListDomainPolicies(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"domains": items})
+}
+
 func (s *Server) handleUpsertDomainPolicy(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireAdmin(w, r)
 	if !ok {
@@ -1742,6 +1775,76 @@ func (s *Server) handleUpsertDomainPolicy(w http.ResponseWriter, r *http.Request
 	}
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "domain_policy.upsert", "domain", req.Domain, "allowed", req.Reason, req)
 	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleDeleteDomainPolicy(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(r.PathValue("domain")))
+	if domain == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "domain_required"})
+		return
+	}
+	if err := s.Store.DeleteDomainPolicy(r.Context(), domain); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "domain_policy.delete", "domain", domain, "allowed", "", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "deleted": true})
+}
+
+func (s *Server) handleListBlockedActors(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	items, err := s.Store.ListBlockedActors(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"blocked_actors": items})
+}
+
+func (s *Server) handleUpsertBlockedActor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req store.BlockedActor
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || (strings.TrimSpace(req.ActorURI) == "" && strings.TrimSpace(req.Handle) == "") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "actor_uri_or_handle_required"})
+		return
+	}
+	if err := s.Store.UpsertBlockedActor(r.Context(), &req); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	target := req.ActorURI
+	if target == "" {
+		target = req.Handle
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "blocked_actor.upsert", "remote_actor", target, "allowed", req.Reason, req)
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleDeleteBlockedActor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	target := strings.TrimSpace(r.URL.Query().Get("actor_uri"))
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "actor_uri_required"})
+		return
+	}
+	if err := s.Store.DeleteBlockedActor(r.Context(), target); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "blocked_actor.delete", "remote_actor", target, "allowed", "", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"actor_uri": target, "deleted": true})
 }
 
 func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
