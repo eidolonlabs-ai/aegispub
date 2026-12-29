@@ -30,6 +30,11 @@ CREATE TABLE accounts (
 );
 CREATE TABLE follows (
 	id TEXT PRIMARY KEY, uri TEXT NOT NULL, account_id TEXT NOT NULL, target_account_id TEXT NOT NULL
+);
+CREATE TABLE statuses (
+	id TEXT PRIMARY KEY, account_id TEXT NOT NULL, uri TEXT NOT NULL, account_uri TEXT,
+	in_reply_to_uri TEXT, boost_of_id TEXT, content TEXT, text TEXT, content_warning TEXT,
+	visibility INTEGER NOT NULL DEFAULT 1, created_at TIMESTAMP NOT NULL
 );`
 
 func gtsKeyJSON(t *testing.T, v any) string {
@@ -80,6 +85,13 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://mastodon.social/users/GlassReef#main-key",
 		"https://mastodon.social/users/GlassReef/inbox", "https://mastodon.social/inbox", nil, nil)
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F1', 'https://mastodon.social/follows/1', 'R1', 'G1')`)
+	// Local-to-local follow (admin follows elena) must be preserved on both ends (inbound + outbound).
+	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F2', 'https://social.eidolonlabs.ai/follows/2', 'G2', 'G1')`)
+	// Local status without a `local` column (GoToSocial 0.22.6 schema) + a remote status that must be ignored.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S1', 'G1', 'https://social.eidolonlabs.ai/users/elena/statuses/S1', 'https://social.eidolonlabs.ai/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, ?)`, time.Now().UTC())
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S2', 'R1', 'https://mastodon.social/users/GlassReef/statuses/S2', 'https://mastodon.social/users/GlassReef', '', '', '<p>Remote</p>', 'Remote', '', 1, ?)`, time.Now().UTC())
 
 	dst, err := storetest.Open(ctx, t)
 	if err != nil {
@@ -94,7 +106,8 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		t.Fatalf("ImportFromDB: %v", err)
 	}
 	if rep.LocalActorsImported != 2 || rep.AgentsImported != 1 || rep.HumansImported != 1 ||
-		rep.RetiredImported != 1 || rep.RemoteActorsImported != 1 || rep.FollowsImported != 1 || len(rep.Skipped) != 1 {
+		rep.RetiredImported != 1 || rep.RemoteActorsImported != 1 || rep.FollowsImported != 3 ||
+		rep.NotesImported != 1 || len(rep.Skipped) != 1 {
 		t.Fatalf("unexpected import report: %+v", rep)
 	}
 
@@ -144,7 +157,22 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		t.Fatalf("remote actor import wrong: %+v err=%v", ra, err)
 	}
 	follows, err := dst.ListFollows(ctx, elena.ID, "inbound", "accepted")
-	if err != nil || len(follows) != 1 || follows[0].RemoteActorURI != "https://mastodon.social/users/GlassReef" {
-		t.Fatalf("expected preserved follower, got %+v err=%v", follows, err)
+	if err != nil || len(follows) != 2 {
+		t.Fatalf("expected 2 preserved followers (remote + local), got %+v err=%v", follows, err)
+	}
+	admin, err := dst.GetActorByHandle(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminFollowing, err := dst.ListFollows(ctx, admin.ID, "outbound", "accepted")
+	if err != nil || len(adminFollowing) != 1 || adminFollowing[0].RemoteActorURI != "https://social.eidolonlabs.ai/users/elena" {
+		t.Fatalf("expected local-to-local outbound follow preserved, got %+v err=%v", adminFollowing, err)
+	}
+	note, err := dst.GetNoteByURI(ctx, "https://social.eidolonlabs.ai/users/elena/statuses/S1")
+	if err != nil || note.ContentText != "Hello world" || note.LocalActorID != elena.ID {
+		t.Fatalf("expected local status S1 imported, got %+v err=%v", note, err)
+	}
+	if _, err := dst.GetNoteByURI(ctx, "https://mastodon.social/users/GlassReef/statuses/S2"); err == nil {
+		t.Fatal("remote status S2 must not be imported as local")
 	}
 }

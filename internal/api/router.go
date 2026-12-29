@@ -1341,6 +1341,7 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 		Bio                       *string              `json:"bio"`
 		Fields                    []store.ProfileField `json:"fields"`
 		ManuallyApprovesFollowers *bool                `json:"manually_approves_followers"`
+		SponsorID                 *string              `json:"sponsor_id"`
 		SponsorVisibility         *string              `json:"sponsor_visibility"`
 		AlsoKnownAs               []string             `json:"also_known_as"`
 	}
@@ -1363,6 +1364,16 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ManuallyApprovesFollowers != nil {
 		actor.ManuallyApprovesFollowers = *req.ManuallyApprovesFollowers
+	}
+	if req.SponsorID != nil && p.IsAdmin {
+		sid := strings.TrimSpace(*req.SponsorID)
+		if sid != "" {
+			if _, err := s.Store.GetSponsorByID(r.Context(), sid); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("sponsor %q not found", sid)})
+				return
+			}
+		}
+		actor.SponsorID = sid
 	}
 	if req.SponsorVisibility != nil && (p.IsAdmin || p.IsSponsorOf(actor.SponsorID)) {
 		if *req.SponsorVisibility == "public" || *req.SponsorVisibility == "private" {
