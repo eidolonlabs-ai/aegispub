@@ -537,10 +537,18 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		MaxAgents     int    `json:"max_agents"`
 		WebhookURL    string `json:"webhook_url"`
 		WebhookSecret string `json:"webhook_secret"`
+		Upsert        bool   `json:"upsert"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
+	}
+	extRef := strings.TrimSpace(req.ExternalRef)
+	if req.Upsert && extRef != "" {
+		if existing, err := s.Store.GetSponsorByExternalRef(r.Context(), extRef); err == nil {
+			writeJSON(w, http.StatusOK, existing)
+			return
+		}
 	}
 	if strings.TrimSpace(req.DisplayName) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "display_name_required"})
@@ -744,12 +752,20 @@ func (s *Server) handleGetActorAPI(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) resolveAPIActor(r *http.Request, p *auth.Principal) (*store.Actor, error) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	if handle == "me" && p != nil && p.ActorID != "" {
+		return s.Store.GetActorByID(r.Context(), p.ActorID)
+	}
+	return s.Store.GetActorByHandle(r.Context(), handle)
+}
+
 func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireAuth(w, r)
 	if !ok {
 		return
 	}
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	actor, err := s.resolveAPIActor(r, p)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -806,7 +822,7 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	actor, err := s.resolveAPIActor(r, p)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -1044,7 +1060,7 @@ func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	actor, err := s.resolveAPIActor(r, p)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -1095,7 +1111,7 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	actor, err := s.resolveAPIActor(r, p)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
