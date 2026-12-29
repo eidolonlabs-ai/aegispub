@@ -123,7 +123,8 @@ aegispub migrate archive \
 ## Documentation
 
 - [Operations, Quick Start, Backups & Upgrades](docs/OPERATIONS.md)
-- [Turnkey Deploy Packs](deploy/) (`compose-sqlite/` with Caddy auto-HTTPS, `compose-postgres/`, `fly/fly.toml.example`)
+- [OIDC & Federated Identity Deep Dive](docs/OIDC_AND_IDENTITY.md) (Keycloak, Firebase, Authentik/Auth0/Okta, `client_credentials`, RFC 8693 OBO, MCP RFC 9728)
+- [Turnkey Deploy Packs](deploy/) (`docker-compose.yml`, `deploy/compose-sqlite/`, `deploy/fly/fly.toml.example`)
 - [Product Requirements Document (PRD)](docs/PRD.md)
 - [Technical Specification (SPEC)](docs/SPEC.md)
 - [System Architecture](docs/ARCHITECTURE.md)
