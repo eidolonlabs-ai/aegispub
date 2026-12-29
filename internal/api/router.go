@@ -72,6 +72,8 @@ func (s *Server) Handler() http.Handler {
 	// --- Minimal HTML Web Views ---
 	mux.HandleFunc("GET /{$}", s.Web.HandleHome)
 	mux.HandleFunc("GET /governance", s.Web.HandleGovernance)
+	mux.HandleFunc("GET /report/{handle}", s.handleReportFormGet)
+	mux.HandleFunc("POST /report/{handle}", s.handleReportFormPost)
 	mux.HandleFunc("GET /{atHandle}", s.handleAtProfile)
 
 	// --- ActivityPub Endpoints ---
@@ -375,6 +377,84 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 func wantsActivityPub(r *http.Request) bool {
 	acc := strings.ToLower(r.Header.Get("Accept"))
 	return strings.Contains(acc, "application/activity+json") || strings.Contains(acc, "application/ld+json")
+}
+
+func (s *Server) handleReportFormGet(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.Web.HandleReportForm(w, r, actor, false, "")
+}
+
+func (s *Server) handleReportFormPost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(ctx, handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		s.Web.HandleReportForm(w, r, actor, false, "Invalid form submission.")
+		return
+	}
+	// Honeypot field for simple form bots: silently acknowledge without storing.
+	if strings.TrimSpace(r.FormValue("website")) != "" {
+		s.Web.HandleReportForm(w, r, actor, true, "")
+		return
+	}
+	reason := strings.TrimSpace(r.FormValue("reason"))
+	if reason == "" {
+		s.Web.HandleReportForm(w, r, actor, false, "Please describe the issue before submitting.")
+		return
+	}
+	if len(reason) > 1000 {
+		reason = reason[:1000]
+	}
+	reporter := strings.TrimSpace(r.FormValue("reporter"))
+	if reporter == "" {
+		reporter = "web:anonymous"
+	} else if len(reporter) > 120 {
+		reporter = reporter[:120]
+	}
+	noteURI := strings.TrimSpace(r.FormValue("note_uri"))
+	if len(noteURI) > 300 {
+		noteURI = noteURI[:300]
+	}
+
+	flag := &store.AbuseFlag{
+		ID:               uuid.NewString(),
+		ActivityURI:      "urn:aegis:web-report:" + uuid.NewString(),
+		ReporterActorURI: reporter,
+		TargetActorID:    actor.ID,
+		TargetNoteURI:    noteURI,
+		Content:          reason,
+	}
+	_ = s.Store.CreateAbuseFlag(ctx, flag)
+
+	var sponsor *store.Sponsor
+	if actor.SponsorID != "" {
+		sponsor, _ = s.Store.GetSponsorByID(ctx, actor.SponsorID)
+	}
+	s.Governance.RecordAudit(ctx, r.Header.Get("X-Request-Id"), nil, "web.report_submitted", "actor", actor.ID, "allowed", reason, map[string]any{
+		"flag_id":  flag.ID,
+		"reporter": reporter,
+		"note_uri": noteURI,
+	})
+	_ = s.Webhooks.Emit(ctx, actor, sponsor, "flag.received", map[string]any{
+		"flag_id":         flag.ID,
+		"source":          "web_form",
+		"reporter_handle": reporter,
+		"target_actor_id": actor.ID,
+		"target_handle":   s.Cfg.FullHandle(actor.Handle),
+		"target_note_uri": noteURI,
+		"content":         reason,
+	})
+	s.Web.HandleReportForm(w, r, actor, true, "")
 }
 
 func (s *Server) handleAtProfile(w http.ResponseWriter, r *http.Request) {

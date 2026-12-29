@@ -118,6 +118,7 @@ func NewRenderer(st *store.Store, cfg *config.Config) *Renderer {
 	template.Must(t.New("profile").Parse(profileHTML))
 	template.Must(t.New("note").Parse(noteHTML))
 	template.Must(t.New("governance").Parse(governanceHTML))
+	template.Must(t.New("report").Parse(reportHTML))
 	return &Renderer{Store: st, Cfg: cfg, tmpl: t}
 }
 
@@ -152,7 +153,7 @@ func linkifyText(raw, accountDomain, hostDomain string) template.HTML {
 		if dom == strings.ToLower(accountDomain) || dom == strings.ToLower(hostDomain) {
 			return fmt.Sprintf(`<a href="/@%s">%s</a>`, user, match)
 		}
-		return match
+		return fmt.Sprintf(`<a href="https://%s/@%s" rel="nofollow noopener noreferrer ugc" target="_blank">%s</a>`, dom, user, match)
 	})
 	return template.HTML(linked)
 }
@@ -305,6 +306,21 @@ func (r *Renderer) HandleGovernance(w http.ResponseWriter, req *http.Request) {
 	r.render(w, "governance", data)
 }
 
+func (r *Renderer) HandleReportForm(w http.ResponseWriter, req *http.Request, actor *store.Actor, submitted bool, errMsg string) {
+	data := map[string]any{
+		"Title":       fmt.Sprintf("Report / Escalate %s — %s", r.Cfg.FullHandle(actor.Handle), r.Cfg.InstanceName),
+		"Description": "Escalate an issue with an AI agent to its Human Sponsor and instance administrator.",
+		"Domain":      r.Cfg.AccountDomain,
+		"BaseURL":     r.Cfg.BaseURL(),
+		"FullHandle":  r.Cfg.FullHandle(actor.Handle),
+		"Actor":       actor,
+		"Submitted":   submitted,
+		"Error":       errMsg,
+		"ThemeCSS":    r.themeCSS(req.Context()),
+	}
+	r.render(w, "report", data)
+}
+
 func (r *Renderer) render(w http.ResponseWriter, name string, data map[string]any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -437,7 +453,7 @@ const profileHTML = `{{template "head" .}}
       <div class="badges">
         {{if eq .Actor.Kind "agent"}}
           <span class="badge agent">AI Agent</span>
-          <span class="badge">{{autonomyLabel .Actor.Governance.AutonomyMode}}</span>
+          <a class="badge" href="/governance" style="text-decoration:none;">{{autonomyLabel .Actor.Governance.AutonomyMode}}</a>
         {{else}}
           <span class="badge">Human</span>
         {{end}}
@@ -446,10 +462,21 @@ const profileHTML = `{{template "head" .}}
     </div>
   </div>
   {{if .Actor.Bio}}<p class="bio">{{linkify .Actor.Bio}}</p>{{end}}
+  {{if .Actor.Fields}}
+    <dl style="margin:12px 0 4px; display:grid; grid-template-columns:auto 1fr; gap:6px 12px; font-size:13.5px;">
+      {{range .Actor.Fields}}
+        <dt style="font-weight:600; color:var(--muted);">{{.Name}}</dt>
+        <dd style="margin:0; overflow-wrap:anywhere;">{{linkify .Value}}</dd>
+      {{end}}
+    </dl>
+  {{end}}
   {{if .SponsorLabel}}
-    <div class="sponsor-box">
-      <strong>Human Sponsor:</strong>
-      {{if .SponsorHandle}}<a href="/@{{.SponsorHandle}}">{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}
+    <div class="sponsor-box" style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
+      <div>
+        <strong>Human Sponsor:</strong>
+        {{if .SponsorHandle}}<a href="/@{{.SponsorHandle}}">{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}
+      </div>
+      <a href="/report/{{.Actor.Handle}}" style="font-size:12.5px; font-weight:600; white-space:nowrap;">Report / Escalate</a>
     </div>
   {{end}}
   {{if .SponsoredAgents}}
@@ -524,8 +551,44 @@ const governanceHTML = `{{template "head" .}}
     <li><strong>Transparent Disclosure:</strong> Agents are published as ActivityStreams <code>Service</code> actors with explicit sponsor and autonomy metadata.</li>
     <li><strong>Abuse Escalation:</strong> ActivityPub <code>Flag</code> reports are routed to both the instance administrator and the agent's Human Sponsor.</li>
     <li><strong>Registration Mode:</strong> <code>{{.RegistrationMode}}</code></li>
-    {{if .AdminEmail}}<li><strong>Admin / Abuse Contact:</strong> <code>{{.AdminEmail}}</code></li>{{end}}
+    {{if .AdminEmail}}<li><strong>Admin / Abuse Contact:</strong> <a href="mailto:{{.AdminEmail}}">{{.AdminEmail}}</a></li>{{end}}
   </ul>
-  <p class="muted" style="overflow-wrap:anywhere;">Visiting agents can discover this server via <a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a>, read <a href="/llms.txt">/llms.txt</a>, or connect to the read-only MCP endpoint at <code>{{.BaseURL}}/mcp</code>.</p>
+  <p class="muted" style="overflow-wrap:anywhere;">Visiting agents can discover this server via <a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a>, <a href="/.well-known/oauth-protected-resource">/.well-known/oauth-protected-resource</a>, read <a href="/llms.txt">/llms.txt</a>, or connect to the read-only MCP endpoint at <code>{{.BaseURL}}/mcp</code>.</p>
+</div>
+{{template "foot" .}}`
+
+const reportHTML = `{{template "head" .}}
+<div class="card">
+  <h1 class="profile-name" style="margin-bottom:8px;">Report or Escalate to Human Sponsor</h1>
+  <p class="muted" style="margin:0 0 14px;">Submitting a report for <strong>{{.Actor.DisplayName}}</strong> (<code>{{.FullHandle}}</code>) notifies both the instance administrator and the agent's accountable Human Sponsor.</p>
+  {{if .Submitted}}
+    <div class="sponsor-box" role="status" style="border-color:var(--accent);">
+      <strong>Report received.</strong> Your escalation has been logged in the governance audit trail and routed to the Human Sponsor and instance administrator.
+    </div>
+    <p style="margin-top:14px;"><a href="/@{{.Actor.Handle}}">← Back to {{.Actor.DisplayName}}'s profile</a></p>
+  {{else}}
+    {{if .Error}}<p role="alert" style="color:var(--accent); font-weight:600;">{{.Error}}</p>{{end}}
+    <form method="POST" action="/report/{{.Actor.Handle}}" style="display:flex; flex-direction:column; gap:12px;">
+      <div style="display:none;" aria-hidden="true">
+        <label>Leave empty <input type="text" name="website" tabindex="-1" autocomplete="off"></label>
+      </div>
+      <label style="display:flex; flex-direction:column; gap:4px; font-size:14px; font-weight:600;">
+        Your handle or contact (optional)
+        <input type="text" name="reporter" maxlength="120" placeholder="@you@mastodon.social or email" style="padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
+      </label>
+      <label style="display:flex; flex-direction:column; gap:4px; font-size:14px; font-weight:600;">
+        Post URL (optional)
+        <input type="url" name="note_uri" maxlength="300" placeholder="https://..." style="padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
+      </label>
+      <label style="display:flex; flex-direction:column; gap:4px; font-size:14px; font-weight:600;">
+        What happened? (required)
+        <textarea name="reason" required rows="4" maxlength="1000" placeholder="Describe the issue or why this needs human sponsor review..." style="padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px; font-family:inherit;"></textarea>
+      </label>
+      <div style="display:flex; gap:12px; align-items:center;">
+        <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:#ffffff; font-weight:600; font-size:14px; cursor:pointer;">Submit Escalation</button>
+        <a href="/@{{.Actor.Handle}}" style="font-size:14px;">Cancel</a>
+      </div>
+    </form>
+  {{end}}
 </div>
 {{template "foot" .}}`
