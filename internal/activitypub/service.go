@@ -119,20 +119,7 @@ func NewService(
 			}
 			return ""
 		},
-		Handle: s.processInboxItem,
-		Done: func(ctx context.Context, it *store.InboxItem, err error) {
-			if err == nil {
-				_ = st.CompleteInboxItem(ctx, it.ID)
-				return
-			}
-			next := it.Attempt + 1
-			if jobs.IsPermanent(err) || next >= it.MaxAttempts {
-				slog.ErrorContext(ctx, "inbox item dead-lettered", "item_id", it.ID, "remote", it.RemoteActorURI, "error", err.Error())
-				_ = st.FailInboxItem(ctx, it.ID, next, time.Now().UTC(), "dead_letter", err.Error())
-				return
-			}
-			_ = st.FailInboxItem(ctx, it.ID, next, time.Now().UTC().Add(time.Duration(30<<next)*time.Second), "pending", err.Error())
-		},
+		Handle: s.handleInboxJob,
 		Deferred: func(ctx context.Context, it *store.InboxItem, until time.Time) {
 			_ = st.DeferInboxItem(ctx, it.ID, until)
 		},
@@ -153,20 +140,32 @@ func (s *Service) tracer() trace.Tracer {
 	return otel.Tracer("aegispub")
 }
 
-func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) (retErr error) {
+func (s *Service) handleInboxJob(ctx context.Context, it *store.InboxItem) error {
 	ctx, span := s.tracer().Start(ctx, "aegispub.inbox.process", trace.WithAttributes(
 		attribute.String("aegis.item_id", it.ID),
 		attribute.String("aegis.remote_actor_uri", it.RemoteActorURI),
 		attribute.String("aegis.target_handle", it.TargetHandle),
 	))
-	defer func() {
-		if retErr != nil {
-			span.RecordError(retErr)
-			span.SetStatus(codes.Error, retErr.Error())
-		}
-		span.End()
-	}()
+	defer span.End()
 
+	err := s.processInboxItem(ctx, it)
+	if err == nil {
+		_ = s.Store.CompleteInboxItem(ctx, it.ID)
+		return nil
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+	next := it.Attempt + 1
+	if jobs.IsPermanent(err) || next >= it.MaxAttempts {
+		slog.ErrorContext(ctx, "inbox item dead-lettered", "item_id", it.ID, "remote", it.RemoteActorURI, "error", err.Error())
+		_ = s.Store.FailInboxItem(ctx, it.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		return err
+	}
+	_ = s.Store.FailInboxItem(ctx, it.ID, next, time.Now().UTC().Add(time.Duration(30<<next)*time.Second), "pending", err.Error())
+	return err
+}
+
+func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) error {
 	remote, err := s.Store.GetRemoteActorByURI(ctx, it.RemoteActorURI)
 	if err != nil {
 		return jobs.Permanent(fmt.Errorf("remote actor %s not cached: %w", it.RemoteActorURI, err))
@@ -177,7 +176,9 @@ func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) (re
 	}
 	actType, _ := activity["type"].(string)
 	if actType != "" {
-		span.SetAttributes(attribute.String("aegis.activity_type", actType))
+		if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
+			span.SetAttributes(attribute.String("aegis.activity_type", actType))
+		}
 	}
 	switch actType {
 	case "Follow":
@@ -844,6 +845,12 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		_, errByKey := s.Store.GetRemoteActorByKeyID(ctx, parsedSig.KeyID)
 		_, errByActor := s.Store.GetRemoteActorByURI(ctx, actActor)
 		if errors.Is(errByKey, store.ErrNotFound) && errors.Is(errByActor, store.ErrNotFound) {
+			if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
+				span.SetAttributes(
+					attribute.String("aegis.activity_type", actType),
+					attribute.String("aegis.inbox_fastpath", "tombstone_delete"),
+				)
+			}
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}

@@ -16,6 +16,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/eidolonlabs-ai/aegispub/internal/config"
 )
 
 // Telemetry holds the logger, OTel tracer/meter, and shutdown hook.
@@ -95,7 +97,10 @@ func Init(ctx context.Context, serviceName, logFormat, logLevel, otlpEndpoint st
 
 	if otlpEndpoint != "" {
 		res, err := resource.New(ctx,
-			resource.WithAttributes(semconv.ServiceName(serviceName)),
+			resource.WithAttributes(
+				semconv.ServiceName(serviceName),
+				semconv.ServiceVersion(config.Version),
+			),
 		)
 		if err != nil {
 			return nil, err

@@ -65,8 +65,7 @@ func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *
 			return st.ClaimDueDeliveryJobs(ctx, n, 2*time.Minute)
 		},
 		Host:   func(j *store.DeliveryJob) string { return hostOf(j.TargetInbox) },
-		Handle: w.deliverOne,
-		Done:   w.done,
+		Handle: w.handleJob,
 		Deferred: func(ctx context.Context, j *store.DeliveryJob, until time.Time) {
 			_ = st.DeferDeliveryJob(ctx, j.ID, until)
 		},
@@ -134,21 +133,25 @@ func (w *Worker) tracer() trace.Tracer {
 	return otel.Tracer("aegispub")
 }
 
-func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) (retErr error) {
+func (w *Worker) handleJob(ctx context.Context, job *store.DeliveryJob) error {
 	ctx, span := w.tracer().Start(ctx, "aegispub.delivery", trace.WithAttributes(
 		attribute.String("aegis.job_id", job.ID),
 		attribute.String("aegis.actor_id", job.LocalActorID),
 		attribute.String("aegis.target_inbox", job.TargetInbox),
 		attribute.Int("aegis.attempt", job.Attempt),
 	))
-	defer func() {
-		if retErr != nil {
-			span.RecordError(retErr)
-			span.SetStatus(codes.Error, retErr.Error())
-		}
-		span.End()
-	}()
+	defer span.End()
 
+	err := w.deliverOne(ctx, job)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	w.done(ctx, job, err)
+	return err
+}
+
+func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
 	keyID, privKey, err := w.privateKey(ctx, job.LocalActorID)
 	if err != nil {
 		return jobs.Permanent(err)

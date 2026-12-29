@@ -5,6 +5,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -133,6 +134,7 @@ func (p *Pool[T]) Run(ctx context.Context) {
 	p.init()
 	t := time.NewTicker(p.Interval)
 	defer t.Stop()
+	var lastClaimErrLog time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -145,7 +147,14 @@ func (p *Pool[T]) Run(ctx context.Context) {
 		for {
 			free := cap(p.sem) - len(p.sem)
 			n, err := p.dispatch(ctx)
-			if err != nil || n == 0 || n < free {
+			if err != nil {
+				if ctx.Err() == nil && time.Since(lastClaimErrLog) >= 30*time.Second {
+					slog.ErrorContext(ctx, "job pool claim failed", "error", err.Error())
+					lastClaimErrLog = time.Now()
+				}
+				break
+			}
+			if n == 0 || n < free {
 				break
 			}
 		}

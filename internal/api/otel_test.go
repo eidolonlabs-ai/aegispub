@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -27,7 +28,12 @@ func TestOTelHealthFilterTraceparentAndDomainSpans(t *testing.T) {
 		otel.SetTextMapPropagator(prevProp)
 	})
 
-	instA := newTestInstance(t, "", "")
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	instA := newTestInstance(t, whSrv.URL, "wh-secret-test")
 	defer instA.cleanup()
 	instB := newTestInstance(t, "", "")
 	defer instB.cleanup()
@@ -70,6 +76,9 @@ func TestOTelHealthFilterTraceparentAndDomainSpans(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated || sponsorOut.ID == "" {
 		t.Fatalf("POST /api/v1/sponsors status=%d id=%q", resp.StatusCode, sponsorOut.ID)
 	}
+	if got := resp.Header.Get("X-Trace-Id"); got != upstreamTraceID {
+		t.Fatalf("expected X-Trace-Id=%s, got %q", upstreamTraceID, got)
+	}
 
 	ended := sr.Ended()
 	if len(ended) == 0 {
@@ -83,14 +92,20 @@ func TestOTelHealthFilterTraceparentAndDomainSpans(t *testing.T) {
 		t.Fatalf("expected parent span_id %s, got %s", upstreamSpanID, got)
 	}
 
-	foundAction := false
+	foundAction, foundReqID := false, false
 	for _, kv := range httpSpan.Attributes() {
 		if string(kv.Key) == "aegis.action" && kv.Value.AsString() == "sponsor.create" {
 			foundAction = true
 		}
+		if string(kv.Key) == "aegis.request_id" && kv.Value.AsString() != "" {
+			foundReqID = true
+		}
 	}
 	if !foundAction {
 		t.Fatalf("expected aegis.action=sponsor.create attribute on span, got %v", httpSpan.Attributes())
+	}
+	if !foundReqID {
+		t.Fatalf("expected aegis.request_id attribute on span, got %v", httpSpan.Attributes())
 	}
 	if len(httpSpan.Events()) == 0 || httpSpan.Events()[0].Name != "aegis.audit" {
 		t.Fatalf("expected aegis.audit event on span, got %v", httpSpan.Events())
@@ -154,8 +169,11 @@ func TestOTelHealthFilterTraceparentAndDomainSpans(t *testing.T) {
 		t.Fatalf("expected enriched sender_handle in MCP read_my_inbox, got %d %s", iresp.StatusCode, idata)
 	}
 
-	foundMCPToolSpan := false
+	foundMCPToolSpan, foundWebhookSpan := false, false
 	for _, s := range sr.Ended() {
+		if s.Name() == "aegispub.webhook.deliver" {
+			foundWebhookSpan = true
+		}
 		for _, kv := range s.Attributes() {
 			if string(kv.Key) == "mcp.tool.name" && kv.Value.AsString() == "read_my_inbox" {
 				foundMCPToolSpan = true
@@ -164,5 +182,8 @@ func TestOTelHealthFilterTraceparentAndDomainSpans(t *testing.T) {
 	}
 	if !foundMCPToolSpan {
 		t.Fatal("expected mcp.tool.name=read_my_inbox attribute on MCP HTTP span")
+	}
+	if !foundWebhookSpan {
+		t.Fatal("expected aegispub.webhook.deliver span from webhook dispatcher")
 	}
 }

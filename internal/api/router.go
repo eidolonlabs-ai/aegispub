@@ -17,6 +17,9 @@ import (
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
 	"github.com/eidolonlabs-ai/aegispub/internal/auth"
@@ -160,7 +163,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
 	return otelhttp.NewHandler(
-		withRequestID(withAccessLog(s.withPublicRateLimit(mux))),
+		withRequestID(s.withAccessLog(withRecover(s.withPublicRateLimit(mux)))),
 		"aegispub.http",
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return r.URL.Path != "/healthz" && r.URL.Path != "/readyz"
@@ -203,6 +206,7 @@ func (s *Server) clientIP(r *http.Request) string {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	bytes  int
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -210,8 +214,42 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	n, err := s.ResponseWriter.Write(p)
+	s.bytes += n
+	return n, err
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
+// withRecover catches panics inside HTTP handlers so they emit trace-correlated JSON logs
+// and mark the active OTel span as ERROR rather than leaking plain-text Go stdlog lines.
+func withRecover(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err := fmt.Errorf("panic: %v", rec)
+				if span := trace.SpanFromContext(r.Context()); span != nil && span.IsRecording() {
+					span.RecordError(err)
+					span.SetStatus(codes.Error, "panic")
+				}
+				slog.ErrorContext(r.Context(), "http panic recovered",
+					"panic", fmt.Sprint(rec),
+					"method", r.Method,
+					"path", r.URL.Path,
+					"request_id", r.Header.Get("X-Request-Id"),
+				)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal_server_error"})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
 // withAccessLog writes one structured log line per request (trace-correlated via the request context).
-func withAccessLog(next http.Handler) http.Handler {
+func (s *Server) withAccessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			next.ServeHTTP(w, r)
@@ -221,14 +259,19 @@ func withAccessLog(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		level := slog.LevelInfo
-		if rec.status >= 500 {
+		switch {
+		case rec.status >= 500:
 			level = slog.LevelError
+		case rec.status == http.StatusUnauthorized || rec.status == http.StatusForbidden || rec.status == http.StatusTooManyRequests:
+			level = slog.LevelWarn
 		}
 		slog.Log(r.Context(), level, "http request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
+			"bytes", rec.bytes,
 			"duration_ms", time.Since(start).Milliseconds(),
+			"client_ip", s.clientIP(r),
 			"request_id", r.Header.Get("X-Request-Id"),
 		)
 	})
@@ -242,6 +285,14 @@ func withRequestID(next http.Handler) http.Handler {
 			r.Header.Set("X-Request-Id", reqID)
 		}
 		w.Header().Set("X-Request-Id", reqID)
+		if span := trace.SpanFromContext(r.Context()); span != nil {
+			if sc := span.SpanContext(); sc.IsValid() {
+				w.Header().Set("X-Trace-Id", sc.TraceID().String())
+			}
+			if span.IsRecording() {
+				span.SetAttributes(attribute.String("aegis.request_id", reqID))
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -160,8 +161,19 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 		Reason:        reason,
 		DiffJSON:      diffRaw,
 	})
-	if decision == "denied" && e.Telemetry != nil && e.Telemetry.Metrics != nil {
-		e.Telemetry.Metrics.GovernanceDenials.Add(ctx, 1)
+	if decision == "denied" {
+		if e.Telemetry != nil && e.Telemetry.Metrics != nil {
+			e.Telemetry.Metrics.GovernanceDenials.Add(ctx, 1)
+		}
+		slog.WarnContext(ctx, "governance action denied",
+			"action", action,
+			"reason", reason,
+			"target_type", targetType,
+			"target_id", targetID,
+			"sponsor_id", sponsorID,
+			"auth_mode", string(mode),
+			"request_id", reqID,
+		)
 	}
 	if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
 		attrs := []attribute.KeyValue{

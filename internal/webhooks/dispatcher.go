@@ -13,6 +13,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
@@ -60,8 +64,7 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 			}
 			return ""
 		},
-		Handle: d.deliverOne,
-		Done:   d.done,
+		Handle: d.handleJob,
 		Deferred: func(ctx context.Context, w *store.WebhookDelivery, until time.Time) {
 			_ = st.DeferWebhookDelivery(ctx, w.ID, until)
 		},
@@ -155,6 +158,31 @@ func (d *Dispatcher) done(ctx context.Context, job *store.WebhookDelivery, err e
 	backoff := time.Duration(10*(1<<min(next, 6))) * time.Second
 	slog.WarnContext(ctx, "webhook failed, will retry", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
 	_ = d.Store.FailWebhookDelivery(ctx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
+}
+
+func (d *Dispatcher) tracer() trace.Tracer {
+	if d.Telemetry != nil && d.Telemetry.Tracer != nil {
+		return d.Telemetry.Tracer
+	}
+	return otel.Tracer("aegispub")
+}
+
+func (d *Dispatcher) handleJob(ctx context.Context, job *store.WebhookDelivery) error {
+	ctx, span := d.tracer().Start(ctx, "aegispub.webhook.deliver", trace.WithAttributes(
+		attribute.String("aegis.delivery_id", job.ID),
+		attribute.String("aegis.event_type", job.EventType),
+		attribute.String("aegis.target_url", job.TargetURL),
+		attribute.Int("aegis.attempt", job.Attempt),
+	))
+	defer span.End()
+
+	err := d.deliverOne(ctx, job)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	d.done(ctx, job, err)
+	return err
 }
 
 func (d *Dispatcher) deliverOne(ctx context.Context, job *store.WebhookDelivery) error {
