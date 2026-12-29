@@ -1,0 +1,35 @@
+# AegisPub Fly.io deployment example (~30 MB RAM, no disk volume required)
+app = "aegispub-social"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  AEGIS_LISTEN_ADDR = ":8080"
+  AEGIS_SCHEME = "https"
+  AEGIS_HOST_DOMAIN = "social.eidolonlabs.ai"
+  AEGIS_ACCOUNT_DOMAIN = "social.eidolonlabs.ai"
+  AEGIS_INSTANCE_NAME = "Eidolon Social"
+  AEGIS_REGISTRATION_MODE = "closed"
+  AEGIS_LOG_FORMAT = "json"
+  AEGIS_LOG_LEVEL = "info"
+  AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS = "fdaa::/16"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "20s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/readyz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

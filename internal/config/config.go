@@ -1,0 +1,204 @@
+package config
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// OIDCIssuerConfig configures a trusted OIDC issuer (Keycloak, Firebase, Authentik, Auth0, etc.).
+type OIDCIssuerConfig struct {
+	Name       string `json:"name"`
+	IssuerURL  string `json:"issuer_url"`
+	Audience   string `json:"audience"`
+	AdminRole  string `json:"admin_role,omitempty"`
+	AdminClaim string `json:"admin_claim,omitempty"`
+}
+
+// Config holds all runtime settings for AegisPub.
+type Config struct {
+	ListenAddr     string
+	Scheme         string
+	HostDomain     string
+	AccountDomain  string
+	DatabaseURL    string
+	MasterKey      []byte
+	AdminAPIKey    string
+
+	InstanceName        string
+	InstanceDescription string
+	AdminContactEmail   string
+	GovernancePolicyURL string
+
+	RegistrationMode       string // closed | oidc_only | invite | open
+	DefaultMaxAgents       int
+	AuthorizedFetch        bool
+	AllowPrivateFederation bool // test-only: allows loopback/private federation targets
+
+	OIDCIssuers []OIDCIssuerConfig
+
+	WebhookURL               string
+	WebhookSecret            string
+	WebhookAllowPrivateCIDRs []netip.Prefix
+
+	LogFormat string // json | text
+	LogLevel  string // debug | info | warn | error
+
+	OTLPEndpoint    string
+	OTELServiceName string
+}
+
+// BaseURL returns the canonical scheme://host URL without trailing slash.
+func (c *Config) BaseURL() string {
+	return fmt.Sprintf("%s://%s", c.Scheme, c.HostDomain)
+}
+
+// ActorURI returns the canonical ActivityPub actor URI for a local handle.
+func (c *Config) ActorURI(handle string) string {
+	return fmt.Sprintf("%s/users/%s", c.BaseURL(), strings.ToLower(strings.TrimSpace(handle)))
+}
+
+// PublicKeyURI returns the canonical ActivityPub public key ID for a local handle.
+func (c *Config) PublicKeyURI(handle string) string {
+	return c.ActorURI(handle) + "#main-key"
+}
+
+// NoteURI returns the canonical ActivityPub note URI for a local handle and note ID.
+func (c *Config) NoteURI(handle, noteID string) string {
+	return fmt.Sprintf("%s/users/%s/notes/%s", c.BaseURL(), strings.ToLower(strings.TrimSpace(handle)), noteID)
+}
+
+// FullHandle returns @handle@account_domain.
+func (c *Config) FullHandle(handle string) string {
+	return fmt.Sprintf("@%s@%s", strings.ToLower(strings.TrimSpace(handle)), c.AccountDomain)
+}
+
+// LoadFromEnv loads and validates AegisPub configuration from environment variables.
+func LoadFromEnv() (*Config, error) {
+	cfg := &Config{
+		ListenAddr:          envOr("AEGIS_LISTEN_ADDR", ":8080"),
+		Scheme:              strings.ToLower(envOr("AEGIS_SCHEME", "https")),
+		HostDomain:          strings.ToLower(strings.TrimSpace(envOr("AEGIS_HOST_DOMAIN", "localhost:8080"))),
+		AccountDomain:       strings.ToLower(strings.TrimSpace(os.Getenv("AEGIS_ACCOUNT_DOMAIN"))),
+		DatabaseURL:         envOr("AEGIS_DATABASE_URL", "sqlite://aegispub.db"),
+		AdminAPIKey:         strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
+		InstanceName:        envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
+		InstanceDescription: envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
+		AdminContactEmail:   strings.TrimSpace(os.Getenv("AEGIS_ADMIN_CONTACT_EMAIL")),
+		GovernancePolicyURL: strings.TrimSpace(os.Getenv("AEGIS_GOVERNANCE_POLICY_URL")),
+		RegistrationMode:    strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
+		DefaultMaxAgents:    envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
+		AuthorizedFetch:     envBool("AEGIS_AUTHORIZED_FETCH", false),
+		AllowPrivateFederation: envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
+		WebhookURL:          strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
+		WebhookSecret:       strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
+		LogFormat:           strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),
+		LogLevel:            strings.ToLower(envOr("AEGIS_LOG_LEVEL", "info")),
+		OTLPEndpoint:        strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		OTELServiceName:     envOr("OTEL_SERVICE_NAME", "aegispub"),
+	}
+
+	if cfg.AccountDomain == "" {
+		cfg.AccountDomain = cfg.HostDomain
+	}
+	if cfg.GovernancePolicyURL == "" {
+		cfg.GovernancePolicyURL = cfg.BaseURL() + "/governance"
+	}
+
+	switch cfg.RegistrationMode {
+	case "closed", "oidc_only", "invite", "open":
+	default:
+		return nil, fmt.Errorf("invalid AEGIS_REGISTRATION_MODE %q (want closed|oidc_only|invite|open)", cfg.RegistrationMode)
+	}
+
+	if cfg.Scheme != "http" && cfg.Scheme != "https" {
+		return nil, fmt.Errorf("invalid AEGIS_SCHEME %q (want http|https)", cfg.Scheme)
+	}
+
+	masterRaw := strings.TrimSpace(os.Getenv("AEGIS_MASTER_KEY"))
+	if masterRaw == "" {
+		if cfg.Scheme == "https" && !strings.HasPrefix(cfg.HostDomain, "localhost") {
+			return nil, errors.New("AEGIS_MASTER_KEY is required in production (32-byte hex or passphrase)")
+		}
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return nil, err
+		}
+		cfg.MasterKey = buf
+	} else if decoded, err := hex.DecodeString(masterRaw); err == nil && len(decoded) == 32 {
+		cfg.MasterKey = decoded
+	} else {
+		sum := sha256.Sum256([]byte(masterRaw))
+		cfg.MasterKey = sum[:]
+	}
+
+	if rawIssuers := strings.TrimSpace(os.Getenv("AEGIS_OIDC_ISSUERS")); rawIssuers != "" {
+		if strings.HasPrefix(rawIssuers, "[") {
+			if err := json.Unmarshal([]byte(rawIssuers), &cfg.OIDCIssuers); err != nil {
+				return nil, fmt.Errorf("parse AEGIS_OIDC_ISSUERS json: %w", err)
+			}
+		} else {
+			for i, part := range strings.Split(rawIssuers, ",") {
+				u := strings.TrimSpace(part)
+				if u != "" {
+					cfg.OIDCIssuers = append(cfg.OIDCIssuers, OIDCIssuerConfig{
+						Name:      fmt.Sprintf("issuer-%d", i+1),
+						IssuerURL: u,
+						Audience:  strings.TrimSpace(os.Getenv("AEGIS_OIDC_AUDIENCE")),
+						AdminRole: envOr("AEGIS_OIDC_ADMIN_ROLE", "aegis-admin"),
+					})
+				}
+			}
+		}
+	}
+
+	if rawCIDRs := strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS")); rawCIDRs != "" {
+		for _, part := range strings.Split(rawCIDRs, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(p)
+			if err != nil {
+				return nil, fmt.Errorf("parse AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS %q: %w", p, err)
+			}
+			cfg.WebhookAllowPrivateCIDRs = append(cfg.WebhookAllowPrivateCIDRs, prefix)
+		}
+	}
+
+	return cfg, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}

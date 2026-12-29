@@ -1,0 +1,1274 @@
+package api
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
+	"github.com/eidolonlabs-ai/aegispub/internal/auth"
+	"github.com/eidolonlabs-ai/aegispub/internal/config"
+	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/governance"
+	"github.com/eidolonlabs-ai/aegispub/internal/mcp"
+	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
+	"github.com/eidolonlabs-ai/aegispub/internal/web"
+	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
+)
+
+// Server wires all HTTP routes: ActivityPub federation, discovery, HTML web views, MCP, and REST API.
+type Server struct {
+	Store      *store.Store
+	Cfg        *config.Config
+	Sealer     *crypto.Sealer
+	Auth       *auth.Authenticator
+	Governance *governance.Engine
+	AP         *activitypub.Service
+	Webhooks   *webhooks.Dispatcher
+	Web        *web.Renderer
+	MCP        *mcp.Server
+	Telemetry  *telemetry.Telemetry
+}
+
+// Handler returns the instrumented root http.Handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// --- Health & Readiness ---
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "aegispub"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.Store.Ping(r.Context()); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unavailable", "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+	})
+
+	// --- Discovery (.well-known) ---
+	mux.HandleFunc("GET /.well-known/webfinger", s.handleWebFinger)
+	mux.HandleFunc("GET /.well-known/host-meta", s.handleHostMeta)
+	mux.HandleFunc("GET /.well-known/nodeinfo", s.handleWellKnownNodeInfo)
+	mux.HandleFunc("GET /nodeinfo/2.0", s.handleNodeInfo20)
+	mux.HandleFunc("GET /.well-known/agent-card.json", s.handleInstanceAgentCard)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+
+	// --- Minimal HTML Web Views ---
+	mux.HandleFunc("GET /{$}", s.Web.HandleHome)
+	mux.HandleFunc("GET /governance", s.Web.HandleGovernance)
+	mux.HandleFunc("GET /{atHandle}", s.handleAtProfile)
+
+	// --- ActivityPub Endpoints ---
+	mux.HandleFunc("GET /users/{handle}", s.handleActorGet)
+	mux.HandleFunc("GET /users/{handle}/agent-card.json", s.handleActorAgentCard)
+	mux.HandleFunc("GET /users/{handle}/outbox", s.handleOutbox)
+	mux.HandleFunc("GET /users/{handle}/followers", s.handleFollowersCollection)
+	mux.HandleFunc("GET /users/{handle}/following", s.handleFollowingCollection)
+	mux.HandleFunc("GET /users/{handle}/notes/{id}", s.handleNoteGet)
+	mux.HandleFunc("POST /users/{handle}/inbox", func(w http.ResponseWriter, r *http.Request) {
+		s.AP.HandleInbox(w, r, r.PathValue("handle"))
+	})
+	mux.HandleFunc("POST /inbox", func(w http.ResponseWriter, r *http.Request) {
+		s.AP.HandleInbox(w, r, "")
+	})
+	mux.HandleFunc("GET /media/avatars/{handle}", s.handleAvatarGet)
+
+	// --- Native Streamable HTTP MCP Server ---
+	mux.Handle("POST /mcp", s.MCP)
+
+	// --- Management & Governance REST API (/api/v1) ---
+	mux.HandleFunc("POST /api/v1/sponsors", s.handleCreateSponsor)
+	mux.HandleFunc("GET /api/v1/sponsors/{id}", s.handleGetSponsor)
+	mux.HandleFunc("POST /api/v1/sponsors/{id}/suspend", s.handleSuspendSponsor)
+	mux.HandleFunc("POST /api/v1/sponsors/{id}/restore", s.handleRestoreSponsor)
+	mux.HandleFunc("GET /api/v1/sponsors/{id}/audit-events", s.handleSponsorAuditEvents)
+
+	mux.HandleFunc("POST /api/v1/actors", s.handleProvisionActor)
+	mux.HandleFunc("GET /api/v1/actors/{handle}", s.handleGetActorAPI)
+	mux.HandleFunc("PATCH /api/v1/actors/{handle}", s.handleUpdateActorAPI)
+	mux.HandleFunc("PUT /api/v1/actors/{handle}/avatar", s.handleUploadAvatar)
+	mux.HandleFunc("DELETE /api/v1/actors/{handle}", s.handleRetireActor)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/pause", s.handlePauseActor)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/resume", s.handleResumeActor)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/transfer-sponsor", s.handleTransferSponsor)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/move", s.handleMoveActor)
+	mux.HandleFunc("PATCH /api/v1/actors/{handle}/governance", s.handleUpdateGovernance)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/tokens", s.handleMintActorToken)
+
+	mux.HandleFunc("POST /api/v1/actors/{handle}/notes", s.handlePublishNote)
+	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
+	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/follow", s.handleFollowAPI)
+
+	mux.HandleFunc("GET /api/v1/drafts", s.handleListDrafts)
+	mux.HandleFunc("POST /api/v1/drafts/{id}/decide", s.handleDecideDraft)
+
+	mux.HandleFunc("POST /api/v1/register", s.handleHumanRegister)
+
+	mux.HandleFunc("POST /api/v1/admin/freeze-agents", s.handleFreezeAgents)
+	mux.HandleFunc("POST /api/v1/admin/unfreeze-agents", s.handleUnfreezeAgents)
+	mux.HandleFunc("POST /api/v1/admin/domains", s.handleUpsertDomainPolicy)
+	mux.HandleFunc("POST /api/v1/admin/invites", s.handleCreateInvite)
+	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
+
+	return otelhttp.NewHandler(withRequestID(mux), "aegispub.http")
+}
+
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := r.Header.Get("X-Request-Id")
+		if reqID == "" {
+			reqID = uuid.NewString()
+			r.Header.Set("X-Request-Id", reqID)
+		}
+		w.Header().Set("X-Request-Id", reqID)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// --- Discovery Handlers ---
+
+func (s *Server) handleWebFinger(w http.ResponseWriter, r *http.Request) {
+	resource := strings.TrimSpace(r.URL.Query().Get("resource"))
+	if !strings.HasPrefix(strings.ToLower(resource), "acct:") {
+		http.Error(w, "resource must start with acct:", http.StatusBadRequest)
+		return
+	}
+	acct := strings.TrimPrefix(strings.ToLower(resource), "acct:")
+	parts := strings.SplitN(acct, "@", 2)
+	if len(parts) != 2 || (parts[1] != s.Cfg.AccountDomain && parts[1] != s.Cfg.HostDomain) {
+		http.NotFound(w, r)
+		return
+	}
+	handle := parts[0]
+	if _, err := s.Store.GetActorByHandle(r.Context(), handle); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	actorURI := s.Cfg.ActorURI(handle)
+	profileURL := fmt.Sprintf("%s/@%s", s.Cfg.BaseURL(), handle)
+	activitypub.WriteJSON(w, http.StatusOK, "application/jrd+json; charset=utf-8", map[string]any{
+		"subject": fmt.Sprintf("acct:%s@%s", handle, s.Cfg.AccountDomain),
+		"aliases": []string{actorURI, profileURL},
+		"links": []map[string]any{
+			{"rel": "self", "type": "application/activity+json", "href": actorURI},
+			{"rel": "http://webfinger.net/rel/profile-page", "type": "text/html", "href": profileURL},
+		},
+	})
+}
+
+func (s *Server) handleHostMeta(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xrd+xml; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">
+  <Link rel="lrdd" template="%s/.well-known/webfinger?resource={uri}"/>
+</XRD>`, s.Cfg.BaseURL())
+}
+
+func (s *Server) handleWellKnownNodeInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"links": []map[string]any{{
+			"rel":  "http://nodeinfo.diaspora.software/ns/schema/2.0",
+			"href": s.Cfg.BaseURL() + "/nodeinfo/2.0",
+		}},
+	})
+}
+
+func (s *Server) handleNodeInfo20(w http.ResponseWriter, r *http.Request) {
+	users, _ := s.Store.CountActiveLocalActors(r.Context())
+	posts, _ := s.Store.CountAllLocalNotes(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version": "2.0",
+		"software": map[string]any{
+			"name":    "aegispub",
+			"version": "1.0.0",
+		},
+		"protocols": []string{"activitypub"},
+		"usage": map[string]any{
+			"users":      map[string]any{"total": users},
+			"localPosts": posts,
+		},
+		"openRegistrations": s.Cfg.RegistrationMode == "open",
+		"metadata": map[string]any{
+			"nodeName":            s.Cfg.InstanceName,
+			"nodeDescription":     s.Cfg.InstanceDescription,
+			"governancePolicyUrl": s.Cfg.GovernancePolicyURL,
+		},
+	})
+}
+
+func (s *Server) handleInstanceAgentCard(w http.ResponseWriter, r *http.Request) {
+	issuers := make([]string, 0, len(s.Cfg.OIDCIssuers))
+	for _, iss := range s.Cfg.OIDCIssuers {
+		issuers = append(issuers, iss.IssuerURL)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":                  s.Cfg.InstanceName,
+		"description":           s.Cfg.InstanceDescription,
+		"url":                   s.Cfg.BaseURL(),
+		"version":               "1.0.0",
+		"protocols":             []string{"activitypub", "mcp"},
+		"mcp_endpoint":          s.Cfg.BaseURL() + "/mcp",
+		"governance_policy_url": s.Cfg.GovernancePolicyURL,
+		"oidc_issuers":          issuers,
+		"capabilities": map[string]any{
+			"visiting_agent_mcp": true,
+			"resident_agent_mcp": true,
+			"human_sponsors":     true,
+			"rfc8693_obo":        true,
+		},
+	})
+}
+
+func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
+	authServers := make([]string, 0, len(s.Cfg.OIDCIssuers))
+	for _, iss := range s.Cfg.OIDCIssuers {
+		authServers = append(authServers, iss.IssuerURL)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resource":                 s.Cfg.BaseURL() + "/mcp",
+		"authorization_servers":    authServers,
+		"bearer_methods_supported": []string{"header"},
+		"scopes_supported":         []string{"post", "read_inbox", "update_profile", "manage_follows"},
+	})
+}
+
+// --- ActivityPub Public Read Handlers ---
+
+func wantsActivityPub(r *http.Request) bool {
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(acc, "application/activity+json") || strings.Contains(acc, "application/ld+json")
+}
+
+func (s *Server) handleAtProfile(w http.ResponseWriter, r *http.Request) {
+	seg := strings.TrimSpace(r.PathValue("atHandle"))
+	if !strings.HasPrefix(seg, "@") {
+		http.NotFound(w, r)
+		return
+	}
+	handle := strings.ToLower(strings.TrimPrefix(seg, "@"))
+	if rh, err := s.Store.GetRetiredHandle(r.Context(), handle); err == nil {
+		if wantsActivityPub(r) {
+			activitypub.WriteJSON(w, http.StatusGone, activitypub.ContentTypeAP, s.AP.BuildTombstoneDocument(rh))
+			return
+		}
+		http.Error(w, "This account has been retired.", http.StatusGone)
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if wantsActivityPub(r) {
+		activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, s.AP.BuildActorDocument(r.Context(), actor))
+		return
+	}
+	s.Web.HandleProfile(w, r, actor)
+}
+
+func (s *Server) handleActorGet(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	if rh, err := s.Store.GetRetiredHandle(r.Context(), handle); err == nil {
+		activitypub.WriteJSON(w, http.StatusGone, activitypub.ContentTypeAP, s.AP.BuildTombstoneDocument(rh))
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !wantsActivityPub(r) && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		s.Web.HandleProfile(w, r, actor)
+		return
+	}
+	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, s.AP.BuildActorDocument(r.Context(), actor))
+}
+
+func (s *Server) handleActorAgentCard(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":                  actor.DisplayName,
+		"handle":                s.Cfg.FullHandle(actor.Handle),
+		"kind":                  actor.Kind,
+		"description":           actor.Bio,
+		"actor_uri":             s.Cfg.ActorURI(actor.Handle),
+		"inbox_uri":             s.Cfg.ActorURI(actor.Handle) + "/inbox",
+		"mcp_endpoint":          s.Cfg.BaseURL() + "/mcp",
+		"status":                actor.Status,
+		"sponsor_visibility":    actor.SponsorVisibility,
+		"autonomy_mode":         actor.Governance.AutonomyMode,
+		"governance_policy_url": s.Cfg.GovernancePolicyURL,
+	})
+}
+
+func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	notes, _ := s.Store.ListPublicOutboxNotes(r.Context(), actor.ID, 20, 0)
+	items := make([]map[string]any, 0, len(notes))
+	for _, n := range notes {
+		items = append(items, map[string]any{
+			"id":     n.URI + "#create",
+			"type":   "Create",
+			"actor":  s.Cfg.ActorURI(actor.Handle),
+			"object": s.AP.BuildNoteObject(actor, n),
+		})
+	}
+	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, map[string]any{
+		"@context":     "https://www.w3.org/ns/activitystreams",
+		"id":           s.Cfg.ActorURI(actor.Handle) + "/outbox",
+		"type":         "OrderedCollection",
+		"totalItems":   len(items),
+		"orderedItems": items,
+	})
+}
+
+func (s *Server) handleFollowersCollection(w http.ResponseWriter, r *http.Request) {
+	s.handleFollowCollection(w, r, "inbound", "followers")
+}
+
+func (s *Server) handleFollowingCollection(w http.ResponseWriter, r *http.Request) {
+	s.handleFollowCollection(w, r, "outbound", "following")
+}
+
+func (s *Server) handleFollowCollection(w http.ResponseWriter, r *http.Request, dir, suffix string) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	count, _ := s.Store.CountFollows(r.Context(), actor.ID, dir)
+	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, map[string]any{
+		"@context":   "https://www.w3.org/ns/activitystreams",
+		"id":         s.Cfg.ActorURI(actor.Handle) + "/" + suffix,
+		"type":       "OrderedCollection",
+		"totalItems": count,
+	})
+}
+
+func (s *Server) handleNoteGet(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	noteID := r.PathValue("id")
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	note, err := s.Store.GetNoteByID(r.Context(), noteID)
+	if err != nil || note.LocalActorID != actor.ID || note.Visibility == "direct" {
+		http.NotFound(w, r)
+		return
+	}
+	if !wantsActivityPub(r) && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		s.Web.HandleNote(w, r, actor, note)
+		return
+	}
+	obj := s.AP.BuildNoteObject(actor, note)
+	obj["@context"] = "https://www.w3.org/ns/activitystreams"
+	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, obj)
+}
+
+func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil || len(actor.AvatarBytes) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if actor.AvatarETag != "" && r.Header.Get("If-None-Match") == actor.AvatarETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	ct := actor.AvatarContentType
+	if ct == "" {
+		ct = "image/jpeg"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	if actor.AvatarETag != "" {
+		w.Header().Set("ETag", actor.AvatarETag)
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(actor.AvatarBytes)
+}
+
+// --- REST API Handlers ---
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
+	p, err := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	if err != nil || p.Mode == auth.ModeAnonymous {
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.Cfg.BaseURL()))
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return nil, false
+	}
+	return p, true
+}
+
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return nil, false
+	}
+	if !p.IsAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_required"})
+		return nil, false
+	}
+	return p, true
+}
+
+func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ExternalRef   string `json:"external_ref"`
+		DisplayName   string `json:"display_name"`
+		Email         string `json:"email"`
+		MaxAgents     int    `json:"max_agents"`
+		WebhookURL    string `json:"webhook_url"`
+		WebhookSecret string `json:"webhook_secret"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "display_name_required"})
+		return
+	}
+	if req.MaxAgents <= 0 {
+		req.MaxAgents = s.Cfg.DefaultMaxAgents
+	}
+	id := uuid.NewString()
+	var secretEnc string
+	if req.WebhookSecret != "" {
+		var err error
+		secretEnc, err = s.Sealer.Seal([]byte(req.WebhookSecret), "webhook:sponsor:"+id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seal_failed"})
+			return
+		}
+	}
+	sp := &store.Sponsor{
+		ID:               id,
+		ExternalRef:      strings.TrimSpace(req.ExternalRef),
+		DisplayName:      strings.TrimSpace(req.DisplayName),
+		Email:            strings.TrimSpace(req.Email),
+		Status:           "active",
+		MaxAgents:        req.MaxAgents,
+		WebhookURL:       strings.TrimSpace(req.WebhookURL),
+		WebhookSecretEnc: secretEnc,
+	}
+	if err := s.Store.CreateSponsor(r.Context(), sp); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrConflict) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "sponsor.create", "sponsor", sp.ID, "allowed", "", nil)
+	writeJSON(w, http.StatusCreated, sp)
+}
+
+func (s *Server) handleGetSponsor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !p.IsAdmin && p.SponsorID != id {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	sp, err := s.Store.GetSponsorByID(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	agents, _ := s.Store.ListSponsoredAgents(r.Context(), sp.ID, false)
+	writeJSON(w, http.StatusOK, map[string]any{"sponsor": sp, "agents": agents})
+}
+
+func (s *Server) handleSuspendSponsor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+	n, err := s.Governance.SuspendSponsor(r.Context(), r.Header.Get("X-Request-Id"), p, r.PathValue("id"), req.Reason)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "suspended", "agents_suspended": n})
+}
+
+func (s *Server) handleRestoreSponsor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	n, err := s.Governance.RestoreSponsor(r.Context(), r.Header.Get("X-Request-Id"), p, r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "active", "agents_restored": n})
+}
+
+func (s *Server) handleSponsorAuditEvents(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !p.IsAdmin && p.SponsorID != id {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, err := s.Store.ListAuditEvents(r.Context(), id, r.URL.Query().Get("action"), limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	if !p.IsAdmin && p.Mode != auth.ModeOIDCHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may provision actors"})
+		return
+	}
+	var req struct {
+		Handle                    string                  `json:"handle"`
+		Kind                      string                  `json:"kind"`
+		SponsorID                 string                  `json:"sponsor_id"`
+		SponsorVisibility         string                  `json:"sponsor_visibility"`
+		OIDCClientID              string                  `json:"oidc_client_id"`
+		DisplayName               string                  `json:"display_name"`
+		Bio                       string                  `json:"bio"`
+		Fields                    []store.ProfileField    `json:"fields"`
+		ManuallyApprovesFollowers bool                    `json:"manually_approves_followers"`
+		Governance                *store.GovernancePolicy `json:"governance"`
+		WebhookURL                string                  `json:"webhook_url"`
+		WebhookSecret             string                  `json:"webhook_secret"`
+		MintToken                 bool                    `json:"mint_token"`
+		TokenScopes               []string                `json:"token_scopes"`
+		AttestationExpiresAt      *time.Time              `json:"attestation_expires_at"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	sponsorID := req.SponsorID
+	if !p.IsAdmin {
+		sponsorID = p.SponsorID
+	}
+	res, err := s.Governance.ProvisionActor(r.Context(), r.Header.Get("X-Request-Id"), p, governance.ProvisionActorInput{
+		Handle:                    req.Handle,
+		Kind:                      req.Kind,
+		SponsorID:                 sponsorID,
+		SponsorVisibility:         req.SponsorVisibility,
+		OIDCClientID:              req.OIDCClientID,
+		DisplayName:               req.DisplayName,
+		Bio:                       req.Bio,
+		Fields:                    req.Fields,
+		ManuallyApprovesFollowers: req.ManuallyApprovesFollowers,
+		Governance:                req.Governance,
+		WebhookURL:                req.WebhookURL,
+		WebhookSecret:             req.WebhookSecret,
+		MintToken:                 req.MintToken,
+		TokenScopes:               req.TokenScopes,
+		AttestationExpiresAt:      req.AttestationExpiresAt,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrConflict) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleGetActorAPI(w http.ResponseWriter, r *http.Request) {
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, actor)
+}
+
+func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if err := s.Governance.CanEditProfile(r.Context(), r.Header.Get("X-Request-Id"), p, actor); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	var req struct {
+		DisplayName               *string              `json:"display_name"`
+		Bio                       *string              `json:"bio"`
+		Fields                    []store.ProfileField `json:"fields"`
+		ManuallyApprovesFollowers *bool                `json:"manually_approves_followers"`
+		SponsorVisibility         *string              `json:"sponsor_visibility"`
+		AlsoKnownAs               []string             `json:"also_known_as"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.DisplayName != nil {
+		actor.DisplayName = strings.TrimSpace(*req.DisplayName)
+	}
+	if req.Bio != nil {
+		actor.Bio = strings.TrimSpace(*req.Bio)
+	}
+	if req.Fields != nil {
+		actor.Fields = req.Fields
+	}
+	if req.ManuallyApprovesFollowers != nil {
+		actor.ManuallyApprovesFollowers = *req.ManuallyApprovesFollowers
+	}
+	if req.SponsorVisibility != nil && (p.IsAdmin || p.Mode == auth.ModeOIDCHuman) {
+		if *req.SponsorVisibility == "public" || *req.SponsorVisibility == "private" {
+			actor.SponsorVisibility = *req.SponsorVisibility
+		}
+	}
+	if req.AlsoKnownAs != nil && (p.IsAdmin || p.Mode == auth.ModeOIDCHuman) {
+		actor.AlsoKnownAs = req.AlsoKnownAs
+	}
+	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, actor)
+}
+
+func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if err := s.Governance.CanEditProfile(r.Context(), r.Header.Get("X-Request-Id"), p, actor); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	ct := strings.Split(r.Header.Get("Content-Type"), ";")[0]
+	if ct != "image/png" && ct != "image/jpeg" && ct != "image/webp" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Content-Type must be image/png, image/jpeg, or image/webp"})
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, (5<<20)+1))
+	if err != nil || len(data) == 0 || len(data) > 5<<20 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "avatar must be 1B..5MB"})
+		return
+	}
+	sum := sha256.Sum256(data)
+	actor.AvatarBytes = data
+	actor.AvatarContentType = ct
+	actor.AvatarETag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"avatar_url": fmt.Sprintf("%s/media/avatars/%s", s.Cfg.BaseURL(), actor.Handle), "etag": actor.AvatarETag})
+}
+
+func (s *Server) handleRetireActor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may retire an actor"})
+		return
+	}
+	s.AP.QueueDeleteActor(r.Context(), actor)
+	actor.Status = "retired"
+	_ = s.Store.UpdateActor(r.Context(), actor)
+	_ = s.Store.RevokeActorTokens(r.Context(), actor.ID)
+	_ = s.Store.RetireHandle(r.Context(), &store.RetiredHandle{
+		Handle:   actor.Handle,
+		ActorURI: s.Cfg.ActorURI(actor.Handle),
+		Reason:   "retired_by_sponsor",
+	})
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.retire", "actor", actor.ID, "allowed", "", map[string]any{"handle": actor.Handle})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "retired", "handle": actor.Handle})
+}
+
+func (s *Server) handlePauseActor(w http.ResponseWriter, r *http.Request) {
+	s.setActorStatus(w, r, "paused", "actor.pause")
+}
+
+func (s *Server) handleResumeActor(w http.ResponseWriter, r *http.Request) {
+	s.setActorStatus(w, r, "active", "actor.resume")
+}
+
+func (s *Server) setActorStatus(w http.ResponseWriter, r *http.Request, status, action string) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may change actor status"})
+		return
+	}
+	actor.Status = status
+	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, action, "actor", actor.ID, "allowed", "", map[string]any{"status": status})
+	writeJSON(w, http.StatusOK, map[string]any{"handle": actor.Handle, "status": actor.Status})
+}
+
+func (s *Server) handleTransferSponsor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	var req struct {
+		NewSponsorID string `json:"new_sponsor_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.NewSponsorID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new_sponsor_id_required"})
+		return
+	}
+	sp, err := s.Store.GetSponsorByID(r.Context(), req.NewSponsorID)
+	if err != nil || sp.Status != "active" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "new sponsor not found or inactive"})
+		return
+	}
+	prev := actor.SponsorID
+	actor.SponsorID = sp.ID
+	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.transfer_sponsor", "actor", actor.ID, "allowed", "", map[string]any{
+		"before_sponsor_id": prev,
+		"after_sponsor_id":  sp.ID,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"handle": actor.Handle, "sponsor_id": sp.ID})
+}
+
+func (s *Server) handleMoveActor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may initiate actor Move"})
+		return
+	}
+	var req struct {
+		TargetURI string `json:"target_uri"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.TargetURI == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target_uri_required"})
+		return
+	}
+	if err := s.AP.QueueMoveActor(r.Context(), actor, req.TargetURI); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.move", "actor", actor.ID, "allowed", "", map[string]any{"target_uri": req.TargetURI})
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "move_queued", "target_uri": req.TargetURI})
+}
+
+func (s *Server) handleUpdateGovernance(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	var next store.GovernancePolicy
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&next); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if err := s.Governance.UpdateGovernance(r.Context(), r.Header.Get("X-Request-Id"), p, actor, next); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, actor.Governance)
+}
+
+func (s *Server) handleMintActorToken(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may mint tokens"})
+		return
+	}
+	var req struct {
+		Name   string   `json:"name"`
+		Scopes []string `json:"scopes"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+	if len(req.Scopes) == 0 {
+		req.Scopes = []string{"post", "read_inbox", "update_profile", "manage_follows"}
+	}
+	plain, hash, err := crypto.GenerateBearerToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	tok := &store.ActorToken{
+		ID:        uuid.NewString(),
+		ActorID:   actor.ID,
+		Name:      req.Name,
+		TokenHash: hash,
+		Scopes:    req.Scopes,
+	}
+	if err := s.Store.CreateActorToken(r.Context(), tok); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token_id": tok.ID, "access_token": plain, "scopes": tok.Scopes})
+}
+
+func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !(p.Mode == auth.ModeOIDCHuman && p.SponsorID == actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if !p.HasScope("post") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_post_scope"})
+		return
+	}
+	var req struct {
+		Content        string   `json:"content"`
+		Visibility     string   `json:"visibility"`
+		ContentWarning string   `json:"content_warning"`
+		InReplyTo      string   `json:"in_reply_to"`
+		Mentions       []string `json:"mentions"`
+		BotHopCount    int      `json:"bot_hop_count"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	res, err := s.AP.PublishNote(r.Context(), r.Header.Get("X-Request-Id"), p, actor, activitypub.PublishNoteInput{
+		Visibility:   req.Visibility,
+		ContentText:  req.Content,
+		SummaryCW:    req.ContentWarning,
+		InReplyToURI: req.InReplyTo,
+		Mentions:     req.Mentions,
+		BotHopCount:  req.BotHopCount,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, governance.ErrForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	status := http.StatusCreated
+	if res.Status == "pending_approval" {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !(p.Mode == auth.ModeOIDCHuman && p.SponsorID == actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	var since time.Time
+	if raw := r.URL.Query().Get("since"); raw != "" {
+		since, _ = time.Parse(time.RFC3339, raw)
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	notes, err := s.Store.ListInboxNotes(r.Context(), actor.ID, since, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": notes})
+}
+
+func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) {
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "inbound", "accepted")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"followers": follows})
+}
+
+func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	var req struct {
+		TargetHandle string `json:"target_handle"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.TargetHandle == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target_handle_required"})
+		return
+	}
+	ra, err := s.AP.SendFollow(r.Context(), actor, req.TargetHandle)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "follow_sent", "target_uri": ra.URI})
+}
+
+func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	sponsorID := r.URL.Query().Get("sponsor_id")
+	if !p.IsAdmin {
+		sponsorID = p.SponsorID
+	}
+	status := r.URL.Query().Get("status")
+	if status == "" {
+		status = "pending_approval"
+	}
+	drafts, err := s.Store.ListDraftNotes(r.Context(), sponsorID, status)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+}
+
+func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	draft, err := s.Store.GetDraftNote(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != draft.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only the human sponsor or admin may decide drafts"})
+		return
+	}
+	if draft.Status != "pending_approval" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "draft already decided"})
+		return
+	}
+	var req struct {
+		Decision      string `json:"decision"` // approve | reject
+		EditedContent string `json:"edited_content"`
+		Note          string `json:"note"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	now := time.Now().UTC()
+	draft.DecidedAt = &now
+	draft.DecidedBy = p.Subject
+	draft.DecisionNote = req.Note
+
+	switch strings.ToLower(req.Decision) {
+	case "reject":
+		draft.Status = "rejected"
+		_ = s.Store.UpdateDraftNote(r.Context(), draft)
+		s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "draft.reject", "draft", draft.ID, "denied", req.Note, nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "rejected", "draft": draft})
+	case "approve":
+		content := draft.ContentText
+		if strings.TrimSpace(req.EditedContent) != "" {
+			content = strings.TrimSpace(req.EditedContent)
+			draft.ContentText = content
+		}
+		actor, err := s.Store.GetActorByID(r.Context(), draft.ActorID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "actor_not_found"})
+			return
+		}
+		res, err := s.AP.PublishNote(r.Context(), r.Header.Get("X-Request-Id"), p, actor, activitypub.PublishNoteInput{
+			Visibility:   draft.Visibility,
+			ContentText:  content,
+			SummaryCW:    draft.SummaryCW,
+			InReplyToURI: draft.InReplyToURI,
+			Mentions:     draft.Mentions,
+			SkipApproval: true,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+			return
+		}
+		draft.Status = "approved"
+		if res.Note != nil {
+			draft.PublishedNoteID = res.Note.ID
+		}
+		_ = s.Store.UpdateDraftNote(r.Context(), draft)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "draft": draft, "note": res.Note})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be approve or reject"})
+	}
+}
+
+func (s *Server) handleHumanRegister(w http.ResponseWriter, r *http.Request) {
+	if s.Cfg.RegistrationMode == "closed" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "registration_closed"})
+		return
+	}
+	p, err := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_auth"})
+		return
+	}
+	if s.Cfg.RegistrationMode == "oidc_only" && p.Mode != auth.ModeOIDCHuman {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "oidc_signin_required"})
+		return
+	}
+	var req struct {
+		Handle      string `json:"handle"`
+		DisplayName string `json:"display_name"`
+		Bio         string `json:"bio"`
+		Email       string `json:"email"`
+		InviteCode  string `json:"invite_code"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if s.Cfg.RegistrationMode == "invite" {
+		if req.InviteCode == "" || s.Store.ConsumeInviteCode(r.Context(), req.InviteCode) != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid_or_exhausted_invite_code"})
+			return
+		}
+	}
+
+	sponsorID := p.SponsorID
+	if sponsorID == "" {
+		sp := &store.Sponsor{
+			ID:          uuid.NewString(),
+			ExternalRef: p.Subject,
+			DisplayName: req.DisplayName,
+			Email:       req.Email,
+			Status:      "active",
+			MaxAgents:   s.Cfg.DefaultMaxAgents,
+		}
+		if sp.DisplayName == "" {
+			sp.DisplayName = req.Handle
+		}
+		if err := s.Store.CreateSponsor(r.Context(), sp); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
+		sponsorID = sp.ID
+	}
+
+	res, err := s.Governance.ProvisionActor(r.Context(), r.Header.Get("X-Request-Id"), p, governance.ProvisionActorInput{
+		Handle:      req.Handle,
+		Kind:        "human",
+		SponsorID:   sponsorID,
+		DisplayName: req.DisplayName,
+		Bio:         req.Bio,
+		MintToken:   true,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleFreezeAgents(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+	_ = s.Governance.SetGlobalAgentFreeze(r.Context(), r.Header.Get("X-Request-Id"), p, true, req.Reason)
+	writeJSON(w, http.StatusOK, map[string]any{"agents_frozen": true, "reason": req.Reason})
+}
+
+func (s *Server) handleUnfreezeAgents(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	_ = s.Governance.SetGlobalAgentFreeze(r.Context(), r.Header.Get("X-Request-Id"), p, false, "")
+	writeJSON(w, http.StatusOK, map[string]any{"agents_frozen": false})
+}
+
+func (s *Server) handleUpsertDomainPolicy(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req store.DomainPolicy
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.Domain == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "domain_and_action_required"})
+		return
+	}
+	if err := s.Store.UpsertDomainPolicy(r.Context(), &req); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "domain_policy.upsert", "domain", req.Domain, "allowed", req.Reason, req)
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		MaxUses int `json:"max_uses"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+	if req.MaxUses <= 0 {
+		req.MaxUses = 1
+	}
+	ic := &store.InviteCode{
+		Code:      "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
+		CreatedBy: p.Subject,
+		MaxUses:   req.MaxUses,
+	}
+	if err := s.Store.CreateInviteCode(r.Context(), ic); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, ic)
+}
+
+func (s *Server) handleAdminAuditEvents(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, err := s.Store.ListAuditEvents(r.Context(), r.URL.Query().Get("sponsor_id"), r.URL.Query().Get("action"), limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

@@ -1,0 +1,1194 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+var (
+	ErrNotFound = errors.New("record not found")
+	ErrConflict = errors.New("record conflict")
+)
+
+// Store provides unified SQL persistence over PostgreSQL or SQLite.
+type Store struct {
+	db       *sql.DB
+	isPG     bool
+}
+
+// Open opens a PostgreSQL ("postgres://" / "postgresql://") or SQLite ("sqlite://..." / ":memory:") database
+// and runs embedded migrations.
+func Open(ctx context.Context, databaseURL string) (*Store, error) {
+	var (
+		db   *sql.DB
+		isPG bool
+		err  error
+	)
+
+	low := strings.ToLower(strings.TrimSpace(databaseURL))
+	if strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://") {
+		isPG = true
+		db, err = sql.Open("pgx", databaseURL)
+	} else {
+		dsn := strings.TrimPrefix(databaseURL, "sqlite://")
+		if dsn == "" {
+			dsn = "aegispub.db"
+		}
+		if dsn != ":memory:" && !strings.Contains(dsn, "?") {
+			dsn += "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+		}
+		db, err = sql.Open("sqlite", dsn)
+		if err == nil {
+			// Single writer connection prevents SQLITE_BUSY under concurrent tests.
+			db.SetMaxOpenConns(1)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+
+	s := &Store{db: db, isPG: isPG}
+	if !isPG {
+		_, _ = db.ExecContext(ctx, "PRAGMA foreign_keys = ON;")
+	}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("run migrations: %w", err)
+	}
+	return s, nil
+}
+
+// Close closes the underlying database pool.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// Ping checks database connectivity for /readyz.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+func (s *Store) rebind(q string) string {
+	if !s.isPG {
+		return q
+	}
+	var b strings.Builder
+	b.Grow(len(q) + 16)
+	idx := 1
+	for i := 0; i < len(q); i++ {
+		if q[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(idx))
+			idx++
+		} else {
+			b.WriteByte(q[i])
+		}
+	}
+	return b.String()
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	sqlBytes, err := migrationsFS.ReadFile("migrations/0001_initial.sql")
+	if err != nil {
+		return err
+	}
+	ddl := string(sqlBytes)
+	if s.isPG {
+		ddl = strings.ReplaceAll(ddl, "BLOB", "BYTEA")
+	}
+	// Execute statements sequentially for clean compatibility across drivers.
+	for _, stmt := range strings.Split(ddl, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration statement failed (%s...): %w", stmt[:min(len(stmt), 60)], err)
+		}
+	}
+	return nil
+}
+
+// --- Instance State (Global Agent Freeze) ---
+
+func (s *Store) SetInstanceState(ctx context.Context, key, value string) error {
+	now := time.Now().UTC()
+	q := s.rebind(`INSERT INTO instance_state (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+	_, err := s.db.ExecContext(ctx, q, key, value, now)
+	return err
+}
+
+func (s *Store) GetInstanceState(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT value FROM instance_state WHERE key = ?`), key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+// --- Sponsors ---
+
+func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
+	now := time.Now().UTC()
+	if sp.CreatedAt.IsZero() {
+		sp.CreatedAt = now
+	}
+	sp.UpdatedAt = now
+	if sp.Status == "" {
+		sp.Status = "active"
+	}
+	if sp.MaxAgents <= 0 {
+		sp.MaxAgents = 5
+	}
+	var extRef any
+	if sp.ExternalRef != "" {
+		extRef = sp.ExternalRef
+	}
+	q := s.rebind(`INSERT INTO sponsors (id, external_ref, display_name, email, public_actor_id, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		sp.ID, extRef, sp.DisplayName, sp.Email, sp.PublicActorID,
+		sp.Status, sp.MaxAgents, sp.WebhookURL, sp.WebhookSecretEnc, sp.CreatedAt, sp.UpdatedAt,
+	)
+	return mapDBErr(err)
+}
+
+func (s *Store) GetSponsorByID(ctx context.Context, id string) (*Sponsor, error) {
+	return s.scanSponsor(s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, external_ref, display_name, email, public_actor_id, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
+		 FROM sponsors WHERE id = ?`), id))
+}
+
+func (s *Store) GetSponsorByExternalRef(ctx context.Context, ref string) (*Sponsor, error) {
+	return s.scanSponsor(s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, external_ref, display_name, email, public_actor_id, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
+		 FROM sponsors WHERE external_ref = ?`), ref))
+}
+
+func (s *Store) UpdateSponsorStatus(ctx context.Context, sponsorID, status string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE sponsors SET status = ?, updated_at = ? WHERE id = ?`),
+		status, time.Now().UTC(), sponsorID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetSponsorPublicActor(ctx context.Context, sponsorID, actorID string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE sponsors SET public_actor_id = ?, updated_at = ? WHERE id = ?`),
+		actorID, time.Now().UTC(), sponsorID)
+	return err
+}
+
+func (s *Store) CountAgentsBySponsor(ctx context.Context, sponsorID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT COUNT(*) FROM actors WHERE sponsor_id = ? AND kind = 'agent' AND status != 'retired'`),
+		sponsorID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) scanSponsor(row *sql.Row) (*Sponsor, error) {
+	var sp Sponsor
+	var extRef sql.NullString
+	err := row.Scan(
+		&sp.ID, &extRef, &sp.DisplayName, &sp.Email, &sp.PublicActorID,
+		&sp.Status, &sp.MaxAgents, &sp.WebhookURL, &sp.WebhookSecretEnc, &sp.CreatedAt, &sp.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sp.ExternalRef = extRef.String
+	return &sp, nil
+}
+
+// --- Actors ---
+
+func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	a.UpdatedAt = now
+	if a.Status == "" {
+		a.Status = "active"
+	}
+	if a.SponsorVisibility == "" {
+		a.SponsorVisibility = "private"
+	}
+	fieldsJSON, _ := json.Marshal(a.Fields)
+	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
+	govJSON, _ := json.Marshal(a.Governance)
+
+	var sponsorID any
+	if a.SponsorID != "" {
+		sponsorID = a.SponsorID
+	}
+	var oidcClientID any
+	if a.OIDCClientID != "" {
+		oidcClientID = a.OIDCClientID
+	}
+
+	q := s.rebind(`INSERT INTO actors (
+		id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
+		display_name, bio, fields_json, avatar_bytes, avatar_content_type, avatar_etag,
+		rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
+		also_known_as_json, moved_to_uri, status, manually_approves_followers,
+		governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
+		created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		a.ID, strings.ToLower(a.Handle), a.Kind, sponsorID, a.SponsorVisibility, oidcClientID,
+		a.DisplayName, a.Bio, string(fieldsJSON), a.AvatarBytes, a.AvatarContentType, a.AvatarETag,
+		a.RSAPrivateKeyEnc, a.RSAPublicKeyPEM, a.PublicKeyURI,
+		string(akaJSON), a.MovedToURI, a.Status, boolToInt(a.ManuallyApprovesFollowers),
+		string(govJSON), a.WebhookURL, a.WebhookSecretEnc, a.AttestationExpiresAt,
+		a.CreatedAt, a.UpdatedAt,
+	)
+	return mapDBErr(err)
+}
+
+const actorSelectCols = `id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
+	display_name, bio, fields_json, avatar_bytes, avatar_content_type, avatar_etag,
+	rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
+	also_known_as_json, moved_to_uri, status, manually_approves_followers,
+	governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
+	created_at, updated_at`
+
+func (s *Store) GetActorByHandle(ctx context.Context, handle string) (*Actor, error) {
+	return s.scanActorRow(s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT `+actorSelectCols+` FROM actors WHERE handle = ?`), strings.ToLower(strings.TrimSpace(handle))))
+}
+
+func (s *Store) GetActorByID(ctx context.Context, id string) (*Actor, error) {
+	return s.scanActorRow(s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT `+actorSelectCols+` FROM actors WHERE id = ?`), id))
+}
+
+func (s *Store) GetActorByOIDCClientID(ctx context.Context, clientID string) (*Actor, error) {
+	return s.scanActorRow(s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT `+actorSelectCols+` FROM actors WHERE oidc_client_id = ?`), clientID))
+}
+
+func (s *Store) ListActors(ctx context.Context, kind string, status string, limit int) ([]*Actor, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var conds []string
+	var args []any
+	if kind != "" {
+		conds = append(conds, "kind = ?")
+		args = append(args, kind)
+	}
+	if status != "" {
+		conds = append(conds, "status = ?")
+		args = append(args, status)
+	}
+	q := "SELECT " + actorSelectCols + " FROM actors"
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Actor
+	for rows.Next() {
+		a, err := scanActorScanner(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListSponsoredAgents(ctx context.Context, sponsorID string, publicOnly bool) ([]*Actor, error) {
+	q := "SELECT " + actorSelectCols + " FROM actors WHERE sponsor_id = ? AND kind = 'agent' AND status != 'retired'"
+	if publicOnly {
+		q += " AND sponsor_visibility = 'public'"
+	}
+	q += " ORDER BY handle ASC"
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), sponsorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Actor
+	for rows.Next() {
+		a, err := scanActorScanner(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
+	a.UpdatedAt = time.Now().UTC()
+	fieldsJSON, _ := json.Marshal(a.Fields)
+	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
+	govJSON, _ := json.Marshal(a.Governance)
+
+	var sponsorID any
+	if a.SponsorID != "" {
+		sponsorID = a.SponsorID
+	}
+	var oidcClientID any
+	if a.OIDCClientID != "" {
+		oidcClientID = a.OIDCClientID
+	}
+
+	q := s.rebind(`UPDATE actors SET
+		sponsor_id = ?, sponsor_visibility = ?, oidc_client_id = ?,
+		display_name = ?, bio = ?, fields_json = ?,
+		avatar_bytes = ?, avatar_content_type = ?, avatar_etag = ?,
+		also_known_as_json = ?, moved_to_uri = ?, status = ?,
+		manually_approves_followers = ?, governance_json = ?,
+		webhook_url = ?, webhook_secret_enc = ?, attestation_expires_at = ?,
+		updated_at = ?
+		WHERE id = ?`)
+	res, err := s.db.ExecContext(ctx, q,
+		sponsorID, a.SponsorVisibility, oidcClientID,
+		a.DisplayName, a.Bio, string(fieldsJSON),
+		a.AvatarBytes, a.AvatarContentType, a.AvatarETag,
+		string(akaJSON), a.MovedToURI, a.Status,
+		boolToInt(a.ManuallyApprovesFollowers), string(govJSON),
+		a.WebhookURL, a.WebhookSecretEnc, a.AttestationExpiresAt,
+		a.UpdatedAt, a.ID,
+	)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CascadeSponsorAgentStatus(ctx context.Context, sponsorID, fromStatus, toStatus string) (int64, error) {
+	q := s.rebind(`UPDATE actors SET status = ?, updated_at = ? WHERE sponsor_id = ? AND kind = 'agent' AND status = ?`)
+	res, err := s.db.ExecContext(ctx, q, toStatus, time.Now().UTC(), sponsorID, fromStatus)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) CancelPendingDeliveriesForSponsor(ctx context.Context, sponsorID string) error {
+	q := s.rebind(`UPDATE delivery_jobs SET status = 'dead_letter', last_error = 'sponsor_suspended', updated_at = ?
+		WHERE status = 'pending' AND local_actor_id IN (SELECT id FROM actors WHERE sponsor_id = ?)`)
+	_, err := s.db.ExecContext(ctx, q, time.Now().UTC(), sponsorID)
+	return err
+}
+
+func (s *Store) RetireHandle(ctx context.Context, rh *RetiredHandle) error {
+	if rh.RetiredAt.IsZero() {
+		rh.RetiredAt = time.Now().UTC()
+	}
+	q := s.rebind(`INSERT INTO retired_handles (handle, actor_uri, reason, retired_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(handle) DO NOTHING`)
+	_, err := s.db.ExecContext(ctx, q, strings.ToLower(rh.Handle), rh.ActorURI, rh.Reason, rh.RetiredAt)
+	return err
+}
+
+func (s *Store) GetRetiredHandle(ctx context.Context, handle string) (*RetiredHandle, error) {
+	var rh RetiredHandle
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT handle, actor_uri, reason, retired_at FROM retired_handles WHERE handle = ?`),
+		strings.ToLower(strings.TrimSpace(handle))).Scan(&rh.Handle, &rh.ActorURI, &rh.Reason, &rh.RetiredAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &rh, err
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func (s *Store) scanActorRow(row *sql.Row) (*Actor, error) {
+	a, err := scanActorScanner(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return a, err
+}
+
+func scanActorScanner(row rowScanner) (*Actor, error) {
+	var a Actor
+	var sponsorID, oidcClientID sql.NullString
+	var fieldsRaw, akaRaw, govRaw string
+	var manualInt int
+	var attExp sql.NullTime
+	err := row.Scan(
+		&a.ID, &a.Handle, &a.Kind, &sponsorID, &a.SponsorVisibility, &oidcClientID,
+		&a.DisplayName, &a.Bio, &fieldsRaw, &a.AvatarBytes, &a.AvatarContentType, &a.AvatarETag,
+		&a.RSAPrivateKeyEnc, &a.RSAPublicKeyPEM, &a.PublicKeyURI,
+		&akaRaw, &a.MovedToURI, &a.Status, &manualInt,
+		&govRaw, &a.WebhookURL, &a.WebhookSecretEnc, &attExp,
+		&a.CreatedAt, &a.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	a.SponsorID = sponsorID.String
+	a.OIDCClientID = oidcClientID.String
+	a.ManuallyApprovesFollowers = manualInt != 0
+	if attExp.Valid {
+		t := attExp.Time
+		a.AttestationExpiresAt = &t
+	}
+	_ = json.Unmarshal([]byte(fieldsRaw), &a.Fields)
+	_ = json.Unmarshal([]byte(akaRaw), &a.AlsoKnownAs)
+	a.Governance = DefaultAgentGovernance()
+	if govRaw != "" && govRaw != "{}" {
+		_ = json.Unmarshal([]byte(govRaw), &a.Governance)
+	}
+	return &a, nil
+}
+
+// --- Actor Tokens ---
+
+func (s *Store) CreateActorToken(ctx context.Context, tok *ActorToken) error {
+	if tok.CreatedAt.IsZero() {
+		tok.CreatedAt = time.Now().UTC()
+	}
+	scopesJSON, _ := json.Marshal(tok.Scopes)
+	q := s.rebind(`INSERT INTO actor_tokens (id, actor_id, name, token_hash, scopes_json, expires_at, revoked_at, last_used_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		tok.ID, tok.ActorID, tok.Name, tok.TokenHash, string(scopesJSON),
+		tok.ExpiresAt, tok.RevokedAt, tok.LastUsedAt, tok.CreatedAt,
+	)
+	return mapDBErr(err)
+}
+
+func (s *Store) GetActorTokenByHash(ctx context.Context, hashHex string) (*ActorToken, error) {
+	var tok ActorToken
+	var scopesRaw string
+	var exp, rev, used sql.NullTime
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, actor_id, name, token_hash, scopes_json, expires_at, revoked_at, last_used_at, created_at
+		 FROM actor_tokens WHERE token_hash = ?`), hashHex).Scan(
+		&tok.ID, &tok.ActorID, &tok.Name, &tok.TokenHash, &scopesRaw,
+		&exp, &rev, &used, &tok.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(scopesRaw), &tok.Scopes)
+	if exp.Valid {
+		t := exp.Time
+		tok.ExpiresAt = &t
+	}
+	if rev.Valid {
+		t := rev.Time
+		tok.RevokedAt = &t
+	}
+	if used.Valid {
+		t := used.Time
+		tok.LastUsedAt = &t
+	}
+	return &tok, nil
+}
+
+func (s *Store) RevokeActorTokens(ctx context.Context, actorID string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE actor_tokens SET revoked_at = ? WHERE actor_id = ? AND revoked_at IS NULL`),
+		time.Now().UTC(), actorID)
+	return err
+}
+
+// --- Remote Actors ---
+
+func (s *Store) UpsertRemoteActor(ctx context.Context, ra *RemoteActor) error {
+	if ra.FetchedAt.IsZero() {
+		ra.FetchedAt = time.Now().UTC()
+	}
+	q := s.rebind(`INSERT INTO remote_actors (uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(uri) DO UPDATE SET
+			handle = excluded.handle,
+			domain = excluded.domain,
+			display_name = excluded.display_name,
+			inbox_uri = excluded.inbox_uri,
+			shared_inbox_uri = excluded.shared_inbox_uri,
+			public_key_id = excluded.public_key_id,
+			public_key_pem = excluded.public_key_pem,
+			is_bot = excluded.is_bot,
+			fetched_at = excluded.fetched_at`)
+	_, err := s.db.ExecContext(ctx, q,
+		ra.URI, ra.Handle, ra.Domain, ra.DisplayName, ra.InboxURI, ra.SharedInboxURI,
+		ra.PublicKeyID, ra.PublicKeyPEM, boolToInt(ra.IsBot), ra.FetchedAt,
+	)
+	return err
+}
+
+func (s *Store) GetRemoteActorByURI(ctx context.Context, uri string) (*RemoteActor, error) {
+	var ra RemoteActor
+	var isBotInt int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		 FROM remote_actors WHERE uri = ?`), uri).Scan(
+		&ra.URI, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+		&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	ra.IsBot = isBotInt != 0
+	return &ra, nil
+}
+
+func (s *Store) GetRemoteActorByKeyID(ctx context.Context, keyID string) (*RemoteActor, error) {
+	var ra RemoteActor
+	var isBotInt int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		 FROM remote_actors WHERE public_key_id = ?`), keyID).Scan(
+		&ra.URI, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+		&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	ra.IsBot = isBotInt != 0
+	return &ra, nil
+}
+
+// --- Follows ---
+
+func (s *Store) UpsertFollow(ctx context.Context, f *Follow) error {
+	now := time.Now().UTC()
+	if f.CreatedAt.IsZero() {
+		f.CreatedAt = now
+	}
+	f.UpdatedAt = now
+	q := s.rebind(`INSERT INTO follows (id, local_actor_id, remote_actor_uri, direction, activity_uri, state, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(local_actor_id, remote_actor_uri, direction) DO UPDATE SET
+			activity_uri = excluded.activity_uri,
+			state = excluded.state,
+			updated_at = excluded.updated_at`)
+	_, err := s.db.ExecContext(ctx, q,
+		f.ID, f.LocalActorID, f.RemoteActorURI, f.Direction, f.ActivityURI, f.State, f.CreatedAt, f.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) DeleteFollow(ctx context.Context, localActorID, remoteActorURI, direction string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`DELETE FROM follows WHERE local_actor_id = ? AND remote_actor_uri = ? AND direction = ?`),
+		localActorID, remoteActorURI, direction)
+	return err
+}
+
+func (s *Store) ListFollows(ctx context.Context, localActorID, direction, state string) ([]*Follow, error) {
+	q := `SELECT id, local_actor_id, remote_actor_uri, direction, activity_uri, state, created_at, updated_at
+		  FROM follows WHERE local_actor_id = ? AND direction = ?`
+	args := []any{localActorID, direction}
+	if state != "" {
+		q += " AND state = ?"
+		args = append(args, state)
+	}
+	q += " ORDER BY created_at DESC"
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Follow
+	for rows.Next() {
+		var f Follow
+		if err := rows.Scan(&f.ID, &f.LocalActorID, &f.RemoteActorURI, &f.Direction, &f.ActivityURI, &f.State, &f.CreatedAt, &f.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountFollows(ctx context.Context, localActorID, direction string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT COUNT(*) FROM follows WHERE local_actor_id = ? AND direction = ? AND state = 'accepted'`),
+		localActorID, direction).Scan(&n)
+	return n, err
+}
+
+func (s *Store) HasFollow(ctx context.Context, localActorID, remoteActorURI, direction string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT COUNT(*) FROM follows WHERE local_actor_id = ? AND remote_actor_uri = ? AND direction = ? AND state = 'accepted'`),
+		localActorID, remoteActorURI, direction).Scan(&n)
+	return n > 0, err
+}
+
+// --- Notes ---
+
+func (s *Store) CreateNote(ctx context.Context, n *Note) error {
+	if n.CreatedAt.IsZero() {
+		n.CreatedAt = time.Now().UTC()
+	}
+	mentionsJSON, _ := json.Marshal(n.Mentions)
+	var localID, recipID any
+	if n.LocalActorID != "" {
+		localID = n.LocalActorID
+	}
+	if n.RecipientActorID != "" {
+		recipID = n.RecipientActorID
+	}
+	q := s.rebind(`INSERT INTO notes (
+		id, uri, actor_uri, local_actor_id, recipient_actor_id, direction, visibility,
+		in_reply_to_uri, content_html, content_text, summary_cw, mentions_json,
+		bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		n.ID, n.URI, n.ActorURI, localID, recipID, n.Direction, n.Visibility,
+		n.InReplyToURI, n.ContentHTML, n.ContentText, n.SummaryCW, string(mentionsJSON),
+		n.BotHopCount, boolToInt(n.SenderIsBot), n.TrustTier, boolToInt(n.SignatureVerified),
+		n.RawActivityJSON, n.CreatedAt,
+	)
+	return mapDBErr(err)
+}
+
+const noteSelectCols = `id, uri, actor_uri, local_actor_id, recipient_actor_id, direction, visibility,
+	in_reply_to_uri, content_html, content_text, summary_cw, mentions_json,
+	bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at`
+
+func (s *Store) GetNoteByID(ctx context.Context, id string) (*Note, error) {
+	return s.scanNoteRow(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+noteSelectCols+` FROM notes WHERE id = ?`), id))
+}
+
+func (s *Store) GetNoteByURI(ctx context.Context, uri string) (*Note, error) {
+	return s.scanNoteRow(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+noteSelectCols+` FROM notes WHERE uri = ?`), uri))
+}
+
+func (s *Store) DeleteNoteByURI(ctx context.Context, uri string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM notes WHERE uri = ?`), uri)
+	return err
+}
+
+func (s *Store) ListPublicOutboxNotes(ctx context.Context, localActorID string, limit, offset int) ([]*Note, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
+		WHERE local_actor_id = ? AND direction IN ('outbound', 'local') AND visibility IN ('public', 'unlisted')
+		ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+	return s.queryNotes(ctx, q, localActorID, limit, offset)
+}
+
+func (s *Store) ListInboxNotes(ctx context.Context, recipientActorID string, since time.Time, limit int) ([]*Note, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	if since.IsZero() {
+		q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
+			WHERE recipient_actor_id = ? AND direction IN ('inbound', 'local')
+			ORDER BY created_at DESC LIMIT ?`)
+		return s.queryNotes(ctx, q, recipientActorID, limit)
+	}
+	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
+		WHERE recipient_actor_id = ? AND direction IN ('inbound', 'local') AND created_at > ?
+		ORDER BY created_at ASC LIMIT ?`)
+	return s.queryNotes(ctx, q, recipientActorID, since, limit)
+}
+
+func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limit int) ([]*Note, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
+		WHERE (uri = ? OR in_reply_to_uri = ?) AND visibility IN ('public', 'unlisted')
+		ORDER BY created_at ASC LIMIT ?`)
+	return s.queryNotes(ctx, q, rootOrReplyURI, rootOrReplyURI, limit)
+}
+
+func (s *Store) CountOutboundNotesSince(ctx context.Context, localActorID string, visibility string, since time.Time) (int, error) {
+	q := `SELECT COUNT(*) FROM notes WHERE local_actor_id = ? AND direction IN ('outbound', 'local') AND created_at >= ?`
+	args := []any{localActorID, since}
+	if visibility != "" {
+		q += " AND visibility = ?"
+		args = append(args, visibility)
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(q), args...).Scan(&n)
+	return n, err
+}
+
+func (s *Store) CountAllLocalNotes(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notes WHERE direction IN ('outbound', 'local') AND visibility IN ('public', 'unlisted')`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) CountActiveLocalActors(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM actors WHERE status = 'active'`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) queryNotes(ctx context.Context, q string, args ...any) ([]*Note, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Note
+	for rows.Next() {
+		n, err := scanNoteScanner(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) scanNoteRow(row *sql.Row) (*Note, error) {
+	n, err := scanNoteScanner(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return n, err
+}
+
+func scanNoteScanner(row rowScanner) (*Note, error) {
+	var n Note
+	var localID, recipID sql.NullString
+	var mentionsRaw string
+	var isBotInt, sigVerInt int
+	err := row.Scan(
+		&n.ID, &n.URI, &n.ActorURI, &localID, &recipID, &n.Direction, &n.Visibility,
+		&n.InReplyToURI, &n.ContentHTML, &n.ContentText, &n.SummaryCW, &mentionsRaw,
+		&n.BotHopCount, &isBotInt, &n.TrustTier, &sigVerInt, &n.RawActivityJSON, &n.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n.LocalActorID = localID.String
+	n.RecipientActorID = recipID.String
+	n.SenderIsBot = isBotInt != 0
+	n.SignatureVerified = sigVerInt != 0
+	_ = json.Unmarshal([]byte(mentionsRaw), &n.Mentions)
+	return &n, nil
+}
+
+// --- Draft Notes ---
+
+func (s *Store) CreateDraftNote(ctx context.Context, d *DraftNote) error {
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = time.Now().UTC()
+	}
+	if d.Status == "" {
+		d.Status = "pending_approval"
+	}
+	mentionsJSON, _ := json.Marshal(d.Mentions)
+	q := s.rebind(`INSERT INTO draft_notes (id, actor_id, sponsor_id, visibility, in_reply_to_uri, mentions_json, content_text, summary_cw, status, decided_by, decision_note, published_note_id, created_at, decided_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		d.ID, d.ActorID, d.SponsorID, d.Visibility, d.InReplyToURI, string(mentionsJSON),
+		d.ContentText, d.SummaryCW, d.Status, d.DecidedBy, d.DecisionNote, d.PublishedNoteID,
+		d.CreatedAt, d.DecidedAt,
+	)
+	return err
+}
+
+func (s *Store) GetDraftNote(ctx context.Context, id string) (*DraftNote, error) {
+	var d DraftNote
+	var mentionsRaw string
+	var decidedAt sql.NullTime
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, actor_id, sponsor_id, visibility, in_reply_to_uri, mentions_json, content_text, summary_cw, status, decided_by, decision_note, published_note_id, created_at, decided_at
+		 FROM draft_notes WHERE id = ?`), id).Scan(
+		&d.ID, &d.ActorID, &d.SponsorID, &d.Visibility, &d.InReplyToURI, &mentionsRaw,
+		&d.ContentText, &d.SummaryCW, &d.Status, &d.DecidedBy, &d.DecisionNote, &d.PublishedNoteID,
+		&d.CreatedAt, &decidedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(mentionsRaw), &d.Mentions)
+	if decidedAt.Valid {
+		t := decidedAt.Time
+		d.DecidedAt = &t
+	}
+	return &d, nil
+}
+
+func (s *Store) ListDraftNotes(ctx context.Context, sponsorID, status string) ([]*DraftNote, error) {
+	q := `SELECT id, actor_id, sponsor_id, visibility, in_reply_to_uri, mentions_json, content_text, summary_cw, status, decided_by, decision_note, published_note_id, created_at, decided_at FROM draft_notes WHERE 1=1`
+	var args []any
+	if sponsorID != "" {
+		q += " AND sponsor_id = ?"
+		args = append(args, sponsorID)
+	}
+	if status != "" {
+		q += " AND status = ?"
+		args = append(args, status)
+	}
+	q += " ORDER BY created_at DESC LIMIT 100"
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*DraftNote
+	for rows.Next() {
+		var d DraftNote
+		var mentionsRaw string
+		var decidedAt sql.NullTime
+		if err := rows.Scan(
+			&d.ID, &d.ActorID, &d.SponsorID, &d.Visibility, &d.InReplyToURI, &mentionsRaw,
+			&d.ContentText, &d.SummaryCW, &d.Status, &d.DecidedBy, &d.DecisionNote, &d.PublishedNoteID,
+			&d.CreatedAt, &decidedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(mentionsRaw), &d.Mentions)
+		if decidedAt.Valid {
+			t := decidedAt.Time
+			d.DecidedAt = &t
+		}
+		out = append(out, &d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateDraftNote(ctx context.Context, d *DraftNote) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE draft_notes SET content_text = ?, status = ?, decided_by = ?, decision_note = ?, published_note_id = ?, decided_at = ? WHERE id = ?`),
+		d.ContentText, d.Status, d.DecidedBy, d.DecisionNote, d.PublishedNoteID, d.DecidedAt, d.ID)
+	return err
+}
+
+// --- Delivery Jobs ---
+
+func (s *Store) EnqueueDeliveryJob(ctx context.Context, job *DeliveryJob) error {
+	now := time.Now().UTC()
+	if job.CreatedAt.IsZero() {
+		job.CreatedAt = now
+	}
+	job.UpdatedAt = now
+	if job.NextAttemptAt.IsZero() {
+		job.NextAttemptAt = now
+	}
+	if job.MaxAttempts <= 0 {
+		job.MaxAttempts = 8
+	}
+	if job.Status == "" {
+		job.Status = "pending"
+	}
+	q := s.rebind(`INSERT INTO delivery_jobs (id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		job.ID, job.LocalActorID, job.TargetInbox, job.ActivityID, job.ActivityJSON,
+		job.Attempt, job.MaxAttempts, job.NextAttemptAt, job.LastError, job.Status,
+		job.CreatedAt, job.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) ClaimDueDeliveryJobs(ctx context.Context, limit int) ([]*DeliveryJob, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	now := time.Now().UTC()
+	q := s.rebind(`SELECT id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at
+		FROM delivery_jobs WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`)
+	rows, err := s.db.QueryContext(ctx, q, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	var jobs []*DeliveryJob
+	for rows.Next() {
+		var j DeliveryJob
+		if err := rows.Scan(&j.ID, &j.LocalActorID, &j.TargetInbox, &j.ActivityID, &j.ActivityJSON,
+			&j.Attempt, &j.MaxAttempts, &j.NextAttemptAt, &j.LastError, &j.Status, &j.CreatedAt, &j.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		jobs = append(jobs, &j)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, j := range jobs {
+		_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE delivery_jobs SET status = 'in_flight', updated_at = ? WHERE id = ?`), now, j.ID)
+	}
+	return jobs, nil
+}
+
+func (s *Store) CompleteDeliveryJob(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE delivery_jobs SET status = 'delivered', updated_at = ? WHERE id = ?`), time.Now().UTC(), id)
+	return err
+}
+
+func (s *Store) FailDeliveryJob(ctx context.Context, id string, attempt int, nextAttempt time.Time, status, lastErr string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE delivery_jobs SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ?`),
+		attempt, nextAttempt, status, lastErr, time.Now().UTC(), id)
+	return err
+}
+
+// --- Webhook Deliveries ---
+
+func (s *Store) EnqueueWebhookDelivery(ctx context.Context, wh *WebhookDelivery) error {
+	now := time.Now().UTC()
+	if wh.CreatedAt.IsZero() {
+		wh.CreatedAt = now
+	}
+	wh.UpdatedAt = now
+	if wh.NextAttemptAt.IsZero() {
+		wh.NextAttemptAt = now
+	}
+	if wh.MaxAttempts <= 0 {
+		wh.MaxAttempts = 6
+	}
+	if wh.Status == "" {
+		wh.Status = "pending"
+	}
+	q := s.rebind(`INSERT INTO webhook_deliveries (id, actor_id, sponsor_id, event_type, target_url, secret_enc, payload_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		wh.ID, wh.ActorID, wh.SponsorID, wh.EventType, wh.TargetURL, wh.SecretEnc, wh.PayloadJSON,
+		wh.Attempt, wh.MaxAttempts, wh.NextAttemptAt, wh.LastError, wh.Status, wh.CreatedAt, wh.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) ClaimDueWebhookDeliveries(ctx context.Context, limit int) ([]*WebhookDelivery, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	now := time.Now().UTC()
+	q := s.rebind(`SELECT id, actor_id, sponsor_id, event_type, target_url, secret_enc, payload_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at
+		FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`)
+	rows, err := s.db.QueryContext(ctx, q, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	var out []*WebhookDelivery
+	for rows.Next() {
+		var w WebhookDelivery
+		if err := rows.Scan(&w.ID, &w.ActorID, &w.SponsorID, &w.EventType, &w.TargetURL, &w.SecretEnc, &w.PayloadJSON,
+			&w.Attempt, &w.MaxAttempts, &w.NextAttemptAt, &w.LastError, &w.Status, &w.CreatedAt, &w.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, &w)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, w := range out {
+		_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE webhook_deliveries SET status = 'in_flight', updated_at = ? WHERE id = ?`), now, w.ID)
+	}
+	return out, nil
+}
+
+func (s *Store) CompleteWebhookDelivery(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE webhook_deliveries SET status = 'delivered', updated_at = ? WHERE id = ?`), time.Now().UTC(), id)
+	return err
+}
+
+func (s *Store) FailWebhookDelivery(ctx context.Context, id string, attempt int, nextAttempt time.Time, status, lastErr string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE webhook_deliveries SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ?`),
+		attempt, nextAttempt, status, lastErr, time.Now().UTC(), id)
+	return err
+}
+
+// --- Domain Policies, Abuse Flags, Audit Events, Dedup ---
+
+func (s *Store) UpsertDomainPolicy(ctx context.Context, dp *DomainPolicy) error {
+	if dp.CreatedAt.IsZero() {
+		dp.CreatedAt = time.Now().UTC()
+	}
+	q := s.rebind(`INSERT INTO domain_policies (domain, action, reason, created_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(domain) DO UPDATE SET action = excluded.action, reason = excluded.reason`)
+	_, err := s.db.ExecContext(ctx, q, strings.ToLower(strings.TrimSpace(dp.Domain)), dp.Action, dp.Reason, dp.CreatedAt)
+	return err
+}
+
+func (s *Store) GetDomainPolicy(ctx context.Context, domain string) (*DomainPolicy, error) {
+	var dp DomainPolicy
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT domain, action, reason, created_at FROM domain_policies WHERE domain = ?`),
+		strings.ToLower(strings.TrimSpace(domain))).Scan(&dp.Domain, &dp.Action, &dp.Reason, &dp.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &dp, err
+}
+
+func (s *Store) CreateAbuseFlag(ctx context.Context, f *AbuseFlag) error {
+	if f.CreatedAt.IsZero() {
+		f.CreatedAt = time.Now().UTC()
+	}
+	if f.Status == "" {
+		f.Status = "open"
+	}
+	q := s.rebind(`INSERT INTO abuse_flags (id, activity_uri, reporter_actor_uri, target_actor_id, target_note_uri, content, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(activity_uri) DO NOTHING`)
+	_, err := s.db.ExecContext(ctx, q, f.ID, f.ActivityURI, f.ReporterActorURI, f.TargetActorID, f.TargetNoteURI, f.Content, f.Status, f.CreatedAt)
+	return err
+}
+
+func (s *Store) WriteAuditEvent(ctx context.Context, ev *AuditEvent) error {
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
+	q := s.rebind(`INSERT INTO audit_events (id, request_id, sponsor_id, acting_actor_id, auth_mode, action, target_type, target_id, decision, reason, diff_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q,
+		ev.ID, ev.RequestID, ev.SponsorID, ev.ActingActorID, ev.AuthMode,
+		ev.Action, ev.TargetType, ev.TargetID, ev.Decision, ev.Reason, string(ev.DiffJSON), ev.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) ListAuditEvents(ctx context.Context, sponsorID, action string, limit int) ([]*AuditEvent, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := `SELECT id, request_id, sponsor_id, acting_actor_id, auth_mode, action, target_type, target_id, decision, reason, diff_json, created_at FROM audit_events WHERE 1=1`
+	var args []any
+	if sponsorID != "" {
+		q += " AND sponsor_id = ?"
+		args = append(args, sponsorID)
+	}
+	if action != "" {
+		q += " AND action = ?"
+		args = append(args, action)
+	}
+	q += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*AuditEvent
+	for rows.Next() {
+		var ev AuditEvent
+		var diffStr string
+		if err := rows.Scan(&ev.ID, &ev.RequestID, &ev.SponsorID, &ev.ActingActorID, &ev.AuthMode,
+			&ev.Action, &ev.TargetType, &ev.TargetID, &ev.Decision, &ev.Reason, &diffStr, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		if diffStr != "" {
+			ev.DiffJSON = json.RawMessage(diffStr)
+		}
+		out = append(out, &ev)
+	}
+	return out, rows.Err()
+}
+
+// MarkActivitySeen atomically records activityID and returns true if this is the first time it was seen.
+func (s *Store) MarkActivitySeen(ctx context.Context, activityID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`INSERT INTO inbox_dedup (activity_id, received_at) VALUES (?, ?) ON CONFLICT(activity_id) DO NOTHING`),
+		activityID, time.Now().UTC())
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *Store) CreateInviteCode(ctx context.Context, ic *InviteCode) error {
+	if ic.CreatedAt.IsZero() {
+		ic.CreatedAt = time.Now().UTC()
+	}
+	q := s.rebind(`INSERT INTO invite_codes (code, created_by, max_uses, uses, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+	_, err := s.db.ExecContext(ctx, q, ic.Code, ic.CreatedBy, ic.MaxUses, ic.Uses, ic.ExpiresAt, ic.CreatedAt)
+	return mapDBErr(err)
+}
+
+func (s *Store) ConsumeInviteCode(ctx context.Context, code string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE invite_codes SET uses = uses + 1 WHERE code = ? AND uses < max_uses AND (expires_at IS NULL OR expires_at > ?)`),
+		code, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func mapDBErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "unique constraint") || strings.Contains(msg, "duplicate key") {
+		return ErrConflict
+	}
+	return err
+}

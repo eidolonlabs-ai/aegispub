@@ -1,0 +1,1206 @@
+package activitypub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/microcosm-cc/bluemonday"
+
+	"github.com/eidolonlabs-ai/aegispub/internal/auth"
+	"github.com/eidolonlabs-ai/aegispub/internal/config"
+	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/governance"
+	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
+	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
+	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
+)
+
+const (
+	PublicCollection = "https://www.w3.org/ns/activitystreams#Public"
+	ContentTypeAP    = `application/activity+json; charset=utf-8`
+)
+
+var (
+	mentionRE  = regexp.MustCompile(`@([a-zA-Z0-9_.-]+)@([a-zA-Z0-9.-]+(?::[0-9]+)?)`)
+	htmlTagRE  = regexp.MustCompile(`<[^>]+>`)
+	whitespace = regexp.MustCompile(`\s+`)
+)
+
+// Service implements ActivityPub federation, discovery, inbox verification, and governed publishing.
+type Service struct {
+	Store      *store.Store
+	Cfg        *config.Config
+	Sealer     *crypto.Sealer
+	Governance *governance.Engine
+	Webhooks   *webhooks.Dispatcher
+	Telemetry  *telemetry.Telemetry
+	Client     *http.Client
+	Sanitizer  *bluemonday.Policy
+}
+
+// NewService constructs an ActivityPub Service.
+func NewService(
+	st *store.Store,
+	cfg *config.Config,
+	sealer *crypto.Sealer,
+	gov *governance.Engine,
+	wh *webhooks.Dispatcher,
+	tel *telemetry.Telemetry,
+) *Service {
+	client := httpclient.NewSafeClient(httpclient.Options{
+		Timeout:      15 * time.Second,
+		AllowPrivate: cfg.AllowPrivateFederation,
+		RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
+	})
+	return &Service{
+		Store:      st,
+		Cfg:        cfg,
+		Sealer:     sealer,
+		Governance: gov,
+		Webhooks:   wh,
+		Telemetry:  tel,
+		Client:     client,
+		Sanitizer:  bluemonday.UGCPolicy(),
+	}
+}
+
+// BuildActorDocument builds the ActivityPub JSON-LD document for a local human or sponsored agent.
+func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) map[string]any {
+	actorURI := s.Cfg.ActorURI(actor.Handle)
+	actorType := "Person"
+	if actor.Kind == "agent" {
+		actorType = "Service"
+	}
+
+	attachments := make([]map[string]any, 0, len(actor.Fields)+4)
+	for _, f := range actor.Fields {
+		attachments = append(attachments, map[string]any{
+			"type":  "PropertyValue",
+			"name":  f.Name,
+			"value": f.Value,
+		})
+	}
+
+	var agentGov map[string]any
+	var sponsoredAgents []string
+
+	if actor.Kind == "agent" {
+		sponsorLabel := fmt.Sprintf("Verified Human Sponsor (private) on %s", s.Cfg.AccountDomain)
+		sponsoredByURI := ""
+		if actor.SponsorVisibility == "public" && actor.SponsorID != "" {
+			if sp, err := s.Store.GetSponsorByID(ctx, actor.SponsorID); err == nil && sp.PublicActorID != "" {
+				if pubAct, err := s.Store.GetActorByID(ctx, sp.PublicActorID); err == nil {
+					sponsoredByURI = s.Cfg.ActorURI(pubAct.Handle)
+					sponsorLabel = fmt.Sprintf(`<a href="%s/users/%s">%s</a>`, s.Cfg.BaseURL(), pubAct.Handle, html.EscapeString(s.Cfg.FullHandle(pubAct.Handle)))
+				}
+			}
+		}
+		attachments = append(attachments,
+			map[string]any{"type": "PropertyValue", "name": "Account Type", "value": "AI Agent"},
+			map[string]any{"type": "PropertyValue", "name": "Human Sponsor", "value": sponsorLabel},
+			map[string]any{"type": "PropertyValue", "name": "Governance", "value": actor.Governance.AutonomyMode},
+		)
+		agentGov = map[string]any{
+			"sponsorVisibility": actor.SponsorVisibility,
+			"autonomyMode":      actor.Governance.AutonomyMode,
+			"policyUrl":         s.Cfg.GovernancePolicyURL,
+			"maxBotHops":        actor.Governance.MaxBotHops,
+			"status":            actor.Status,
+		}
+		if sponsoredByURI != "" {
+			agentGov["sponsoredBy"] = sponsoredByURI
+		}
+	} else if actor.SponsorID != "" {
+		// Bidirectional Sponsor -> Agent attestation for human sponsors with public agents.
+		if agents, err := s.Store.ListSponsoredAgents(ctx, actor.SponsorID, true); err == nil {
+			for _, ag := range agents {
+				sponsoredAgents = append(sponsoredAgents, s.Cfg.ActorURI(ag.Handle))
+			}
+		}
+	}
+
+	doc := map[string]any{
+		"@context": []any{
+			"https://www.w3.org/ns/activitystreams",
+			"https://w3id.org/security/v1",
+			map[string]any{
+				"manuallyApprovesFollowers": "as:manuallyApprovesFollowers",
+				"PropertyValue":             "schema:PropertyValue",
+				"value":                     "schema:value",
+				"aegis":                     "https://eidolonlabs.ai/ns/aegis#",
+				"agentGovernance":           "aegis:agentGovernance",
+				"sponsoredAgents":           "aegis:sponsoredAgents",
+			},
+		},
+		"id":                        actorURI,
+		"type":                      actorType,
+		"preferredUsername":         actor.Handle,
+		"name":                      actor.DisplayName,
+		"summary":                   FormatPlainTextAsHTML(actor.Bio),
+		"url":                       fmt.Sprintf("%s/@%s", s.Cfg.BaseURL(), actor.Handle),
+		"inbox":                     actorURI + "/inbox",
+		"outbox":                    actorURI + "/outbox",
+		"followers":                 actorURI + "/followers",
+		"following":                 actorURI + "/following",
+		"manuallyApprovesFollowers": actor.ManuallyApprovesFollowers,
+		"discoverable":              true,
+		"endpoints": map[string]any{
+			"sharedInbox": s.Cfg.BaseURL() + "/inbox",
+		},
+		"publicKey": map[string]any{
+			"id":           actor.PublicKeyURI,
+			"owner":        actorURI,
+			"publicKeyPem": actor.RSAPublicKeyPEM,
+		},
+		"attachment": attachments,
+	}
+
+	if len(actor.AvatarBytes) > 0 {
+		doc["icon"] = map[string]any{
+			"type":      "Image",
+			"mediaType": actor.AvatarContentType,
+			"url":       fmt.Sprintf("%s/media/avatars/%s", s.Cfg.BaseURL(), actor.Handle),
+		}
+	}
+	if len(actor.AlsoKnownAs) > 0 {
+		doc["alsoKnownAs"] = actor.AlsoKnownAs
+	}
+	if actor.MovedToURI != "" {
+		doc["movedTo"] = actor.MovedToURI
+	}
+	if agentGov != nil {
+		doc["agentGovernance"] = agentGov
+	}
+	if len(sponsoredAgents) > 0 {
+		doc["sponsoredAgents"] = sponsoredAgents
+	}
+	return doc
+}
+
+// BuildTombstoneDocument returns the ActivityStreams Tombstone for a retired handle (HTTP 410).
+func (s *Service) BuildTombstoneDocument(rh *store.RetiredHandle) map[string]any {
+	return map[string]any{
+		"@context":   "https://www.w3.org/ns/activitystreams",
+		"id":         rh.ActorURI,
+		"type":       "Tombstone",
+		"formerType": "Service",
+		"deleted":    rh.RetiredAt.UTC().Format(time.RFC3339),
+	}
+}
+
+// BuildNoteObject converts a stored Note into an ActivityStreams Note JSON-LD object.
+func (s *Service) BuildNoteObject(actor *store.Actor, n *store.Note) map[string]any {
+	actorURI := s.Cfg.ActorURI(actor.Handle)
+	to, cc := recipientsForVisibility(actorURI, n.Visibility, n.Mentions)
+	obj := map[string]any{
+		"id":           n.URI,
+		"type":         "Note",
+		"attributedTo": actorURI,
+		"content":      n.ContentHTML,
+		"published":    n.CreatedAt.UTC().Format(time.RFC3339),
+		"url":          n.URI,
+		"to":           to,
+		"cc":           cc,
+	}
+	if n.InReplyToURI != "" {
+		obj["inReplyTo"] = n.InReplyToURI
+	}
+	if n.SummaryCW != "" {
+		obj["summary"] = n.SummaryCW
+		obj["sensitive"] = true
+	}
+	if len(n.Mentions) > 0 {
+		tags := make([]map[string]any, 0, len(n.Mentions))
+		for _, m := range n.Mentions {
+			tags = append(tags, map[string]any{
+				"type": "Mention",
+				"name": m,
+			})
+		}
+		obj["tag"] = tags
+	}
+	return obj
+}
+
+// PublishNoteInput configures an outbound note published via REST API, MCP, or approved draft.
+type PublishNoteInput struct {
+	Visibility   string
+	ContentText  string
+	SummaryCW    string
+	InReplyToURI string
+	Mentions     []string
+	BotHopCount  int
+	SkipApproval bool
+}
+
+// PublishNoteResult is returned by PublishNote (either a published Note or a pending DraftNote).
+type PublishNoteResult struct {
+	Status string           `json:"status"` // published | pending_approval
+	Note   *store.Note      `json:"note,omitempty"`
+	Draft  *store.DraftNote `json:"draft,omitempty"`
+}
+
+// PublishNote evaluates governance, queues supervised drafts, or publishes locally & to remote inboxes.
+func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Principal, actor *store.Actor, in PublishNoteInput) (*PublishNoteResult, error) {
+	vis := strings.ToLower(strings.TrimSpace(in.Visibility))
+	if vis == "" {
+		vis = "public"
+	}
+	switch vis {
+	case "public", "unlisted", "followers", "direct":
+	default:
+		return nil, fmt.Errorf("invalid visibility %q", vis)
+	}
+	text := strings.TrimSpace(in.ContentText)
+	if text == "" {
+		return nil, errors.New("content_text is required")
+	}
+
+	// Extract any @user@domain mentions from text and merge with explicit mentions.
+	mentions := mergeMentions(in.Mentions, extractMentions(text))
+
+	decision, err := s.Governance.EvaluateOutboundNote(ctx, reqID, p, actor, governance.OutboundCheckRequest{
+		Visibility:   vis,
+		ContentText:  text,
+		SummaryCW:    in.SummaryCW,
+		InReplyToURI: in.InReplyToURI,
+		Mentions:     mentions,
+		BotHopCount:  in.BotHopCount,
+		SkipApproval: in.SkipApproval,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if decision.Decision == "denied" {
+		return nil, fmt.Errorf("%w: %s", governance.ErrForbidden, decision.Reason)
+	}
+
+	if decision.Decision == "queued_for_approval" {
+		draft := &store.DraftNote{
+			ID:           uuid.NewString(),
+			ActorID:      actor.ID,
+			SponsorID:    actor.SponsorID,
+			Visibility:   vis,
+			InReplyToURI: in.InReplyToURI,
+			Mentions:     mentions,
+			ContentText:  text,
+			SummaryCW:    in.SummaryCW,
+			Status:       "pending_approval",
+		}
+		if err := s.Store.CreateDraftNote(ctx, draft); err != nil {
+			return nil, err
+		}
+		var sponsor *store.Sponsor
+		if actor.SponsorID != "" {
+			sponsor, _ = s.Store.GetSponsorByID(ctx, actor.SponsorID)
+		}
+		_ = s.Webhooks.Emit(ctx, actor, sponsor, "draft.pending_approval", map[string]any{
+			"draft_id":     draft.ID,
+			"actor_handle": s.Cfg.FullHandle(actor.Handle),
+			"visibility":   draft.Visibility,
+			"content_text": draft.ContentText,
+		})
+		return &PublishNoteResult{Status: "pending_approval", Draft: draft}, nil
+	}
+
+	noteID := uuid.NewString()
+	noteURI := s.Cfg.NoteURI(actor.Handle, noteID)
+	note := &store.Note{
+		ID:                noteID,
+		URI:               noteURI,
+		ActorURI:          s.Cfg.ActorURI(actor.Handle),
+		LocalActorID:      actor.ID,
+		Direction:         "outbound",
+		Visibility:        vis,
+		InReplyToURI:      in.InReplyToURI,
+		ContentHTML:       FormatPlainTextAsHTML(text),
+		ContentText:       text,
+		SummaryCW:         in.SummaryCW,
+		Mentions:          mentions,
+		BotHopCount:       in.BotHopCount,
+		SenderIsBot:       actor.Kind == "agent",
+		TrustTier:         "local",
+		SignatureVerified: true,
+		CreatedAt:         time.Now().UTC(),
+	}
+	if err := s.Store.CreateNote(ctx, note); err != nil {
+		return nil, err
+	}
+
+	// Resolve recipients: local fast path + remote shared/personal inboxes.
+	targetInboxes := map[string]bool{}
+	mentionActorURIs := make([]string, 0, len(mentions))
+
+	for _, m := range mentions {
+		uHandle, domain := splitHandle(m)
+		if uHandle == "" || domain == "" {
+			continue
+		}
+		if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
+			// Local in-process delivery!
+			if recip, err := s.Store.GetActorByHandle(ctx, uHandle); err == nil && recip.ID != actor.ID && recip.Status == "active" {
+				mentionActorURIs = append(mentionActorURIs, s.Cfg.ActorURI(recip.Handle))
+				s.deliverLocally(ctx, actor, recip, note)
+			}
+			continue
+		}
+		if ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain); err == nil && ra != nil {
+			mentionActorURIs = append(mentionActorURIs, ra.URI)
+			if ra.InboxURI != "" {
+				targetInboxes[ra.InboxURI] = true
+			}
+		}
+	}
+
+	// For public/unlisted/followers notes, also deliver to all accepted followers' shared inboxes.
+	if vis != "direct" {
+		if followers, err := s.Store.ListFollows(ctx, actor.ID, "inbound", "accepted"); err == nil {
+			for _, f := range followers {
+				if ra, err := s.Store.GetRemoteActorByURI(ctx, f.RemoteActorURI); err == nil {
+					inbox := ra.SharedInboxURI
+					if inbox == "" {
+						inbox = ra.InboxURI
+					}
+					if inbox != "" {
+						targetInboxes[inbox] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Build Create(Note) activity and enqueue signed outbound delivery jobs.
+	noteObj := s.BuildNoteObject(actor, note)
+	if len(mentionActorURIs) > 0 {
+		to, cc := recipientsForVisibility(s.Cfg.ActorURI(actor.Handle), vis, mentionActorURIs)
+		noteObj["to"] = to
+		noteObj["cc"] = cc
+	}
+	actID := noteURI + "#create"
+	createAct := map[string]any{
+		"@context": "https://www.w3.org/ns/activitystreams",
+		"id":       actID,
+		"type":     "Create",
+		"actor":    s.Cfg.ActorURI(actor.Handle),
+		"to":       noteObj["to"],
+		"cc":       noteObj["cc"],
+		"object":   noteObj,
+	}
+	actBytes, _ := json.Marshal(createAct)
+	for inbox := range targetInboxes {
+		_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+			ID:           uuid.NewString(),
+			LocalActorID: actor.ID,
+			TargetInbox:  inbox,
+			ActivityID:   actID,
+			ActivityJSON: string(actBytes),
+		})
+	}
+
+	return &PublishNoteResult{Status: "published", Note: note}, nil
+}
+
+func (s *Service) deliverLocally(ctx context.Context, sender *store.Actor, recipient *store.Actor, outbound *store.Note) {
+	// Enforce recipient's max_bot_hops on local agent-to-agent fast path.
+	nextHop := 0
+	if sender.Kind == "agent" {
+		nextHop = outbound.BotHopCount + 1
+	}
+	if recipient.Kind == "agent" && recipient.Governance.MaxBotHops > 0 && nextHop > recipient.Governance.MaxBotHops {
+		return
+	}
+
+	localCopy := &store.Note{
+		ID:                uuid.NewString(),
+		URI:               outbound.URI + "#local:" + recipient.Handle,
+		ActorURI:          outbound.ActorURI,
+		RecipientActorID:  recipient.ID,
+		Direction:         "local",
+		Visibility:        outbound.Visibility,
+		InReplyToURI:      outbound.InReplyToURI,
+		ContentHTML:       outbound.ContentHTML,
+		ContentText:       outbound.ContentText,
+		SummaryCW:         outbound.SummaryCW,
+		Mentions:          outbound.Mentions,
+		BotHopCount:       nextHop,
+		SenderIsBot:       sender.Kind == "agent",
+		TrustTier:         "local",
+		SignatureVerified: true,
+		CreatedAt:         outbound.CreatedAt,
+	}
+	_ = s.Store.CreateNote(ctx, localCopy)
+
+	var sponsor *store.Sponsor
+	if recipient.SponsorID != "" {
+		sponsor, _ = s.Store.GetSponsorByID(ctx, recipient.SponsorID)
+	}
+	_ = s.Webhooks.Emit(ctx, recipient, sponsor, "note.received", map[string]any{
+		"recipient_handle":         s.Cfg.FullHandle(recipient.Handle),
+		"note_id":                  outbound.URI,
+		"sender_handle":            s.Cfg.FullHandle(sender.Handle),
+		"sender_name":              sender.DisplayName,
+		"sender_is_bot":            sender.Kind == "agent",
+		"trust_tier":               "local",
+		"signature_verified":       true,
+		"untrusted_remote_content": true,
+		"visibility":               outbound.Visibility,
+		"in_reply_to":              outbound.InReplyToURI,
+		"bot_hop_count":            nextHop,
+		"content_text":             outbound.ContentText,
+		"created_at":               outbound.CreatedAt.Format(time.RFC3339),
+	})
+}
+
+// SendFollow sends an outbound Follow activity to a remote @user@domain handle.
+func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHandle string) (*store.RemoteActor, error) {
+	uHandle, domain := splitHandle(targetHandle)
+	if uHandle == "" || domain == "" {
+		return nil, fmt.Errorf("invalid target handle %q", targetHandle)
+	}
+	ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain)
+	if err != nil {
+		return nil, err
+	}
+	actID := fmt.Sprintf("%s/activities/follow/%s", s.Cfg.BaseURL(), uuid.NewString())
+	if err := s.Store.UpsertFollow(ctx, &store.Follow{
+		ID:             uuid.NewString(),
+		LocalActorID:   actor.ID,
+		RemoteActorURI: ra.URI,
+		Direction:      "outbound",
+		ActivityURI:    actID,
+		State:          "pending",
+	}); err != nil {
+		return nil, err
+	}
+	followAct := map[string]any{
+		"@context": "https://www.w3.org/ns/activitystreams",
+		"id":       actID,
+		"type":     "Follow",
+		"actor":    s.Cfg.ActorURI(actor.Handle),
+		"object":   ra.URI,
+	}
+	b, _ := json.Marshal(followAct)
+	_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+		ID:           uuid.NewString(),
+		LocalActorID: actor.ID,
+		TargetInbox:  ra.InboxURI,
+		ActivityID:   actID,
+		ActivityJSON: string(b),
+	})
+	return ra, nil
+}
+
+// QueueDeleteActor broadcasts Delete(Actor) to all known followers when retiring an actor.
+func (s *Service) QueueDeleteActor(ctx context.Context, actor *store.Actor) {
+	actorURI := s.Cfg.ActorURI(actor.Handle)
+	actID := fmt.Sprintf("%s#delete-%d", actorURI, time.Now().Unix())
+	delAct := map[string]any{
+		"@context": "https://www.w3.org/ns/activitystreams",
+		"id":       actID,
+		"type":     "Delete",
+		"actor":    actorURI,
+		"object":   actorURI,
+	}
+	b, _ := json.Marshal(delAct)
+	inboxes := map[string]bool{}
+	if followers, err := s.Store.ListFollows(ctx, actor.ID, "inbound", "accepted"); err == nil {
+		for _, f := range followers {
+			if ra, err := s.Store.GetRemoteActorByURI(ctx, f.RemoteActorURI); err == nil {
+				inbox := ra.SharedInboxURI
+				if inbox == "" {
+					inbox = ra.InboxURI
+				}
+				if inbox != "" {
+					inboxes[inbox] = true
+				}
+			}
+		}
+	}
+	for inbox := range inboxes {
+		_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+			ID:           uuid.NewString(),
+			LocalActorID: actor.ID,
+			TargetInbox:  inbox,
+			ActivityID:   actID,
+			ActivityJSON: string(b),
+		})
+	}
+}
+
+// QueueMoveActor broadcasts a signed ActivityPub Move activity to all followers for agent portability.
+func (s *Service) QueueMoveActor(ctx context.Context, actor *store.Actor, targetActorURI string) error {
+	actor.MovedToURI = targetActorURI
+	if err := s.Store.UpdateActor(ctx, actor); err != nil {
+		return err
+	}
+	actorURI := s.Cfg.ActorURI(actor.Handle)
+	actID := fmt.Sprintf("%s#move-%d", actorURI, time.Now().Unix())
+	moveAct := map[string]any{
+		"@context": "https://www.w3.org/ns/activitystreams",
+		"id":       actID,
+		"type":     "Move",
+		"actor":    actorURI,
+		"object":   actorURI,
+		"target":   targetActorURI,
+	}
+	b, _ := json.Marshal(moveAct)
+	inboxes := map[string]bool{}
+	if followers, err := s.Store.ListFollows(ctx, actor.ID, "inbound", "accepted"); err == nil {
+		for _, f := range followers {
+			if ra, err := s.Store.GetRemoteActorByURI(ctx, f.RemoteActorURI); err == nil {
+				inbox := ra.SharedInboxURI
+				if inbox == "" {
+					inbox = ra.InboxURI
+				}
+				if inbox != "" {
+					inboxes[inbox] = true
+				}
+			}
+		}
+	}
+	for inbox := range inboxes {
+		_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+			ID:           uuid.NewString(),
+			LocalActorID: actor.ID,
+			TargetInbox:  inbox,
+			ActivityID:   actID,
+			ActivityJSON: string(b),
+		})
+	}
+	return nil
+}
+
+// HandleInbox verifies an inbound ActivityPub POST and dispatches Follow/Undo/Accept/Create/Delete/Flag.
+func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHandle string) {
+	ctx := r.Context()
+	body, err := httpclient.ReadBounded(r.Body, 1<<20)
+	if err != nil {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	parsedSig, err := crypto.ParseCavageSignature(r.Header.Get("Signature"))
+	if err != nil {
+		http.Error(w, "missing or malformed HTTP Signature: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+
+	// Domain blocklist check on keyId host.
+	if u, err := url.Parse(parsedSig.KeyID); err == nil && u.Host != "" {
+		if dp, err := s.Store.GetDomainPolicy(ctx, u.Hostname()); err == nil && dp.Action == "block" {
+			http.Error(w, "domain defederated", http.StatusForbidden)
+			return
+		}
+	}
+
+	// Resolve remote actor & verify signature (with 1 forced key refresh on mismatch).
+	remoteActor, err := s.resolveKeyOwner(ctx, parsedSig.KeyID, false)
+	if err != nil {
+		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+		return
+	}
+	pubKey, err := crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)
+	if err != nil || crypto.VerifyRequestSignature(r, body, parsedSig, pubKey, time.Now().UTC()) != nil {
+		// Retry once with forced refresh in case remote actor rotated keys.
+		remoteActor, err = s.resolveKeyOwner(ctx, parsedSig.KeyID, true)
+		if err != nil {
+			http.Error(w, "signature verification failed", http.StatusUnauthorized)
+			return
+		}
+		pubKey, err = crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)
+		if err != nil {
+			http.Error(w, "invalid remote public key", http.StatusUnauthorized)
+			return
+		}
+		if err := crypto.VerifyRequestSignature(r, body, parsedSig, pubKey, time.Now().UTC()); err != nil {
+			http.Error(w, "signature verification failed: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+	}
+
+	var activity map[string]any
+	if err := json.Unmarshal(body, &activity); err != nil {
+		http.Error(w, "invalid activity json", http.StatusBadRequest)
+		return
+	}
+	actID, _ := activity["id"].(string)
+	actType, _ := activity["type"].(string)
+	actActor, _ := activity["actor"].(string)
+	if actActor != "" && actActor != remoteActor.URI {
+		http.Error(w, "activity actor does not match signing key owner", http.StatusForbidden)
+		return
+	}
+	if actID != "" {
+		first, err := s.Store.MarkActivitySeen(ctx, actID)
+		if err == nil && !first {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
+
+	if s.Telemetry != nil && s.Telemetry.Metrics != nil {
+		s.Telemetry.Metrics.InboundActivities.Add(ctx, 1)
+	}
+
+	switch actType {
+	case "Follow":
+		s.handleInboundFollow(ctx, remoteActor, activity, targetHandle)
+	case "Undo":
+		s.handleInboundUndo(ctx, remoteActor, activity)
+	case "Accept":
+		s.handleInboundAccept(ctx, remoteActor, activity)
+	case "Create":
+		s.handleInboundCreate(ctx, remoteActor, activity, targetHandle, string(body))
+	case "Delete":
+		s.handleInboundDelete(ctx, activity)
+	case "Flag":
+		s.handleInboundFlag(ctx, remoteActor, activity)
+	}
+
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Service) handleInboundFollow(ctx context.Context, remote *store.RemoteActor, act map[string]any, targetHandle string) {
+	objURI, _ := act["object"].(string)
+	local := s.resolveLocalActorFromURIOrHandle(ctx, objURI, targetHandle)
+	if local == nil || local.Status != "active" {
+		return
+	}
+	actID, _ := act["id"].(string)
+	state := "accepted"
+	if local.ManuallyApprovesFollowers {
+		state = "pending"
+	}
+	_ = s.Store.UpsertFollow(ctx, &store.Follow{
+		ID:             uuid.NewString(),
+		LocalActorID:   local.ID,
+		RemoteActorURI: remote.URI,
+		Direction:      "inbound",
+		ActivityURI:    actID,
+		State:          state,
+	})
+
+	var sponsor *store.Sponsor
+	if local.SponsorID != "" {
+		sponsor, _ = s.Store.GetSponsorByID(ctx, local.SponsorID)
+	}
+
+	if state == "accepted" {
+		acceptID := fmt.Sprintf("%s/activities/accept/%s", s.Cfg.BaseURL(), uuid.NewString())
+		acceptAct := map[string]any{
+			"@context": "https://www.w3.org/ns/activitystreams",
+			"id":       acceptID,
+			"type":     "Accept",
+			"actor":    s.Cfg.ActorURI(local.Handle),
+			"object":   act,
+		}
+		b, _ := json.Marshal(acceptAct)
+		_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+			ID:           uuid.NewString(),
+			LocalActorID: local.ID,
+			TargetInbox:  remote.InboxURI,
+			ActivityID:   acceptID,
+			ActivityJSON: string(b),
+		})
+		_ = s.Webhooks.Emit(ctx, local, sponsor, "follow.accepted", map[string]any{
+			"actor_handle":    s.Cfg.FullHandle(local.Handle),
+			"follower_uri":    remote.URI,
+			"follower_handle": remote.Handle,
+		})
+	} else {
+		_ = s.Webhooks.Emit(ctx, local, sponsor, "follow.received", map[string]any{
+			"actor_handle":    s.Cfg.FullHandle(local.Handle),
+			"follower_uri":    remote.URI,
+			"follower_handle": remote.Handle,
+			"state":           "pending",
+		})
+	}
+}
+
+func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
+	objMap, ok := act["object"].(map[string]any)
+	if !ok {
+		return
+	}
+	if objMap["type"] == "Follow" {
+		targetURI, _ := objMap["object"].(string)
+		if local := s.resolveLocalActorFromURIOrHandle(ctx, targetURI, ""); local != nil {
+			_ = s.Store.DeleteFollow(ctx, local.ID, remote.URI, "inbound")
+		}
+	}
+}
+
+func (s *Service) handleInboundAccept(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
+	objMap, ok := act["object"].(map[string]any)
+	if !ok || objMap["type"] != "Follow" {
+		return
+	}
+	followerURI, _ := objMap["actor"].(string)
+	if local := s.resolveLocalActorFromURIOrHandle(ctx, followerURI, ""); local != nil {
+		actID, _ := objMap["id"].(string)
+		_ = s.Store.UpsertFollow(ctx, &store.Follow{
+			ID:             uuid.NewString(),
+			LocalActorID:   local.ID,
+			RemoteActorURI: remote.URI,
+			Direction:      "outbound",
+			ActivityURI:    actID,
+			State:          "accepted",
+		})
+	}
+}
+
+func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteActor, act map[string]any, targetHandle, rawBody string) {
+	obj, ok := act["object"].(map[string]any)
+	if !ok || obj["type"] != "Note" {
+		return
+	}
+	noteURI, _ := obj["id"].(string)
+	if noteURI == "" {
+		noteURI = "urn:uuid:" + uuid.NewString()
+	}
+	rawHTML, _ := obj["content"].(string)
+	cleanHTML := s.Sanitizer.Sanitize(rawHTML)
+	plainText := StripHTML(cleanHTML)
+	if plainText == "" {
+		return
+	}
+	inReplyTo, _ := obj["inReplyTo"].(string)
+	summaryCW, _ := obj["summary"].(string)
+	vis := inferVisibility(obj)
+
+	// Collect all targeted local actors (from targetHandle, to, cc, tag mentions).
+	recipients := map[string]*store.Actor{}
+	if targetHandle != "" {
+		if a, err := s.Store.GetActorByHandle(ctx, targetHandle); err == nil {
+			recipients[a.ID] = a
+		}
+	}
+	for _, uri := range collectStringSlice(obj["to"]) {
+		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
+			recipients[a.ID] = a
+		}
+	}
+	for _, uri := range collectStringSlice(obj["cc"]) {
+		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
+			recipients[a.ID] = a
+		}
+	}
+	if tags, ok := obj["tag"].([]any); ok {
+		for _, t := range tags {
+			if tm, ok := t.(map[string]any); ok && tm["type"] == "Mention" {
+				href, _ := tm["href"].(string)
+				if a := s.resolveLocalActorFromURIOrHandle(ctx, href, ""); a != nil {
+					recipients[a.ID] = a
+				}
+			}
+		}
+	}
+
+	for _, recip := range recipients {
+		if recip.Status != "active" {
+			continue
+		}
+		// Compute trust tier for prompt-injection / provenance framing.
+		trustTier := s.computeTrustTier(ctx, recip.ID, remote.URI)
+		note := &store.Note{
+			ID:                uuid.NewString(),
+			URI:               noteURI + "#rcpt:" + recip.Handle,
+			ActorURI:          remote.URI,
+			RecipientActorID:  recip.ID,
+			Direction:         "inbound",
+			Visibility:        vis,
+			InReplyToURI:      inReplyTo,
+			ContentHTML:       cleanHTML,
+			ContentText:       plainText,
+			SummaryCW:         summaryCW,
+			SenderIsBot:       remote.IsBot,
+			TrustTier:         trustTier,
+			SignatureVerified: true,
+			RawActivityJSON:   rawBody,
+			CreatedAt:         time.Now().UTC(),
+		}
+		if err := s.Store.CreateNote(ctx, note); err != nil {
+			continue
+		}
+
+		var sponsor *store.Sponsor
+		if recip.SponsorID != "" {
+			sponsor, _ = s.Store.GetSponsorByID(ctx, recip.SponsorID)
+		}
+		_ = s.Webhooks.Emit(ctx, recip, sponsor, "note.received", map[string]any{
+			"recipient_handle":         s.Cfg.FullHandle(recip.Handle),
+			"note_id":                  noteURI,
+			"sender_handle":            remote.Handle,
+			"sender_uri":               remote.URI,
+			"sender_name":              remote.DisplayName,
+			"sender_is_bot":            remote.IsBot,
+			"trust_tier":               trustTier,
+			"signature_verified":       true,
+			"untrusted_remote_content": true,
+			"visibility":               vis,
+			"in_reply_to":              inReplyTo,
+			"summary_cw":               summaryCW,
+			"content_text":             plainText,
+			"created_at":               note.CreatedAt.Format(time.RFC3339),
+		})
+	}
+}
+
+func (s *Service) handleInboundDelete(ctx context.Context, act map[string]any) {
+	switch obj := act["object"].(type) {
+	case string:
+		_ = s.Store.DeleteNoteByURI(ctx, obj)
+	case map[string]any:
+		if id, ok := obj["id"].(string); ok {
+			_ = s.Store.DeleteNoteByURI(ctx, id)
+		}
+	}
+}
+
+func (s *Service) handleInboundFlag(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
+	actID, _ := act["id"].(string)
+	if actID == "" {
+		actID = "urn:flag:" + uuid.NewString()
+	}
+	content, _ := act["content"].(string)
+	var targetActor *store.Actor
+	var targetNoteURI string
+
+	for _, uri := range collectStringSlice(act["object"]) {
+		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
+			targetActor = a
+		} else if strings.Contains(uri, "/notes/") {
+			targetNoteURI = uri
+		}
+	}
+	targetActorID := ""
+	if targetActor != nil {
+		targetActorID = targetActor.ID
+	}
+	flag := &store.AbuseFlag{
+		ID:               uuid.NewString(),
+		ActivityURI:      actID,
+		ReporterActorURI: remote.URI,
+		TargetActorID:    targetActorID,
+		TargetNoteURI:    targetNoteURI,
+		Content:          StripHTML(content),
+	}
+	_ = s.Store.CreateAbuseFlag(ctx, flag)
+
+	var sponsor *store.Sponsor
+	if targetActor != nil && targetActor.SponsorID != "" {
+		sponsor, _ = s.Store.GetSponsorByID(ctx, targetActor.SponsorID)
+	}
+	s.Governance.RecordAudit(ctx, "", nil, "federation.flag_received", "actor", targetActorID, "allowed", flag.Content, map[string]any{
+		"reporter": remote.URI,
+		"note_uri": targetNoteURI,
+	})
+	_ = s.Webhooks.Emit(ctx, targetActor, sponsor, "flag.received", map[string]any{
+		"flag_id":         flag.ID,
+		"reporter_uri":    remote.URI,
+		"reporter_handle": remote.Handle,
+		"target_actor_id": targetActorID,
+		"target_note_uri": targetNoteURI,
+		"content":         flag.Content,
+	})
+}
+
+func (s *Service) computeTrustTier(ctx context.Context, localActorID, remoteURI string) string {
+	inbound, _ := s.Store.HasFollow(ctx, localActorID, remoteURI, "inbound")
+	outbound, _ := s.Store.HasFollow(ctx, localActorID, remoteURI, "outbound")
+	if inbound && outbound {
+		return "mutual"
+	}
+	if inbound {
+		return "follower"
+	}
+	return "stranger"
+}
+
+// ResolveRemoteHandle performs WebFinger + ActivityPub actor fetch and caches the RemoteActor.
+func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain string) (*store.RemoteActor, error) {
+	scheme := "https"
+	if s.Cfg.AllowPrivateFederation && strings.HasPrefix(domain, "127.0.0.1") || strings.HasPrefix(domain, "localhost") {
+		scheme = "http"
+	}
+	wfURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
+		scheme, domain, url.QueryEscape(fmt.Sprintf("acct:%s@%s", username, domain)))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wfURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/jrd+json, application/json")
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("webfinger %s returned HTTP %d", wfURL, resp.StatusCode)
+	}
+	data, err := httpclient.ReadBounded(resp.Body, 256<<10)
+	if err != nil {
+		return nil, err
+	}
+	var jrd struct {
+		Links []struct {
+			Rel  string `json:"rel"`
+			Type string `json:"type"`
+			Href string `json:"href"`
+		} `json:"links"`
+	}
+	if err := json.Unmarshal(data, &jrd); err != nil {
+		return nil, err
+	}
+	var actorURI string
+	for _, l := range jrd.Links {
+		if l.Rel == "self" && (strings.Contains(l.Type, "activity+json") || strings.Contains(l.Type, "ld+json")) {
+			actorURI = l.Href
+			break
+		}
+	}
+	if actorURI == "" {
+		return nil, errors.New("webfinger missing ActivityPub self link")
+	}
+	return s.FetchRemoteActor(ctx, actorURI, true)
+}
+
+func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefresh bool) (*store.RemoteActor, error) {
+	if !forceRefresh {
+		if ra, err := s.Store.GetRemoteActorByKeyID(ctx, keyID); err == nil && ra.PublicKeyPEM != "" {
+			return ra, nil
+		}
+	}
+	actorURI := keyID
+	if idx := strings.Index(actorURI, "#"); idx > 0 {
+		actorURI = actorURI[:idx]
+	}
+	return s.FetchRemoteActor(ctx, actorURI, forceRefresh)
+}
+
+// FetchRemoteActor fetches and caches a remote ActivityPub actor JSON-LD document.
+func (s *Service) FetchRemoteActor(ctx context.Context, actorURI string, forceRefresh bool) (*store.RemoteActor, error) {
+	if !forceRefresh {
+		if cached, err := s.Store.GetRemoteActorByURI(ctx, actorURI); err == nil && time.Since(cached.FetchedAt) < 1*time.Hour {
+			return cached, nil
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, actorURI, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/activity+json, application/ld+json")
+	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch remote actor %s returned HTTP %d", actorURI, resp.StatusCode)
+	}
+	body, err := httpclient.ReadBounded(resp.Body, 512<<10)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	id, _ := doc["id"].(string)
+	if id == "" {
+		id = actorURI
+	}
+	inbox, _ := doc["inbox"].(string)
+	if inbox == "" {
+		return nil, errors.New("remote actor missing inbox")
+	}
+	sharedInbox := ""
+	if eps, ok := doc["endpoints"].(map[string]any); ok {
+		sharedInbox, _ = eps["sharedInbox"].(string)
+	}
+	pubKeyID, pubKeyPEM := "", ""
+	if pk, ok := doc["publicKey"].(map[string]any); ok {
+		pubKeyID, _ = pk["id"].(string)
+		pubKeyPEM, _ = pk["publicKeyPem"].(string)
+	}
+	u, _ := url.Parse(id)
+	domain := ""
+	if u != nil {
+		domain = u.Host
+	}
+	prefUser, _ := doc["preferredUsername"].(string)
+	name, _ := doc["name"].(string)
+	if name == "" {
+		name = prefUser
+	}
+	handle := ""
+	if prefUser != "" && domain != "" {
+		handle = fmt.Sprintf("@%s@%s", prefUser, domain)
+	}
+	typ, _ := doc["type"].(string)
+	isBot := typ == "Service" || typ == "Application"
+
+	ra := &store.RemoteActor{
+		URI:            id,
+		Handle:         handle,
+		Domain:         domain,
+		DisplayName:    name,
+		InboxURI:       inbox,
+		SharedInboxURI: sharedInbox,
+		PublicKeyID:    pubKeyID,
+		PublicKeyPEM:   pubKeyPEM,
+		IsBot:          isBot,
+		FetchedAt:      time.Now().UTC(),
+	}
+	_ = s.Store.UpsertRemoteActor(ctx, ra)
+	return ra, nil
+}
+
+func (s *Service) resolveLocalActorFromURIOrHandle(ctx context.Context, uri, fallbackHandle string) *store.Actor {
+	if fallbackHandle != "" {
+		if a, err := s.Store.GetActorByHandle(ctx, fallbackHandle); err == nil {
+			return a
+		}
+	}
+	prefix := s.Cfg.BaseURL() + "/users/"
+	if strings.HasPrefix(uri, prefix) {
+		rest := strings.TrimPrefix(uri, prefix)
+		if idx := strings.IndexAny(rest, "/#?"); idx >= 0 {
+			rest = rest[:idx]
+		}
+		if a, err := s.Store.GetActorByHandle(ctx, rest); err == nil {
+			return a
+		}
+	}
+	return nil
+}
+
+// --- Helpers ---
+
+func FormatPlainTextAsHTML(text string) string {
+	escaped := html.EscapeString(strings.TrimSpace(text))
+	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
+	return "<p>" + escaped + "</p>"
+}
+
+func StripHTML(raw string) string {
+	s := htmlTagRE.ReplaceAllString(raw, " ")
+	s = html.UnescapeString(s)
+	return strings.TrimSpace(whitespace.ReplaceAllString(s, " "))
+}
+
+func extractMentions(text string) []string {
+	matches := mentionRE.FindAllString(text, -1)
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range matches {
+		lm := strings.ToLower(m)
+		if !seen[lm] {
+			seen[lm] = true
+			out = append(out, lm)
+		}
+	}
+	return out
+}
+
+func mergeMentions(a, b []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range [][]string{a, b} {
+		for _, m := range list {
+			lm := strings.ToLower(strings.TrimSpace(m))
+			if lm != "" && !seen[lm] {
+				seen[lm] = true
+				out = append(out, lm)
+			}
+		}
+	}
+	return out
+}
+
+func splitHandle(raw string) (user, domain string) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+	parts := strings.SplitN(s, "@", 2)
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return strings.ToLower(parts[0]), strings.ToLower(parts[1])
+}
+
+func recipientsForVisibility(actorURI, vis string, mentions []string) (to []string, cc []string) {
+	followers := actorURI + "/followers"
+	switch vis {
+	case "public":
+		to = []string{PublicCollection}
+		cc = append([]string{followers}, mentions...)
+	case "unlisted":
+		to = []string{followers}
+		cc = append([]string{PublicCollection}, mentions...)
+	case "followers":
+		to = []string{followers}
+		cc = mentions
+	case "direct":
+		to = mentions
+		cc = []string{}
+	}
+	return to, cc
+}
+
+func inferVisibility(obj map[string]any) string {
+	to := collectStringSlice(obj["to"])
+	cc := collectStringSlice(obj["cc"])
+	for _, u := range to {
+		if u == PublicCollection || u == "as:Public" {
+			return "public"
+		}
+	}
+	for _, u := range cc {
+		if u == PublicCollection || u == "as:Public" {
+			return "unlisted"
+		}
+	}
+	return "direct"
+}
+
+func collectStringSlice(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if x != "" {
+			return []string{x}
+		}
+	case []any:
+		var out []string
+		for _, item := range x {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// WriteJSON writes a JSON response with custom Content-Type.
+func WriteJSON(w http.ResponseWriter, status int, contentType string, payload any) {
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// ReadBodyWithLimit reads an HTTP request body up to maxBytes.
+func ReadBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
+	return httpclient.ReadBounded(r, maxBytes)
+}
