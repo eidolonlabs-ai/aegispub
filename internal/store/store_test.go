@@ -1,0 +1,109 @@
+package store
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+)
+
+func seedActor(t *testing.T, s *Store, id string) {
+	t.Helper()
+	if err := s.CreateActor(context.Background(), &Actor{
+		ID: id, Handle: id, Kind: "human", DisplayName: id,
+		RSAPrivateKeyEnc: "v1:x", RSAPublicKeyPEM: "x", PublicKeyURI: "x#main-key",
+		Governance: DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaimIsExclusiveAndLeasesExpire(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	seedActor(t, s, "actor1")
+	for i := 0; i < 50; i++ {
+		if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{ID: "job" + string(rune('A'+i%26)) + string(rune('a'+i/26)), LocalActorID: "actor1", TargetInbox: "https://x.example/inbox", ActivityID: "a", ActivityJSON: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Concurrent claimers must never receive the same job.
+	var mu sync.Mutex
+	seen := map[string]int{}
+	var wg sync.WaitGroup
+	for w := 0; w < 5; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				jobs, err := s.ClaimDueDeliveryJobs(ctx, 7, time.Hour)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if len(jobs) == 0 {
+					return
+				}
+				mu.Lock()
+				for _, j := range jobs {
+					seen[j.ID]++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(seen) != 50 {
+		t.Fatalf("claimed %d distinct jobs, want 50", len(seen))
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("job %s claimed %d times", id, n)
+		}
+	}
+
+	// All jobs are leased for an hour: nothing more to claim.
+	if jobs, _ := s.ClaimDueDeliveryJobs(ctx, 100, time.Hour); len(jobs) != 0 {
+		t.Fatalf("leased jobs were claimed again: %d", len(jobs))
+	}
+
+	// A job whose lease expired (worker crashed) is claimable again.
+	if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{ID: "crashy", LocalActorID: "actor1", TargetInbox: "https://x.example/inbox", ActivityID: "a", ActivityJSON: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, _ := s.ClaimDueDeliveryJobs(ctx, 1, time.Millisecond); len(jobs) != 1 {
+		t.Fatal("expected to claim crashy")
+	}
+	time.Sleep(20 * time.Millisecond)
+	jobs, _ := s.ClaimDueDeliveryJobs(ctx, 10, time.Hour)
+	if len(jobs) != 1 || jobs[0].ID != "crashy" {
+		t.Fatalf("expected expired lease to be reclaimed, got %+v", jobs)
+	}
+}
+
+func TestPruneAndMigrationsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.migrate(ctx); err != nil {
+		t.Fatalf("re-running migrations must be a no-op: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO inbox_dedup (activity_id, received_at) VALUES (?, ?)`), "old", time.Now().UTC().Add(-8*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkActivitySeen(ctx, "new"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.Prune(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("prune removed %d rows (err %v), want 1", n, err)
+	}
+}

@@ -42,6 +42,16 @@ type Config struct {
 	AuthorizedFetch        bool
 	AllowPrivateFederation bool // test-only: allows loopback/private federation targets
 
+	// Scaling and abuse controls (SPEC §7). Zero values mean "use the default" for concurrency
+	// and "disabled" for rate limits.
+	DBMaxConns          int
+	DeliveryConcurrency int
+	DeliveryPerHost     int
+	InboxConcurrency    int
+	InboxRatePerMin     int // per remote host
+	PublicRatePerMin    int // per client IP, unauthenticated requests
+	TrustProxyHeaders   bool
+
 	OIDCIssuers []OIDCIssuerConfig
 
 	WebhookURL               string
@@ -97,6 +107,13 @@ func LoadFromEnv() (*Config, error) {
 		DefaultMaxAgents:       envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
 		AuthorizedFetch:        envBool("AEGIS_AUTHORIZED_FETCH", false),
 		AllowPrivateFederation: envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
+		DBMaxConns:             envInt("AEGIS_DB_MAX_CONNS", 20),
+		DeliveryConcurrency:    envInt("AEGIS_DELIVERY_CONCURRENCY", 32),
+		DeliveryPerHost:        envInt("AEGIS_DELIVERY_PER_HOST", 4),
+		InboxConcurrency:       envInt("AEGIS_INBOX_CONCURRENCY", 16),
+		InboxRatePerMin:        envInt("AEGIS_INBOX_RATE_PER_MIN", 600),
+		PublicRatePerMin:       envInt("AEGIS_PUBLIC_RATE_PER_MIN", 300),
+		TrustProxyHeaders:      envBool("AEGIS_TRUST_PROXY_HEADERS", false),
 		WebhookURL:             strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
 		WebhookSecret:          strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
 		LogFormat:              strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),

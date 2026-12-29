@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
+	"github.com/eidolonlabs-ai/aegispub/internal/jobs"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 )
@@ -26,6 +29,8 @@ type Dispatcher struct {
 	Sealer    *crypto.Sealer
 	Telemetry *telemetry.Telemetry
 	Client    *http.Client
+
+	pool *jobs.Pool[*store.WebhookDelivery]
 }
 
 // NewDispatcher constructs a webhook dispatcher using an SSRF-safe client with optional private CIDR allowlist.
@@ -36,13 +41,32 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 		AllowedPrivateCIDR: cfg.WebhookAllowPrivateCIDRs,
 		RequireHTTPS:       false,
 	})
-	return &Dispatcher{
+	d := &Dispatcher{
 		Store:     st,
 		Cfg:       cfg,
 		Sealer:    sealer,
 		Telemetry: tel,
 		Client:    client,
 	}
+	d.pool = &jobs.Pool[*store.WebhookDelivery]{
+		Concurrency: 16,
+		PerHost:     8,
+		Claim: func(ctx context.Context, n int) ([]*store.WebhookDelivery, error) {
+			return st.ClaimDueWebhookDeliveries(ctx, n, time.Minute)
+		},
+		Host: func(w *store.WebhookDelivery) string {
+			if u, err := url.Parse(w.TargetURL); err == nil {
+				return u.Host
+			}
+			return ""
+		},
+		Handle: d.deliverOne,
+		Done:   d.done,
+		Deferred: func(ctx context.Context, w *store.WebhookDelivery, until time.Time) {
+			_ = st.DeferWebhookDelivery(ctx, w.ID, until)
+		},
+	}
+	return d
 }
 
 // Emit resolves the target webhook URL (actor override -> sponsor override -> instance default)
@@ -108,43 +132,29 @@ func (d *Dispatcher) Emit(ctx context.Context, actor *store.Actor, sponsor *stor
 	})
 }
 
-// RunLoop continuously processes due webhook deliveries until ctx is cancelled.
-func (d *Dispatcher) RunLoop(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_ = d.ProcessBatch(ctx, 20)
-		}
-	}
-}
+// RunLoop processes webhook deliveries until ctx is cancelled.
+func (d *Dispatcher) RunLoop(ctx context.Context) { d.pool.Run(ctx) }
 
-// ProcessBatch claims and dispatches up to limit due webhook deliveries.
-func (d *Dispatcher) ProcessBatch(ctx context.Context, limit int) error {
-	jobs, err := d.Store.ClaimDueWebhookDeliveries(ctx, limit)
-	if err != nil {
-		return err
+// ProcessBatch synchronously dispatches everything currently due (tests and one-shot tools).
+func (d *Dispatcher) ProcessBatch(ctx context.Context, _ int) (int, error) { return d.pool.Drain(ctx) }
+
+func (d *Dispatcher) done(ctx context.Context, job *store.WebhookDelivery, err error) {
+	if d.Telemetry != nil && d.Telemetry.Metrics != nil {
+		d.Telemetry.Metrics.WebhookDispatches.Add(ctx, 1)
 	}
-	for _, job := range jobs {
-		if err := d.deliverOne(ctx, job); err != nil {
-			nextAttempt := job.Attempt + 1
-			status := "pending"
-			backoff := time.Duration(10*(1<<min(nextAttempt, 6))) * time.Second
-			if nextAttempt >= job.MaxAttempts {
-				status = "dead_letter"
-			}
-			_ = d.Store.FailWebhookDelivery(ctx, job.ID, nextAttempt, time.Now().UTC().Add(backoff), status, err.Error())
-		} else {
-			_ = d.Store.CompleteWebhookDelivery(ctx, job.ID)
-		}
-		if d.Telemetry != nil && d.Telemetry.Metrics != nil {
-			d.Telemetry.Metrics.WebhookDispatches.Add(ctx, 1)
-		}
+	if err == nil {
+		_ = d.Store.CompleteWebhookDelivery(ctx, job.ID)
+		return
 	}
-	return nil
+	next := job.Attempt + 1
+	if jobs.IsPermanent(err) || next >= job.MaxAttempts {
+		slog.ErrorContext(ctx, "webhook dead-lettered", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "error", err.Error())
+		_ = d.Store.FailWebhookDelivery(ctx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		return
+	}
+	backoff := time.Duration(10*(1<<min(next, 6))) * time.Second
+	slog.WarnContext(ctx, "webhook failed, will retry", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
+	_ = d.Store.FailWebhookDelivery(ctx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
 }
 
 func (d *Dispatcher) deliverOne(ctx context.Context, job *store.WebhookDelivery) error {
@@ -162,7 +172,7 @@ func (d *Dispatcher) deliverOne(ctx context.Context, job *store.WebhookDelivery)
 	body := []byte(job.PayloadJSON)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, job.TargetURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return jobs.Permanent(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "AegisPub/1.0")

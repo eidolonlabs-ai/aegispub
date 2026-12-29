@@ -1,4 +1,6 @@
--- AegisPub initial schema (compatible with PostgreSQL 15+ and SQLite 3.35+)
+-- AegisPub initial schema (compatible with PostgreSQL 15+ and SQLite 3.35+).
+-- Pre-release: this file may still change. After the first deployment it is frozen and every
+-- change goes into a new numbered file (applied once, tracked in schema_migrations).
 
 CREATE TABLE IF NOT EXISTS instance_state (
     key TEXT PRIMARY KEY,
@@ -30,7 +32,6 @@ CREATE TABLE IF NOT EXISTS actors (
     display_name TEXT NOT NULL,
     bio TEXT NOT NULL DEFAULT '',
     fields_json TEXT NOT NULL DEFAULT '[]',
-    avatar_bytes BLOB,
     avatar_content_type TEXT NOT NULL DEFAULT '',
     avatar_etag TEXT NOT NULL DEFAULT '',
     rsa_private_key_enc TEXT NOT NULL,
@@ -51,6 +52,15 @@ CREATE TABLE IF NOT EXISTS actors (
 
 CREATE INDEX IF NOT EXISTS idx_actors_sponsor_id ON actors(sponsor_id);
 CREATE INDEX IF NOT EXISTS idx_actors_kind_status ON actors(kind, status);
+
+-- Avatar bytes live outside the hot actors row (every inbox request loads an actor).
+CREATE TABLE IF NOT EXISTS actor_avatars (
+    actor_id TEXT PRIMARY KEY REFERENCES actors(id) ON DELETE CASCADE,
+    content_type TEXT NOT NULL,
+    etag TEXT NOT NULL,
+    data BLOB NOT NULL,
+    updated_at TIMESTAMP NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS retired_handles (
     handle TEXT PRIMARY KEY,
@@ -159,6 +169,7 @@ CREATE TABLE IF NOT EXISTS delivery_jobs (
     next_attempt_at TIMESTAMP NOT NULL,
     last_error TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_flight', 'delivered', 'dead_letter')),
+    locked_until TIMESTAMP,
     created_at TIMESTAMP NOT NULL,
     updated_at TIMESTAMP NOT NULL
 );
@@ -178,11 +189,30 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     next_attempt_at TIMESTAMP NOT NULL,
     last_error TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_flight', 'delivered', 'dead_letter')),
+    locked_until TIMESTAMP,
     created_at TIMESTAMP NOT NULL,
     updated_at TIMESTAMP NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries(status, next_attempt_at);
+
+-- Verified inbound activities waiting for asynchronous processing (POST /inbox returns 202 at once).
+CREATE TABLE IF NOT EXISTS inbox_queue (
+    id TEXT PRIMARY KEY,
+    remote_actor_uri TEXT NOT NULL,
+    target_handle TEXT NOT NULL DEFAULT '',
+    activity_json TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    next_attempt_at TIMESTAMP NOT NULL,
+    last_error TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_flight', 'delivered', 'dead_letter')),
+    locked_until TIMESTAMP,
+    created_at TIMESTAMP NOT NULL,
+    updated_at TIMESTAMP NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_queue_due ON inbox_queue(status, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS domain_policies (
     domain TEXT PRIMARY KEY,
@@ -233,3 +263,5 @@ CREATE TABLE IF NOT EXISTS inbox_dedup (
     activity_id TEXT PRIMARY KEY,
     received_at TIMESTAMP NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_inbox_dedup_received ON inbox_dedup(received_at);

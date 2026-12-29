@@ -71,6 +71,35 @@ func ValidAutonomyMode(mode string) bool {
 	return false
 }
 
+// DomainAllowed reports whether an agent's sandbox policy permits interacting with domain.
+func DomainAllowed(gov store.GovernancePolicy, domain string) bool {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	for _, bd := range gov.BlockedDomains {
+		if strings.EqualFold(strings.TrimSpace(bd), domain) {
+			return false
+		}
+	}
+	if len(gov.AllowedDomains) == 0 {
+		return true
+	}
+	for _, ad := range gov.AllowedDomains {
+		if strings.EqualFold(strings.TrimSpace(ad), domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleBlocked reports whether handle ("@user@domain") is on the actor's blocklist.
+func HandleBlocked(gov store.GovernancePolicy, handle string) bool {
+	for _, bh := range gov.BlockedHandles {
+		if strings.EqualFold(strings.TrimSpace(bh), strings.TrimSpace(handle)) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateHandle enforces canonical handle format and reserved-name rules.
 func ValidateHandle(handle string) (string, error) {
 	clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(handle, "@")))
@@ -452,8 +481,31 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			if !gov.AllowDirectMessages {
 				return deny("direct_messages_disabled")
 			}
-			if !gov.AllowColdDMs && req.InReplyToURI == "" && !req.SkipApproval {
-				return deny("cold_dms_disabled")
+			for _, m := range req.Mentions {
+				targetURI := e.resolveHandleURI(ctx, m)
+				var lastInbound time.Time
+				if targetURI != "" {
+					lastInbound, _ = e.Store.LastInboundFrom(ctx, actor.ID, targetURI)
+				}
+				// No cold DMs: the target must have written to this agent or follow it.
+				// A sponsor-approved draft may contact a stranger deliberately.
+				if !gov.AllowColdDMs && !req.SkipApproval && lastInbound.IsZero() {
+					follows := false
+					if targetURI != "" {
+						follows, _ = e.Store.HasFollow(ctx, actor.ID, targetURI, "inbound")
+					}
+					if !follows {
+						return deny("cold_dm_to_stranger")
+					}
+				}
+				// Anti-pester: at most N direct messages to someone since they last replied.
+				// This holds even for sponsor-approved drafts.
+				if gov.MaxUnansweredOutbound > 0 {
+					n, err := e.Store.CountDirectMentionsSince(ctx, actor.ID, m, lastInbound)
+					if err == nil && n >= gov.MaxUnansweredOutbound {
+						return deny("max_unanswered_outbound_reached")
+					}
+				}
 			}
 		}
 
@@ -566,6 +618,22 @@ func extractDomainFromHandle(handle string) string {
 	h := strings.TrimPrefix(strings.TrimSpace(handle), "@")
 	if idx := strings.LastIndex(h, "@"); idx >= 0 && idx < len(h)-1 {
 		return strings.ToLower(h[idx+1:])
+	}
+	return ""
+}
+
+// resolveHandleURI maps "@user@domain" to an actor URI for local actors or cached remote actors.
+func (e *Engine) resolveHandleURI(ctx context.Context, handle string) string {
+	h := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(handle), "@"))
+	user, domain, ok := strings.Cut(h, "@")
+	if !ok || user == "" {
+		return ""
+	}
+	if domain == e.Cfg.AccountDomain || domain == e.Cfg.HostDomain {
+		return e.Cfg.ActorURI(user)
+	}
+	if ra, err := e.Store.GetRemoteActorByHandle(ctx, "@"+h); err == nil {
+		return ra.URI
 	}
 	return ""
 }

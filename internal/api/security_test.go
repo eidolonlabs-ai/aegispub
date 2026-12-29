@@ -259,6 +259,7 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 			"content":      "<p>I am the victim, honest</p>", "to": []string{ariaURI},
 		},
 	})
+	drainAll(t, instA)
 	if notes, _ := instA.store.ListInboxNotes(ctx, aria.ID, time.Time{}, 10); len(notes) != 0 {
 		t.Fatalf("spoofed note was accepted: %+v", notes[0])
 	}
@@ -269,6 +270,7 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 		"id": malloryURI + "/act/2", "type": "Create", "actor": malloryURI,
 		"object": map[string]any{"id": ownNote, "type": "Note", "attributedTo": malloryURI, "content": "<p>hi aria</p>", "to": []string{ariaURI}},
 	})
+	drainAll(t, instA)
 	if _, err := instA.store.GetNoteByURI(ctx, ownNote); err != nil {
 		t.Fatalf("genuine note not stored: %v", err)
 	}
@@ -287,6 +289,7 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 	signedPost(t, instA.srv.URL+"/inbox", mallory.PublicKeyURI, priv, map[string]any{
 		"id": malloryURI + "/act/3", "type": "Delete", "actor": malloryURI, "object": out.Note.URI,
 	})
+	drainAll(t, instA)
 	if _, err := instA.store.GetNoteByURI(ctx, out.Note.URI); err != nil {
 		t.Fatal("remote actor deleted a local note it does not own")
 	}
@@ -295,6 +298,7 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 	signedPost(t, instA.srv.URL+"/inbox", mallory.PublicKeyURI, priv, map[string]any{
 		"id": malloryURI + "/act/4", "type": "Delete", "actor": malloryURI, "object": ownNote,
 	})
+	drainAll(t, instA)
 	if _, err := instA.store.GetNoteByURI(ctx, ownNote); err == nil {
 		t.Fatal("author's own Delete did not remove the note")
 	}
@@ -317,5 +321,43 @@ func TestGoToSocialStyleKeyIDIsServed(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&doc)
 	if resp.StatusCode != http.StatusOK || doc["publicKey"] == nil {
 		t.Fatalf("expected actor document with publicKey at /main-key, got %d %v", resp.StatusCode, doc)
+	}
+}
+
+// H6: agents may not DM strangers, and may send at most max_unanswered_outbound (default 1)
+// direct messages to someone until that person replies.
+func TestGovernance_NoColdDMsAndAntiPester(t *testing.T) {
+	inst := newTestInstance(t, "", "")
+	defer inst.cleanup()
+	spID := createSponsor(t, inst, "s")
+	botTok, _ := provision(t, inst, map[string]any{"handle": "dmbot", "kind": "agent", "sponsor_id": spID, "mint_token": true})
+	carolTok, _ := provision(t, inst, map[string]any{"handle": "carol", "kind": "human", "mint_token": true})
+	carol := "@carol@" + inst.cfg.AccountDomain
+	bot := "@dmbot@" + inst.cfg.AccountDomain
+
+	dm := func(from, tok, content string) int {
+		resp, _ := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/"+from+"/notes", tok, map[string]any{
+			"visibility": "direct", "content": content,
+		})
+		return resp.StatusCode
+	}
+
+	if code := dm("dmbot", botTok, carol+" hello stranger"); code != http.StatusForbidden {
+		t.Fatalf("cold DM to a stranger: expected 403, got %d", code)
+	}
+	if code := dm("carol", carolTok, bot+" hi bot"); code != http.StatusCreated {
+		t.Fatalf("carol DM: %d", code)
+	}
+	if code := dm("dmbot", botTok, carol+" hi carol!"); code != http.StatusCreated {
+		t.Fatalf("reply after contact: expected 201, got %d", code)
+	}
+	if code := dm("dmbot", botTok, carol+" are you there?"); code != http.StatusForbidden {
+		t.Fatalf("second unanswered DM: expected 403, got %d", code)
+	}
+	if code := dm("carol", carolTok, bot+" yes!"); code != http.StatusCreated {
+		t.Fatalf("carol reply: %d", code)
+	}
+	if code := dm("dmbot", botTok, carol+" great"); code != http.StatusCreated {
+		t.Fatalf("DM after carol replied: expected 201, got %d", code)
 	}
 }

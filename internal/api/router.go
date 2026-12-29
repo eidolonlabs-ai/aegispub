@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
 	"github.com/eidolonlabs-ai/aegispub/internal/mcp"
+	"github.com/eidolonlabs-ai/aegispub/internal/ratelimit"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 	"github.com/eidolonlabs-ai/aegispub/internal/web"
@@ -126,7 +129,73 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleCreateInvite)
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
-	return otelhttp.NewHandler(withRequestID(mux), "aegispub.http")
+	return otelhttp.NewHandler(withRequestID(withAccessLog(s.withPublicRateLimit(mux))), "aegispub.http")
+}
+
+// withPublicRateLimit limits unauthenticated requests per client IP. Inboxes have their own
+// per-remote-host limiter (activitypub.Service), and health probes are exempt.
+func (s *Server) withPublicRateLimit(next http.Handler) http.Handler {
+	lim := ratelimit.NewPerMinute(s.Cfg.PublicRatePerMin, max(s.Cfg.PublicRatePerMin/3, 1))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		exempt := r.Header.Get("Authorization") != "" || p == "/healthz" || p == "/readyz" ||
+			(r.Method == http.MethodPost && (p == "/inbox" || strings.HasSuffix(p, "/inbox")))
+		if !exempt && !lim.Allow(s.clientIP(r)) {
+			w.Header().Set("Retry-After", "60")
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.Cfg.TrustProxyHeaders {
+		if ip := strings.TrimSpace(r.Header.Get("Fly-Client-IP")); ip != "" {
+			return ip
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			return strings.TrimSpace(strings.Split(xff, ",")[0])
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// withAccessLog writes one structured log line per request (trace-correlated via the request context).
+func withAccessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		level := slog.LevelInfo
+		if rec.status >= 500 {
+			level = slog.LevelError
+		}
+		slog.Log(r.Context(), level, "http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"request_id", r.Header.Get("X-Request-Id"),
+		)
+	})
 }
 
 func withRequestID(next http.Handler) http.Handler {
@@ -402,26 +471,28 @@ func (s *Server) handleNoteGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
 	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
-	if err != nil || len(actor.AvatarBytes) == 0 {
+	if err != nil || actor.AvatarETag == "" {
 		http.NotFound(w, r)
 		return
 	}
-	if actor.AvatarETag != "" && r.Header.Get("If-None-Match") == actor.AvatarETag {
+	if r.Header.Get("If-None-Match") == actor.AvatarETag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	ct := actor.AvatarContentType
+	ct, etag, data, err := s.Store.GetAvatar(r.Context(), actor.ID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 	if ct == "" {
 		ct = "image/jpeg"
 	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
-	if actor.AvatarETag != "" {
-		w.Header().Set("ETag", actor.AvatarETag)
-	}
+	w.Header().Set("ETag", etag)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(actor.AvatarBytes)
+	_, _ = w.Write(data)
 }
 
 // --- REST API Handlers ---
@@ -753,9 +824,13 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sum := sha256.Sum256(data)
-	actor.AvatarBytes = data
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	if err := s.Store.PutAvatar(r.Context(), actor.ID, ct, etag, data); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	actor.AvatarContentType = ct
-	actor.AvatarETag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	actor.AvatarETag = etag
 	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

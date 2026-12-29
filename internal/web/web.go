@@ -79,7 +79,7 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 	}
 
 	avatarURL := ""
-	if len(actor.AvatarBytes) > 0 {
+	if actor.AvatarETag != "" {
 		avatarURL = fmt.Sprintf("%s/media/avatars/%s", r.Cfg.BaseURL(), actor.Handle)
 	}
 
@@ -107,7 +107,7 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 
 func (r *Renderer) HandleNote(w http.ResponseWriter, req *http.Request, actor *store.Actor, note *store.Note) {
 	avatarURL := ""
-	if len(actor.AvatarBytes) > 0 {
+	if actor.AvatarETag != "" {
 		avatarURL = fmt.Sprintf("%s/media/avatars/%s", r.Cfg.BaseURL(), actor.Handle)
 	}
 	data := map[string]any{

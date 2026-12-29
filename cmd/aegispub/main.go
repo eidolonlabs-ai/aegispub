@@ -71,6 +71,7 @@ func runServe() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	st.SetMaxConns(cfg.DBMaxConns)
 
 	sealer, err := crypto.NewSealer(cfg.MasterKey)
 	if err != nil {
@@ -99,9 +100,26 @@ func runServe() {
 		Telemetry:  tel,
 	}
 
-	// Start background outbound ActivityPub delivery & webhook dispatch loops.
+	// Background queues: outbound ActivityPub delivery, inbound activity processing, webhooks.
 	go delivWorker.RunLoop(ctx)
+	go apSvc.RunInboxLoop(ctx)
 	go whDisp.RunLoop(ctx)
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if n, err := st.Prune(ctx); err != nil {
+					tel.Logger.Error("prune failed", slog.Any("error", err))
+				} else if n > 0 {
+					tel.Logger.Info("pruned old queue and dedup rows", slog.Int64("rows", n))
+				}
+			}
+		}
+	}()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

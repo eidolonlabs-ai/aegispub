@@ -3,110 +3,133 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
+	"sync"
 	"time"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
+	"github.com/eidolonlabs-ai/aegispub/internal/jobs"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 )
 
-// Worker signs and delivers queued outbound ActivityPub activities with exponential backoff.
+// Worker signs and delivers queued outbound ActivityPub activities with bounded global and per-host
+// concurrency, a per-host circuit breaker, and exponential backoff (SPEC §7.4).
 type Worker struct {
 	Store     *store.Store
 	Cfg       *config.Config
 	Sealer    *crypto.Sealer
 	Telemetry *telemetry.Telemetry
 	Client    *http.Client
+
+	pool *jobs.Pool[*store.DeliveryJob]
+	keys sync.Map // actorID -> *rsa.PrivateKey
 }
 
 // NewWorker creates an outbound ActivityPub delivery worker backed by an SSRF-safe HTTP client.
 func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *telemetry.Telemetry) *Worker {
-	client := httpclient.NewSafeClient(httpclient.Options{
-		Timeout:      15 * time.Second,
-		AllowPrivate: cfg.AllowPrivateFederation,
-		RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
-	})
-	return &Worker{
+	w := &Worker{
 		Store:     st,
 		Cfg:       cfg,
 		Sealer:    sealer,
 		Telemetry: tel,
-		Client:    client,
+		Client: httpclient.NewSafeClient(httpclient.Options{
+			Timeout:      15 * time.Second,
+			AllowPrivate: cfg.AllowPrivateFederation,
+			RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
+		}),
 	}
+	w.pool = &jobs.Pool[*store.DeliveryJob]{
+		Concurrency: cfg.DeliveryConcurrency,
+		PerHost:     cfg.DeliveryPerHost,
+		Claim: func(ctx context.Context, n int) ([]*store.DeliveryJob, error) {
+			return st.ClaimDueDeliveryJobs(ctx, n, 2*time.Minute)
+		},
+		Host:   func(j *store.DeliveryJob) string { return hostOf(j.TargetInbox) },
+		Handle: w.deliverOne,
+		Done:   w.done,
+		Deferred: func(ctx context.Context, j *store.DeliveryJob, until time.Time) {
+			_ = st.DeferDeliveryJob(ctx, j.ID, until)
+		},
+	}
+	return w
 }
 
-// RunLoop polls and processes due outbound ActivityPub delivery jobs until ctx is cancelled.
-func (w *Worker) RunLoop(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_ = w.ProcessBatch(ctx, 20)
+// RunLoop processes outbound deliveries until ctx is cancelled.
+func (w *Worker) RunLoop(ctx context.Context) { w.pool.Run(ctx) }
+
+// ProcessBatch synchronously delivers everything currently due (tests and one-shot tools).
+func (w *Worker) ProcessBatch(ctx context.Context, _ int) (int, error) { return w.pool.Drain(ctx) }
+
+func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
+	if err == nil {
+		_ = w.Store.CompleteDeliveryJob(ctx, job.ID)
+		if w.Telemetry != nil && w.Telemetry.Metrics != nil {
+			w.Telemetry.Metrics.OutboundDelivered.Add(ctx, 1)
 		}
+		return
 	}
+	if w.Telemetry != nil && w.Telemetry.Metrics != nil {
+		w.Telemetry.Metrics.OutboundFailed.Add(ctx, 1)
+	}
+	next := job.Attempt + 1
+	if jobs.IsPermanent(err) || next >= job.MaxAttempts {
+		slog.ErrorContext(ctx, "delivery dead-lettered", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "error", err.Error())
+		_ = w.Store.FailDeliveryJob(ctx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		return
+	}
+	backoff := time.Duration(10*(1<<min(next, 10))) * time.Second
+	if backoff > 6*time.Hour {
+		backoff = 6 * time.Hour
+	}
+	slog.WarnContext(ctx, "delivery failed, will retry", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
+	_ = w.Store.FailDeliveryJob(ctx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
 }
 
-// ProcessBatch claims and delivers up to limit due outbound ActivityPub jobs.
-func (w *Worker) ProcessBatch(ctx context.Context, limit int) error {
-	jobs, err := w.Store.ClaimDueDeliveryJobs(ctx, limit)
+func (w *Worker) privateKey(ctx context.Context, actorID string) (*store.Actor, *rsa.PrivateKey, error) {
+	actor, err := w.Store.GetActorByID(ctx, actorID)
 	if err != nil {
-		return err
+		return nil, nil, fmt.Errorf("load local actor: %w", err)
 	}
-	for _, job := range jobs {
-		if err := w.deliverOne(ctx, job); err != nil {
-			nextAttempt := job.Attempt + 1
-			status := "pending"
-			backoff := time.Duration(10*(1<<min(nextAttempt, 7))) * time.Second
-			if nextAttempt >= job.MaxAttempts {
-				status = "dead_letter"
-			}
-			_ = w.Store.FailDeliveryJob(ctx, job.ID, nextAttempt, time.Now().UTC().Add(backoff), status, err.Error())
-			if w.Telemetry != nil && w.Telemetry.Metrics != nil {
-				w.Telemetry.Metrics.OutboundFailed.Add(ctx, 1)
-			}
-		} else {
-			_ = w.Store.CompleteDeliveryJob(ctx, job.ID)
-			if w.Telemetry != nil && w.Telemetry.Metrics != nil {
-				w.Telemetry.Metrics.OutboundDelivered.Add(ctx, 1)
-			}
-		}
-	}
-	return nil
-}
-
-func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
-	actor, err := w.Store.GetActorByID(ctx, job.LocalActorID)
-	if err != nil {
-		return fmt.Errorf("load local actor: %w", err)
+	if k, ok := w.keys.Load(actorID); ok {
+		return actor, k.(*rsa.PrivateKey), nil
 	}
 	privPEM, err := w.Sealer.Open(actor.RSAPrivateKeyEnc, actor.ID)
 	if err != nil {
-		return fmt.Errorf("unseal actor private key: %w", err)
+		return nil, nil, fmt.Errorf("unseal actor private key: %w", err)
 	}
-	privKey, err := crypto.ParseRSAPrivateKey(string(privPEM))
+	key, err := crypto.ParseRSAPrivateKey(string(privPEM))
 	if err != nil {
-		return fmt.Errorf("parse actor private key: %w", err)
+		return nil, nil, fmt.Errorf("parse actor private key: %w", err)
+	}
+	w.keys.Store(actorID, key)
+	return actor, key, nil
+}
+
+func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
+	actor, privKey, err := w.privateKey(ctx, job.LocalActorID)
+	if err != nil {
+		return jobs.Permanent(err)
 	}
 
 	body := []byte(job.ActivityJSON)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, job.TargetInbox, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return jobs.Permanent(err)
 	}
 	req.Header.Set("Content-Type", "application/activity+json")
 	req.Header.Set("Accept", "application/activity+json, application/ld+json")
 	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", w.Cfg.BaseURL()))
 
 	if err := crypto.SignRequest(req, body, actor.PublicKeyURI, privKey, time.Now().UTC()); err != nil {
-		return err
+		return jobs.Permanent(err)
 	}
 
 	resp, err := w.Client.Do(req)
@@ -115,8 +138,21 @@ func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("remote inbox %s returned HTTP %d: %s", job.TargetInbox, resp.StatusCode, string(respBody))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
 	}
-	return nil
+	herr := fmt.Errorf("remote inbox %s returned HTTP %d: %s", job.TargetInbox, resp.StatusCode, string(respBody))
+	// 4xx (other than timeout / rate limit) will not succeed on retry and says nothing about host health.
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		return jobs.Permanent(herr)
+	}
+	return herr
+}
+
+func hostOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }

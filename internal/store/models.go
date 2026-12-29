@@ -75,7 +75,6 @@ type Actor struct {
 	DisplayName               string           `json:"display_name"`
 	Bio                       string           `json:"bio"`
 	Fields                    []ProfileField   `json:"fields,omitempty"`
-	AvatarBytes               []byte           `json:"-"`
 	AvatarContentType         string           `json:"avatar_content_type,omitempty"`
 	AvatarETag                string           `json:"avatar_etag,omitempty"`
 	RSAPrivateKeyEnc          string           `json:"-"`
@@ -212,6 +211,21 @@ type WebhookDelivery struct {
 	Status        string    `json:"status"` // pending | in_flight | delivered | dead_letter
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// InboxItem is a signature-verified inbound activity queued for asynchronous processing.
+type InboxItem struct {
+	ID             string    `json:"id"`
+	RemoteActorURI string    `json:"remote_actor_uri"`
+	TargetHandle   string    `json:"target_handle,omitempty"`
+	ActivityJSON   string    `json:"activity_json"`
+	Attempt        int       `json:"attempt"`
+	MaxAttempts    int       `json:"max_attempts"`
+	NextAttemptAt  time.Time `json:"next_attempt_at"`
+	LastError      string    `json:"last_error,omitempty"`
+	Status         string    `json:"status"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // DomainPolicy governs federation with a remote domain.

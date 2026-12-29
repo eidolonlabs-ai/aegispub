@@ -31,6 +31,7 @@ type testInstance struct {
 	sealer  *crypto.Sealer
 	worker  *delivery.Worker
 	whDisp  *webhooks.Dispatcher
+	ap      *activitypub.Service
 	admin   string
 	cleanup func()
 }
@@ -110,6 +111,7 @@ func newTestInstanceWith(t *testing.T, opts testOpts) *testInstance {
 		store:  st,
 		sealer: sealer,
 		worker: deliv,
+		ap:     apSvc,
 		whDisp: whDisp,
 		admin:  cfg.AdminAPIKey,
 		cleanup: func() {
@@ -273,18 +275,18 @@ func TestTwoInstanceFederation_Governance_MCP_And_HTML(t *testing.T) {
 		t.Fatalf("alice follow aria: %d %s", resp.StatusCode, data)
 	}
 
-	// Process outbound Follow from B -> A, then Accept from A -> B
-	if err := instB.worker.ProcessBatch(ctx, 10); err != nil {
-		t.Fatal(err)
-	}
-	if err := instA.worker.ProcessBatch(ctx, 10); err != nil {
-		t.Fatal(err)
-	}
+	// Process outbound Follow B -> A, A's inbox, Accept A -> B, and B's inbox.
+	drainAll(t, instA, instB)
 
 	// Verify @aria has 1 accepted follower on Instance A
 	resp, data = doJSON(t, http.MethodGet, instA.srv.URL+"/api/v1/actors/aria/followers", "", nil)
 	if !strings.Contains(string(data), "/users/alice") {
 		t.Fatalf("expected @alice in @aria followers, got: %s", data)
+	}
+	// ...and B recorded A's Accept, so @alice's outbound follow is no longer pending.
+	aliceActor, _ := instB.store.GetActorByHandle(ctx, "alice")
+	if accepted, _ := instB.store.ListFollows(ctx, aliceActor.ID, "outbound", "accepted"); len(accepted) != 1 {
+		t.Fatalf("expected @alice's follow to be accepted on B, got %d accepted", len(accepted))
 	}
 
 	// 3. @alice sends a federated mention to @aria@<hostA> -> delivered + signed webhook emitted!
@@ -295,12 +297,7 @@ func TestTwoInstanceFederation_Governance_MCP_And_HTML(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("alice publish note: %d %s", resp.StatusCode, data)
 	}
-	if err := instB.worker.ProcessBatch(ctx, 10); err != nil {
-		t.Fatal(err)
-	}
-	if err := instA.whDisp.ProcessBatch(ctx, 10); err != nil {
-		t.Fatal(err)
-	}
+	drainAll(t, instA, instB)
 
 	whMu.Lock()
 	foundNoteWH := false
@@ -395,4 +392,31 @@ func TestTwoInstanceFederation_Governance_MCP_And_HTML(t *testing.T) {
 	if tombResp.StatusCode != http.StatusGone || !strings.Contains(string(tombBody), "Tombstone") {
 		t.Fatalf("expected 410 Tombstone, got %d %s", tombResp.StatusCode, tombBody)
 	}
+}
+
+// drainAll processes inbox, delivery, and webhook queues on every instance until no work remains.
+func drainAll(t *testing.T, insts ...*testInstance) {
+	t.Helper()
+	ctx := context.Background()
+	for round := 0; round < 10; round++ {
+		work := 0
+		for _, in := range insts {
+			steps := []func(context.Context) (int, error){
+				in.ap.ProcessInboxBatch,
+				func(c context.Context) (int, error) { return in.worker.ProcessBatch(c, 0) },
+				func(c context.Context) (int, error) { return in.whDisp.ProcessBatch(c, 0) },
+			}
+			for _, step := range steps {
+				n, err := step(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				work += n
+			}
+		}
+		if work == 0 {
+			return
+		}
+	}
+	t.Fatal("queues did not drain after 10 rounds")
 }

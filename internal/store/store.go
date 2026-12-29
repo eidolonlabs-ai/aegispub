@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -105,25 +106,71 @@ func (s *Store) rebind(q string) string {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	sqlBytes, err := migrationsFS.ReadFile("migrations/0001_initial.sql")
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP NOT NULL)`); err != nil {
+		return err
+	}
+	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
 		return err
 	}
-	ddl := string(sqlBytes)
-	if s.isPG {
-		ddl = strings.ReplaceAll(ddl, "BLOB", "BYTEA")
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
 	}
-	// Execute statements sequentially for clean compatibility across drivers.
-	for _, stmt := range strings.Split(ddl, ";") {
-		stmt = strings.TrimSpace(stmt)
-		if stmt == "" {
+	sort.Strings(names)
+
+	for _, name := range names {
+		version := strings.TrimSuffix(name, ".sql")
+		var n int
+		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`), version).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("migration statement failed (%s...): %w", stmt[:min(len(stmt), 60)], err)
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return err
+		}
+		ddl := string(sqlBytes)
+		if s.isPG {
+			ddl = strings.ReplaceAll(ddl, "BLOB", "BYTEA")
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		for _, stmt := range strings.Split(ddl, ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migration %s failed (%s...): %w", version, stmt[:min(len(stmt), 60)], err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`), version, time.Now().UTC()); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// SetMaxConns configures the connection pool size (Postgres only; SQLite keeps a single writer).
+func (s *Store) SetMaxConns(n int) {
+	if !s.isPG || n <= 0 {
+		return
+	}
+	s.db.SetMaxOpenConns(n)
+	s.db.SetMaxIdleConns(n / 2)
+	s.db.SetConnMaxLifetime(30 * time.Minute)
 }
 
 // --- Instance State (Global Agent Freeze) ---
@@ -259,15 +306,15 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 
 	q := s.rebind(`INSERT INTO actors (
 		id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
-		display_name, bio, fields_json, avatar_bytes, avatar_content_type, avatar_etag,
+		display_name, bio, fields_json, avatar_content_type, avatar_etag,
 		rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
 		also_known_as_json, moved_to_uri, status, manually_approves_followers,
 		governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
 		created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.db.ExecContext(ctx, q,
 		a.ID, strings.ToLower(a.Handle), a.Kind, sponsorID, a.SponsorVisibility, oidcClientID,
-		a.DisplayName, a.Bio, string(fieldsJSON), a.AvatarBytes, a.AvatarContentType, a.AvatarETag,
+		a.DisplayName, a.Bio, string(fieldsJSON), a.AvatarContentType, a.AvatarETag,
 		a.RSAPrivateKeyEnc, a.RSAPublicKeyPEM, a.PublicKeyURI,
 		string(akaJSON), a.MovedToURI, a.Status, boolToInt(a.ManuallyApprovesFollowers),
 		string(govJSON), a.WebhookURL, a.WebhookSecretEnc, a.AttestationExpiresAt,
@@ -277,7 +324,7 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 }
 
 const actorSelectCols = `id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
-	display_name, bio, fields_json, avatar_bytes, avatar_content_type, avatar_etag,
+	display_name, bio, fields_json, avatar_content_type, avatar_etag,
 	rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
 	also_known_as_json, moved_to_uri, status, manually_approves_followers,
 	governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
@@ -377,7 +424,7 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 	q := s.rebind(`UPDATE actors SET
 		sponsor_id = ?, sponsor_visibility = ?, oidc_client_id = ?,
 		display_name = ?, bio = ?, fields_json = ?,
-		avatar_bytes = ?, avatar_content_type = ?, avatar_etag = ?,
+		avatar_content_type = ?, avatar_etag = ?,
 		also_known_as_json = ?, moved_to_uri = ?, status = ?,
 		manually_approves_followers = ?, governance_json = ?,
 		webhook_url = ?, webhook_secret_enc = ?, attestation_expires_at = ?,
@@ -386,7 +433,7 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 	res, err := s.db.ExecContext(ctx, q,
 		sponsorID, a.SponsorVisibility, oidcClientID,
 		a.DisplayName, a.Bio, string(fieldsJSON),
-		a.AvatarBytes, a.AvatarContentType, a.AvatarETag,
+		a.AvatarContentType, a.AvatarETag,
 		string(akaJSON), a.MovedToURI, a.Status,
 		boolToInt(a.ManuallyApprovesFollowers), string(govJSON),
 		a.WebhookURL, a.WebhookSecretEnc, a.AttestationExpiresAt,
@@ -459,7 +506,7 @@ func scanActorScanner(row rowScanner) (*Actor, error) {
 	var attExp sql.NullTime
 	err := row.Scan(
 		&a.ID, &a.Handle, &a.Kind, &sponsorID, &a.SponsorVisibility, &oidcClientID,
-		&a.DisplayName, &a.Bio, &fieldsRaw, &a.AvatarBytes, &a.AvatarContentType, &a.AvatarETag,
+		&a.DisplayName, &a.Bio, &fieldsRaw, &a.AvatarContentType, &a.AvatarETag,
 		&a.RSAPrivateKeyEnc, &a.RSAPublicKeyPEM, &a.PublicKeyURI,
 		&akaRaw, &a.MovedToURI, &a.Status, &manualInt,
 		&govRaw, &a.WebhookURL, &a.WebhookSecretEnc, &attExp,
@@ -994,49 +1041,6 @@ func (s *Store) EnqueueDeliveryJob(ctx context.Context, job *DeliveryJob) error 
 	return err
 }
 
-func (s *Store) ClaimDueDeliveryJobs(ctx context.Context, limit int) ([]*DeliveryJob, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	now := time.Now().UTC()
-	q := s.rebind(`SELECT id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at
-		FROM delivery_jobs WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`)
-	rows, err := s.db.QueryContext(ctx, q, now, limit)
-	if err != nil {
-		return nil, err
-	}
-	var jobs []*DeliveryJob
-	for rows.Next() {
-		var j DeliveryJob
-		if err := rows.Scan(&j.ID, &j.LocalActorID, &j.TargetInbox, &j.ActivityID, &j.ActivityJSON,
-			&j.Attempt, &j.MaxAttempts, &j.NextAttemptAt, &j.LastError, &j.Status, &j.CreatedAt, &j.UpdatedAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		jobs = append(jobs, &j)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, j := range jobs {
-		_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE delivery_jobs SET status = 'in_flight', updated_at = ? WHERE id = ?`), now, j.ID)
-	}
-	return jobs, nil
-}
-
-func (s *Store) CompleteDeliveryJob(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE delivery_jobs SET status = 'delivered', updated_at = ? WHERE id = ?`), time.Now().UTC(), id)
-	return err
-}
-
-func (s *Store) FailDeliveryJob(ctx context.Context, id string, attempt int, nextAttempt time.Time, status, lastErr string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(
-		`UPDATE delivery_jobs SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ?`),
-		attempt, nextAttempt, status, lastErr, time.Now().UTC(), id)
-	return err
-}
-
 // --- Webhook Deliveries ---
 
 func (s *Store) EnqueueWebhookDelivery(ctx context.Context, wh *WebhookDelivery) error {
@@ -1060,49 +1064,6 @@ func (s *Store) EnqueueWebhookDelivery(ctx context.Context, wh *WebhookDelivery)
 		wh.ID, wh.ActorID, wh.SponsorID, wh.EventType, wh.TargetURL, wh.SecretEnc, wh.PayloadJSON,
 		wh.Attempt, wh.MaxAttempts, wh.NextAttemptAt, wh.LastError, wh.Status, wh.CreatedAt, wh.UpdatedAt,
 	)
-	return err
-}
-
-func (s *Store) ClaimDueWebhookDeliveries(ctx context.Context, limit int) ([]*WebhookDelivery, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	now := time.Now().UTC()
-	q := s.rebind(`SELECT id, actor_id, sponsor_id, event_type, target_url, secret_enc, payload_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at
-		FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`)
-	rows, err := s.db.QueryContext(ctx, q, now, limit)
-	if err != nil {
-		return nil, err
-	}
-	var out []*WebhookDelivery
-	for rows.Next() {
-		var w WebhookDelivery
-		if err := rows.Scan(&w.ID, &w.ActorID, &w.SponsorID, &w.EventType, &w.TargetURL, &w.SecretEnc, &w.PayloadJSON,
-			&w.Attempt, &w.MaxAttempts, &w.NextAttemptAt, &w.LastError, &w.Status, &w.CreatedAt, &w.UpdatedAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		out = append(out, &w)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, w := range out {
-		_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE webhook_deliveries SET status = 'in_flight', updated_at = ? WHERE id = ?`), now, w.ID)
-	}
-	return out, nil
-}
-
-func (s *Store) CompleteWebhookDelivery(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE webhook_deliveries SET status = 'delivered', updated_at = ? WHERE id = ?`), time.Now().UTC(), id)
-	return err
-}
-
-func (s *Store) FailWebhookDelivery(ctx context.Context, id string, attempt int, nextAttempt time.Time, status, lastErr string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(
-		`UPDATE webhook_deliveries SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ?`),
-		attempt, nextAttempt, status, lastErr, time.Now().UTC(), id)
 	return err
 }
 

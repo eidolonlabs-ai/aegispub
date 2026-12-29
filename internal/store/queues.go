@@ -1,0 +1,240 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Job queues (delivery_jobs, webhook_deliveries, inbox_queue) share one claiming scheme:
+// a row is claimed by moving it to in_flight with a lease (locked_until). Postgres uses
+// FOR UPDATE SKIP LOCKED so any number of instances can claim concurrently without overlap;
+// SQLite has a single writer, so the UPDATE is atomic on its own. Rows whose lease expired
+// (a worker crashed mid-job) are claimable again.
+
+func (s *Store) claimSQL(table, cols string) string {
+	inner := fmt.Sprintf(`SELECT id FROM %s
+		WHERE (status = 'pending' AND next_attempt_at <= ?) OR (status = 'in_flight' AND locked_until < ?)
+		ORDER BY next_attempt_at ASC LIMIT ?`, table)
+	if s.isPG {
+		inner += " FOR UPDATE SKIP LOCKED"
+	}
+	return s.rebind(fmt.Sprintf(`UPDATE %s SET status = 'in_flight', locked_until = ?, updated_at = ?
+		WHERE id IN (%s) RETURNING %s`, table, inner, cols))
+}
+
+func (s *Store) claimArgs(limit int, lease time.Duration) []any {
+	now := time.Now().UTC()
+	return []any{now.Add(lease), now, now, now, limit}
+}
+
+const deliveryCols = `id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at`
+
+// ClaimDueDeliveryJobs atomically claims up to limit due (or lease-expired) outbound delivery jobs.
+func (s *Store) ClaimDueDeliveryJobs(ctx context.Context, limit int, lease time.Duration) ([]*DeliveryJob, error) {
+	rows, err := s.db.QueryContext(ctx, s.claimSQL("delivery_jobs", deliveryCols), s.claimArgs(limit, lease)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*DeliveryJob
+	for rows.Next() {
+		var j DeliveryJob
+		if err := rows.Scan(&j.ID, &j.LocalActorID, &j.TargetInbox, &j.ActivityID, &j.ActivityJSON,
+			&j.Attempt, &j.MaxAttempts, &j.NextAttemptAt, &j.LastError, &j.Status, &j.CreatedAt, &j.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &j)
+	}
+	return out, rows.Err()
+}
+
+const webhookCols = `id, actor_id, sponsor_id, event_type, target_url, secret_enc, payload_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at`
+
+// ClaimDueWebhookDeliveries atomically claims up to limit due (or lease-expired) webhook deliveries.
+func (s *Store) ClaimDueWebhookDeliveries(ctx context.Context, limit int, lease time.Duration) ([]*WebhookDelivery, error) {
+	rows, err := s.db.QueryContext(ctx, s.claimSQL("webhook_deliveries", webhookCols), s.claimArgs(limit, lease)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*WebhookDelivery
+	for rows.Next() {
+		var w WebhookDelivery
+		if err := rows.Scan(&w.ID, &w.ActorID, &w.SponsorID, &w.EventType, &w.TargetURL, &w.SecretEnc, &w.PayloadJSON,
+			&w.Attempt, &w.MaxAttempts, &w.NextAttemptAt, &w.LastError, &w.Status, &w.CreatedAt, &w.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &w)
+	}
+	return out, rows.Err()
+}
+
+const inboxCols = `id, remote_actor_uri, target_handle, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at`
+
+// EnqueueInboxItem stores a verified inbound activity for asynchronous processing.
+func (s *Store) EnqueueInboxItem(ctx context.Context, it *InboxItem) error {
+	now := time.Now().UTC()
+	it.CreatedAt, it.UpdatedAt = now, now
+	if it.NextAttemptAt.IsZero() {
+		it.NextAttemptAt = now
+	}
+	if it.MaxAttempts <= 0 {
+		it.MaxAttempts = 5
+	}
+	it.Status = "pending"
+	_, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO inbox_queue (id, remote_actor_uri, target_handle, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		it.ID, it.RemoteActorURI, it.TargetHandle, it.ActivityJSON, it.Attempt, it.MaxAttempts, it.NextAttemptAt, it.LastError, it.Status, it.CreatedAt, it.UpdatedAt)
+	return err
+}
+
+// ClaimDueInboxItems atomically claims up to limit due (or lease-expired) inbox items.
+func (s *Store) ClaimDueInboxItems(ctx context.Context, limit int, lease time.Duration) ([]*InboxItem, error) {
+	rows, err := s.db.QueryContext(ctx, s.claimSQL("inbox_queue", inboxCols), s.claimArgs(limit, lease)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*InboxItem
+	for rows.Next() {
+		var it InboxItem
+		if err := rows.Scan(&it.ID, &it.RemoteActorURI, &it.TargetHandle, &it.ActivityJSON, &it.Attempt, &it.MaxAttempts,
+			&it.NextAttemptAt, &it.LastError, &it.Status, &it.CreatedAt, &it.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) completeJob(ctx context.Context, table, id string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf(`UPDATE %s SET status = 'delivered', locked_until = NULL, updated_at = ? WHERE id = ?`, table)), time.Now().UTC(), id)
+	return err
+}
+
+func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next time.Time, status, lastErr string) error {
+	if len(lastErr) > 1000 {
+		lastErr = lastErr[:1000]
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf(
+		`UPDATE %s SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
+		attempt, next, status, lastErr, time.Now().UTC(), id)
+	return err
+}
+
+// deferJob returns a claimed job to pending without counting an attempt (e.g. host circuit open).
+func (s *Store) deferJob(ctx context.Context, table, id string, until time.Time) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf(
+		`UPDATE %s SET status = 'pending', next_attempt_at = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
+		until, time.Now().UTC(), id)
+	return err
+}
+
+func (s *Store) CompleteDeliveryJob(ctx context.Context, id string) error {
+	return s.completeJob(ctx, "delivery_jobs", id)
+}
+func (s *Store) FailDeliveryJob(ctx context.Context, id string, attempt int, next time.Time, status, lastErr string) error {
+	return s.failJob(ctx, "delivery_jobs", id, attempt, next, status, lastErr)
+}
+func (s *Store) DeferDeliveryJob(ctx context.Context, id string, until time.Time) error {
+	return s.deferJob(ctx, "delivery_jobs", id, until)
+}
+func (s *Store) CompleteWebhookDelivery(ctx context.Context, id string) error {
+	return s.completeJob(ctx, "webhook_deliveries", id)
+}
+func (s *Store) FailWebhookDelivery(ctx context.Context, id string, attempt int, next time.Time, status, lastErr string) error {
+	return s.failJob(ctx, "webhook_deliveries", id, attempt, next, status, lastErr)
+}
+func (s *Store) DeferWebhookDelivery(ctx context.Context, id string, until time.Time) error {
+	return s.deferJob(ctx, "webhook_deliveries", id, until)
+}
+func (s *Store) CompleteInboxItem(ctx context.Context, id string) error {
+	return s.completeJob(ctx, "inbox_queue", id)
+}
+func (s *Store) FailInboxItem(ctx context.Context, id string, attempt int, next time.Time, status, lastErr string) error {
+	return s.failJob(ctx, "inbox_queue", id, attempt, next, status, lastErr)
+}
+func (s *Store) DeferInboxItem(ctx context.Context, id string, until time.Time) error {
+	return s.deferJob(ctx, "inbox_queue", id, until)
+}
+
+// --- Avatars (kept out of the hot actors row) ---
+
+func (s *Store) PutAvatar(ctx context.Context, actorID, contentType, etag string, data []byte) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO actor_avatars (actor_id, content_type, etag, data, updated_at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(actor_id) DO UPDATE SET content_type = excluded.content_type, etag = excluded.etag, data = excluded.data, updated_at = excluded.updated_at`),
+		actorID, contentType, etag, data, time.Now().UTC())
+	return err
+}
+
+func (s *Store) GetAvatar(ctx context.Context, actorID string) (contentType, etag string, data []byte, err error) {
+	err = s.db.QueryRowContext(ctx, s.rebind(`SELECT content_type, etag, data FROM actor_avatars WHERE actor_id = ?`), actorID).Scan(&contentType, &etag, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return
+}
+
+// --- Pruning (keeps queue and dedup tables bounded) ---
+
+// Prune deletes old dedup records and finished jobs. Audit events are never pruned here.
+func (s *Store) Prune(ctx context.Context) (int64, error) {
+	now := time.Now().UTC()
+	stmts := []struct {
+		q    string
+		args []any
+	}{
+		{`DELETE FROM inbox_dedup WHERE received_at < ?`, []any{now.Add(-7 * 24 * time.Hour)}},
+	}
+	for _, table := range []string{"delivery_jobs", "webhook_deliveries", "inbox_queue"} {
+		stmts = append(stmts,
+			struct {
+				q    string
+				args []any
+			}{fmt.Sprintf(`DELETE FROM %s WHERE status = 'delivered' AND updated_at < ?`, table), []any{now.Add(-3 * 24 * time.Hour)}},
+			struct {
+				q    string
+				args []any
+			}{fmt.Sprintf(`DELETE FROM %s WHERE status = 'dead_letter' AND updated_at < ?`, table), []any{now.Add(-30 * 24 * time.Hour)}},
+		)
+	}
+	var total int64
+	for _, st := range stmts {
+		res, err := s.db.ExecContext(ctx, s.rebind(st.q), st.args...)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
+
+// --- Anti-pester and contact history (governance) ---
+
+// LastInboundFrom returns when senderURI last sent a note to the local recipient (zero if never).
+func (s *Store) LastInboundFrom(ctx context.Context, recipientActorID, senderURI string) (time.Time, error) {
+	var t time.Time
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT created_at FROM notes
+		WHERE recipient_actor_id = ? AND actor_uri = ? AND direction IN ('inbound', 'local')
+		ORDER BY created_at DESC LIMIT 1`), recipientActorID, senderURI).Scan(&t)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return t, err
+}
+
+// CountDirectMentionsSince counts direct notes from the local actor that mention handle after since.
+func (s *Store) CountDirectMentionsSince(ctx context.Context, localActorID, handle string, since time.Time) (int, error) {
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(handle))
+	var n int
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
+		WHERE local_actor_id = ? AND direction = 'outbound' AND visibility = 'direct'
+		AND mentions_json LIKE ? ESCAPE '\' AND created_at > ?`),
+		localActorID, `%"`+escaped+`"%`, since).Scan(&n)
+	return n, err
+}

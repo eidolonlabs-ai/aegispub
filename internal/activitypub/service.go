@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +23,8 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
 	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
+	"github.com/eidolonlabs-ai/aegispub/internal/jobs"
+	"github.com/eidolonlabs-ai/aegispub/internal/ratelimit"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
@@ -47,6 +51,10 @@ type Service struct {
 	Telemetry  *telemetry.Telemetry
 	Client     *http.Client
 	Sanitizer  *bluemonday.Policy
+
+	inboxLimiter *ratelimit.Keyed
+	inboxPool    *jobs.Pool[*store.InboxItem]
+	failedKeys   sync.Map // keyID -> time.Time of last failed fetch
 }
 
 // NewService constructs an ActivityPub Service.
@@ -63,17 +71,84 @@ func NewService(
 		AllowPrivate: cfg.AllowPrivateFederation,
 		RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
 	})
-	return &Service{
-		Store:      st,
-		Cfg:        cfg,
-		Sealer:     sealer,
-		Governance: gov,
-		Webhooks:   wh,
-		Telemetry:  tel,
-		Client:     client,
-		Sanitizer:  bluemonday.UGCPolicy(),
+	s := &Service{
+		Store:        st,
+		Cfg:          cfg,
+		Sealer:       sealer,
+		Governance:   gov,
+		Webhooks:     wh,
+		Telemetry:    tel,
+		Client:       client,
+		Sanitizer:    bluemonday.UGCPolicy(),
+		inboxLimiter: ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
 	}
+	s.inboxPool = &jobs.Pool[*store.InboxItem]{
+		Concurrency: cfg.InboxConcurrency,
+		PerHost:     2,
+		Claim: func(ctx context.Context, n int) ([]*store.InboxItem, error) {
+			return st.ClaimDueInboxItems(ctx, n, time.Minute)
+		},
+		Host: func(it *store.InboxItem) string {
+			if u, err := url.Parse(it.RemoteActorURI); err == nil {
+				return u.Host
+			}
+			return ""
+		},
+		Handle: s.processInboxItem,
+		Done: func(ctx context.Context, it *store.InboxItem, err error) {
+			if err == nil {
+				_ = st.CompleteInboxItem(ctx, it.ID)
+				return
+			}
+			next := it.Attempt + 1
+			if jobs.IsPermanent(err) || next >= it.MaxAttempts {
+				slog.ErrorContext(ctx, "inbox item dead-lettered", "item_id", it.ID, "remote", it.RemoteActorURI, "error", err.Error())
+				_ = st.FailInboxItem(ctx, it.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+				return
+			}
+			_ = st.FailInboxItem(ctx, it.ID, next, time.Now().UTC().Add(time.Duration(30<<next)*time.Second), "pending", err.Error())
+		},
+		Deferred: func(ctx context.Context, it *store.InboxItem, until time.Time) {
+			_ = st.DeferInboxItem(ctx, it.ID, until)
+		},
+	}
+	return s
 }
+
+// RunInboxLoop processes queued inbound activities until ctx is cancelled.
+func (s *Service) RunInboxLoop(ctx context.Context) { s.inboxPool.Run(ctx) }
+
+// ProcessInboxBatch synchronously processes every queued inbound activity (tests and one-shot tools).
+func (s *Service) ProcessInboxBatch(ctx context.Context) (int, error) { return s.inboxPool.Drain(ctx) }
+
+func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) error {
+	remote, err := s.Store.GetRemoteActorByURI(ctx, it.RemoteActorURI)
+	if err != nil {
+		return jobs.Permanent(fmt.Errorf("remote actor %s not cached: %w", it.RemoteActorURI, err))
+	}
+	var activity map[string]any
+	if err := json.Unmarshal([]byte(it.ActivityJSON), &activity); err != nil {
+		return jobs.Permanent(err)
+	}
+	switch actType, _ := activity["type"].(string); actType {
+	case "Follow":
+		s.handleInboundFollow(ctx, remote, activity, it.TargetHandle)
+	case "Undo":
+		s.handleInboundUndo(ctx, remote, activity)
+	case "Accept":
+		s.handleInboundAccept(ctx, remote, activity)
+	case "Create":
+		s.handleInboundCreate(ctx, remote, activity, it.TargetHandle, it.ActivityJSON)
+	case "Delete":
+		s.handleInboundDelete(ctx, remote, activity)
+	case "Flag":
+		s.handleInboundFlag(ctx, remote, activity)
+	}
+	return nil
+}
+
+// supportedInboundTypes are queued for processing; anything else is acknowledged and dropped.
+var supportedInboundTypes = map[string]bool{"Follow": true, "Undo": true, "Accept": true, "Create": true, "Delete": true, "Flag": true}
 
 // BuildActorDocument builds the ActivityPub JSON-LD document for a local human or sponsored agent.
 func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) map[string]any {
@@ -166,7 +241,7 @@ func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) ma
 		"attachment": attachments,
 	}
 
-	if len(actor.AvatarBytes) > 0 {
+	if actor.AvatarETag != "" {
 		doc["icon"] = map[string]any{
 			"type":      "Image",
 			"mediaType": actor.AvatarContentType,
@@ -403,7 +478,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	if vis != "direct" {
 		if followers, err := s.Store.ListFollows(ctx, actor.ID, "inbound", "accepted"); err == nil {
 			for _, f := range followers {
-				if ra, err := s.Store.GetRemoteActorByURI(ctx, f.RemoteActorURI); err == nil {
+				if ra, err := s.Store.GetRemoteActorByURI(ctx, f.RemoteActorURI); err == nil && (actor.Kind != "agent" || governance.DomainAllowed(actor.Governance, ra.Domain)) {
 					inbox := ra.SharedInboxURI
 					if inbox == "" {
 						inbox = ra.InboxURI
@@ -621,17 +696,31 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		return
 	}
 
-	// Domain blocklist check on keyId host.
-	if u, err := url.Parse(parsedSig.KeyID); err == nil && u.Host != "" {
-		if dp, err := s.Store.GetDomainPolicy(ctx, u.Hostname()); err == nil && dp.Action == "block" {
+	// Domain blocklist and per-host rate limit, checked before any remote key fetch (no amplification).
+	keyHost := ""
+	if u, err := url.Parse(parsedSig.KeyID); err == nil {
+		keyHost = u.Hostname()
+	}
+	if keyHost != "" {
+		if dp, err := s.Store.GetDomainPolicy(ctx, keyHost); err == nil && dp.Action == "block" {
 			http.Error(w, "domain defederated", http.StatusForbidden)
 			return
 		}
+	}
+	if !s.inboxLimiter.Allow(keyHost) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
+	if t, ok := s.failedKeys.Load(parsedSig.KeyID); ok && time.Since(t.(time.Time)) < time.Minute {
+		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+		return
 	}
 
 	// Resolve remote actor & verify signature (with 1 forced key refresh on mismatch).
 	remoteActor, err := s.resolveKeyOwner(ctx, parsedSig.KeyID, false)
 	if err != nil {
+		s.failedKeys.Store(parsedSig.KeyID, time.Now())
 		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
 		return
 	}
@@ -678,19 +767,17 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		s.Telemetry.Metrics.InboundActivities.Add(ctx, 1)
 	}
 
-	switch actType {
-	case "Follow":
-		s.handleInboundFollow(ctx, remoteActor, activity, targetHandle)
-	case "Undo":
-		s.handleInboundUndo(ctx, remoteActor, activity)
-	case "Accept":
-		s.handleInboundAccept(ctx, remoteActor, activity)
-	case "Create":
-		s.handleInboundCreate(ctx, remoteActor, activity, targetHandle, string(body))
-	case "Delete":
-		s.handleInboundDelete(ctx, remoteActor, activity)
-	case "Flag":
-		s.handleInboundFlag(ctx, remoteActor, activity)
+	if supportedInboundTypes[actType] {
+		if err := s.Store.EnqueueInboxItem(ctx, &store.InboxItem{
+			ID:             uuid.NewString(),
+			RemoteActorURI: remoteActor.URI,
+			TargetHandle:   targetHandle,
+			ActivityJSON:   string(body),
+		}); err != nil {
+			slog.ErrorContext(ctx, "enqueue inbox item failed", "remote", remoteActor.URI, "error", err.Error())
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	w.WriteHeader(http.StatusAccepted)
@@ -863,6 +950,10 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 
 	for _, recip := range recipients {
 		if recip.Status != "active" {
+			continue
+		}
+		// Per-actor sandbox: blocked handles/domains (and, if set, the allowlist) apply inbound too.
+		if HandleBlockedOrSandboxed(recip, remote) {
 			continue
 		}
 		// Compute trust tier for prompt-injection / provenance framing.
@@ -1166,6 +1257,11 @@ func (s *Service) resolveLocalActorFromURIOrHandle(ctx context.Context, uri, fal
 		}
 	}
 	return nil
+}
+
+// HandleBlockedOrSandboxed reports whether a local actor's governance rejects notes from remote.
+func HandleBlockedOrSandboxed(local *store.Actor, remote *store.RemoteActor) bool {
+	return governance.HandleBlocked(local.Governance, remote.Handle) || !governance.DomainAllowed(local.Governance, remote.Domain)
 }
 
 // --- Helpers ---

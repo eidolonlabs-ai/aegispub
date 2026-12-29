@@ -1,0 +1,216 @@
+// Package jobs runs durable queue work with bounded global and per-host concurrency and a
+// per-host circuit breaker, so one slow or dead remote server never stalls the others.
+package jobs
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+// PermanentError marks a failure that retrying cannot fix (e.g. HTTP 404/410). It does not
+// count against the host's circuit breaker.
+type PermanentError struct{ Err error }
+
+func (e *PermanentError) Error() string { return e.Err.Error() }
+func (e *PermanentError) Unwrap() error { return e.Err }
+
+// Permanent wraps err as a PermanentError.
+func Permanent(err error) error { return &PermanentError{Err: err} }
+
+// IsPermanent reports whether err is (or wraps) a PermanentError.
+func IsPermanent(err error) bool {
+	var p *PermanentError
+	return errors.As(err, &p)
+}
+
+// Pool processes items claimed from a durable queue.
+type Pool[T any] struct {
+	Concurrency int
+	PerHost     int
+	Interval    time.Duration
+
+	Claim    func(ctx context.Context, n int) ([]T, error)
+	Host     func(T) string
+	Handle   func(ctx context.Context, item T) error
+	Done     func(ctx context.Context, item T, err error)
+	Deferred func(ctx context.Context, item T, until time.Time)
+
+	Breaker *Breaker
+
+	once    sync.Once
+	sem     chan struct{}
+	hostMu  sync.Mutex
+	hostSem map[string]chan struct{}
+	wg      sync.WaitGroup
+}
+
+func (p *Pool[T]) init() {
+	p.once.Do(func() {
+		if p.Concurrency <= 0 {
+			p.Concurrency = 32
+		}
+		if p.PerHost <= 0 {
+			p.PerHost = 4
+		}
+		if p.Interval <= 0 {
+			p.Interval = 200 * time.Millisecond
+		}
+		if p.Breaker == nil {
+			p.Breaker = NewBreaker(5, time.Minute, time.Hour)
+		}
+		p.sem = make(chan struct{}, p.Concurrency)
+		p.hostSem = map[string]chan struct{}{}
+	})
+}
+
+func (p *Pool[T]) hostSlot(host string) chan struct{} {
+	p.hostMu.Lock()
+	defer p.hostMu.Unlock()
+	ch, ok := p.hostSem[host]
+	if !ok {
+		ch = make(chan struct{}, p.PerHost)
+		p.hostSem[host] = ch
+	}
+	return ch
+}
+
+// dispatch claims up to the free capacity and starts workers. It returns the number claimed.
+func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
+	free := cap(p.sem) - len(p.sem)
+	if free <= 0 {
+		return 0, nil
+	}
+	items, err := p.Claim(ctx, free)
+	if err != nil {
+		return 0, err
+	}
+	for _, item := range items {
+		host := ""
+		if p.Host != nil {
+			host = p.Host(item)
+		}
+		if until, open := p.Breaker.OpenUntil(host); open {
+			if p.Deferred != nil {
+				p.Deferred(ctx, item, until)
+			}
+			continue
+		}
+		p.sem <- struct{}{}
+		p.wg.Add(1)
+		go func(item T, host string) {
+			defer func() { <-p.sem; p.wg.Done() }()
+			slot := p.hostSlot(host)
+			slot <- struct{}{}
+			err := p.Handle(ctx, item)
+			<-slot
+			if err == nil {
+				p.Breaker.Success(host)
+			} else if !IsPermanent(err) {
+				p.Breaker.Failure(host)
+			}
+			if p.Done != nil {
+				p.Done(ctx, item, err)
+			}
+		}(item, host)
+	}
+	return len(items), nil
+}
+
+// Run claims and processes items until ctx is cancelled, then waits for in-flight work.
+func (p *Pool[T]) Run(ctx context.Context) {
+	p.init()
+	t := time.NewTicker(p.Interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			p.wg.Wait()
+			return
+		case <-t.C:
+			_, _ = p.dispatch(ctx)
+		}
+	}
+}
+
+// Drain synchronously processes everything currently due and returns how many items were claimed.
+// Used by tests and one-shot tools.
+func (p *Pool[T]) Drain(ctx context.Context) (int, error) {
+	p.init()
+	total := 0
+	for {
+		n, err := p.dispatch(ctx)
+		total += n
+		if err != nil {
+			p.wg.Wait()
+			return total, err
+		}
+		if n == 0 {
+			p.wg.Wait()
+			// Work finishing may have enqueued nothing new for this pool; one more look then stop.
+			if n2, err := p.dispatch(ctx); err != nil || n2 == 0 {
+				p.wg.Wait()
+				return total + n2, err
+			} else {
+				total += n2
+			}
+		}
+	}
+}
+
+// Breaker opens a host after `threshold` consecutive failures, for base*2^(extra failures)
+// capped at max. Any success closes it.
+type Breaker struct {
+	mu        sync.Mutex
+	threshold int
+	base, max time.Duration
+	state     map[string]*hostState
+}
+
+type hostState struct {
+	failures  int
+	openUntil time.Time
+}
+
+// NewBreaker constructs a Breaker.
+func NewBreaker(threshold int, base, max time.Duration) *Breaker {
+	return &Breaker{threshold: threshold, base: base, max: max, state: map[string]*hostState{}}
+}
+
+// OpenUntil reports whether host is currently open and until when.
+func (b *Breaker) OpenUntil(host string) (time.Time, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.state[host]
+	if !ok || st.openUntil.IsZero() || time.Now().After(st.openUntil) {
+		return time.Time{}, false
+	}
+	return st.openUntil, true
+}
+
+// Success closes the breaker for host.
+func (b *Breaker) Success(host string) {
+	b.mu.Lock()
+	delete(b.state, host)
+	b.mu.Unlock()
+}
+
+// Failure records a transient failure for host.
+func (b *Breaker) Failure(host string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.state[host]
+	if !ok {
+		st = &hostState{}
+		b.state[host] = st
+	}
+	st.failures++
+	if st.failures >= b.threshold {
+		d := b.base << min(st.failures-b.threshold, 10)
+		if d > b.max || d <= 0 {
+			d = b.max
+		}
+		st.openUntil = time.Now().Add(d)
+	}
+}
