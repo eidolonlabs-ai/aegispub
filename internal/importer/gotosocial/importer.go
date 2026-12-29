@@ -131,8 +131,9 @@ func ImportFromDB(ctx context.Context, src *sql.DB, dst *store.Store, cfg *confi
 
 	for _, r := range locals {
 		handle := strings.ToLower(strings.TrimSpace(r.username))
-		if r.actorType == actorTypeApplication || !importableHandle.MatchString(handle) {
-			// The instance actor (username = host domain) and handles AegisPub cannot represent.
+		// Skip the GoToSocial instance actor (username == host domain, e.g. "commons.glassreef.net")
+		// and any handles AegisPub cannot represent.
+		if handle == strings.ToLower(cfg.HostDomain) || handle == strings.ToLower(cfg.AccountDomain) || !importableHandle.MatchString(handle) {
 			rep.Skipped = append(rep.Skipped, handle)
 			continue
 		}
@@ -157,7 +158,7 @@ func ImportFromDB(ctx context.Context, src *sql.DB, dst *store.Store, cfg *confi
 			return nil, fmt.Errorf("seal rsa key for %s: %w", handle, err)
 		}
 		kind, sponsorID := "human", ""
-		if r.actorType == actorTypeService {
+		if r.actorType == actorTypeService || r.actorType == actorTypeApplication {
 			kind, sponsorID = "agent", defaultSponsorID
 		}
 		displayName := strings.TrimSpace(r.displayName)
