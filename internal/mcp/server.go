@@ -95,6 +95,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case "notifications/initialized":
 		w.WriteHeader(http.StatusAccepted)
+	case "ping":
+		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 	case "tools/list":
 		writeRPC(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
@@ -241,6 +243,15 @@ func (s *Server) listTools(p *auth.Principal) []toolDef {
 			toolDef{
 				Name:        "follow_actor",
 				Description: "Follow a remote Fediverse @user@domain handle.",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"required":   []string{"target_handle"},
+					"properties": map[string]any{"target_handle": map[string]any{"type": "string"}},
+				},
+			},
+			toolDef{
+				Name:        "unfollow_actor",
+				Description: "Unfollow a remote Fediverse @user@domain handle (sends Undo(Follow)).",
 				InputSchema: map[string]any{
 					"type":       "object",
 					"required":   []string{"target_handle"},
@@ -447,6 +458,20 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 			return nil, err
 		}
 		return map[string]any{"status": "follow_sent", "target_uri": ra.URI, "target_handle": ra.Handle}, nil
+
+	case "unfollow_actor":
+		if !p.HasScope("manage_follows") {
+			return nil, errors.New("missing manage_follows scope")
+		}
+		if actor.Kind == "agent" && !actor.Governance.AllowSelfFollow {
+			s.Governance.RecordAudit(ctx, reqID, p, "actor.unfollow", "actor", actor.ID, "denied", "self_follow_disabled", nil)
+			return nil, errors.New("sponsor disabled self-follow")
+		}
+		ra, err := s.AP.SendUnfollow(ctx, actor, strArg(args, "target_handle"))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": "unfollow_sent", "target_uri": ra.URI, "target_handle": ra.Handle}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)

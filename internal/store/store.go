@@ -759,6 +759,37 @@ func (s *Store) HasFollow(ctx context.Context, localActorID, remoteActorURI, dir
 	return n > 0, err
 }
 
+// GetFollow returns a specific follow row for (localActorID, remoteActorURI, direction).
+func (s *Store) GetFollow(ctx context.Context, localActorID, remoteActorURI, direction string) (*Follow, error) {
+	var f Follow
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, local_actor_id, remote_actor_uri, direction, activity_uri, state, created_at, updated_at
+		 FROM follows WHERE local_actor_id = ? AND remote_actor_uri = ? AND direction = ?`),
+		localActorID, remoteActorURI, direction).Scan(
+		&f.ID, &f.LocalActorID, &f.RemoteActorURI, &f.Direction, &f.ActivityURI, &f.State, &f.CreatedAt, &f.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &f, err
+}
+
+// MigrateRemoteFollows updates follow rows when a remote actor moves to a new URI (skipping duplicates).
+func (s *Store) MigrateRemoteFollows(ctx context.Context, oldRemoteURI, newRemoteURI string) (int64, error) {
+	// Delete old rows that would collide with an already-existing follow for newRemoteURI.
+	_, _ = s.db.ExecContext(ctx, s.rebind(
+		`DELETE FROM follows WHERE remote_actor_uri = ? AND EXISTS (
+			SELECT 1 FROM follows f2 WHERE f2.local_actor_id = follows.local_actor_id
+			AND f2.direction = follows.direction AND f2.remote_actor_uri = ?
+		)`), oldRemoteURI, newRemoteURI)
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE follows SET remote_actor_uri = ?, updated_at = ? WHERE remote_actor_uri = ?`),
+		newRemoteURI, time.Now().UTC(), oldRemoteURI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // --- Notes ---
 
 func (s *Store) CreateNote(ctx context.Context, n *Note) error {
@@ -803,6 +834,18 @@ func (s *Store) GetNoteByURI(ctx context.Context, uri string) (*Note, error) {
 func (s *Store) DeleteRemoteNote(ctx context.Context, uri, actorURI string) (int64, error) {
 	res, err := s.db.ExecContext(ctx, s.rebind(
 		`DELETE FROM notes WHERE uri = ? AND actor_uri = ? AND direction = 'inbound'`), uri, actorURI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// UpdateRemoteNote updates inbound copies of a note authored by actorURI.
+func (s *Store) UpdateRemoteNote(ctx context.Context, uri, actorURI, contentHTML, contentText, summaryCW string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE notes SET content_html = ?, content_text = ?, summary_cw = ?
+		 WHERE uri = ? AND actor_uri = ? AND direction = 'inbound'`),
+		contentHTML, contentText, summaryCW, uri, actorURI)
 	if err != nil {
 		return 0, err
 	}

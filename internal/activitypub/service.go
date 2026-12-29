@@ -139,6 +139,10 @@ func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) err
 		s.handleInboundAccept(ctx, remote, activity)
 	case "Create":
 		s.handleInboundCreate(ctx, remote, activity, it.TargetHandle, it.ActivityJSON)
+	case "Update":
+		s.handleInboundUpdate(ctx, remote, activity)
+	case "Move":
+		s.handleInboundMove(ctx, remote, activity)
 	case "Delete":
 		s.handleInboundDelete(ctx, remote, activity)
 	case "Flag":
@@ -148,7 +152,10 @@ func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) err
 }
 
 // supportedInboundTypes are queued for processing; anything else is acknowledged and dropped.
-var supportedInboundTypes = map[string]bool{"Follow": true, "Undo": true, "Accept": true, "Create": true, "Delete": true, "Flag": true}
+var supportedInboundTypes = map[string]bool{
+	"Follow": true, "Undo": true, "Accept": true, "Create": true,
+	"Update": true, "Move": true, "Delete": true, "Flag": true,
+}
 
 // BuildActorDocument builds the ActivityPub JSON-LD document for a local human or sponsored agent.
 func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) map[string]any {
@@ -603,6 +610,49 @@ func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHand
 	return ra, nil
 }
 
+// SendUnfollow removes an outbound follow and queues a signed Undo(Follow) activity.
+func (s *Service) SendUnfollow(ctx context.Context, actor *store.Actor, targetHandle string) (*store.RemoteActor, error) {
+	uHandle, domain := splitHandle(targetHandle)
+	if uHandle == "" || domain == "" {
+		return nil, fmt.Errorf("invalid target handle %q", targetHandle)
+	}
+	ra, err := s.Store.GetRemoteActorByHandle(ctx, "@"+uHandle+"@"+domain)
+	if err != nil {
+		ra, err = s.ResolveRemoteHandle(ctx, uHandle, domain)
+		if err != nil {
+			return nil, err
+		}
+	}
+	origFollowID := fmt.Sprintf("%s/activities/follow/%s", s.Cfg.BaseURL(), uuid.NewString())
+	if existing, err := s.Store.GetFollow(ctx, actor.ID, ra.URI, "outbound"); err == nil && existing.ActivityURI != "" {
+		origFollowID = existing.ActivityURI
+	}
+	_ = s.Store.DeleteFollow(ctx, actor.ID, ra.URI, "outbound")
+
+	undoID := fmt.Sprintf("%s/activities/undo/%s", s.Cfg.BaseURL(), uuid.NewString())
+	undoAct := map[string]any{
+		"@context": "https://www.w3.org/ns/activitystreams",
+		"id":       undoID,
+		"type":     "Undo",
+		"actor":    s.Cfg.ActorURI(actor.Handle),
+		"object": map[string]any{
+			"id":     origFollowID,
+			"type":   "Follow",
+			"actor":  s.Cfg.ActorURI(actor.Handle),
+			"object": ra.URI,
+		},
+	}
+	b, _ := json.Marshal(undoAct)
+	_ = s.Store.EnqueueDeliveryJob(ctx, &store.DeliveryJob{
+		ID:           uuid.NewString(),
+		LocalActorID: actor.ID,
+		TargetInbox:  ra.InboxURI,
+		ActivityID:   undoID,
+		ActivityJSON: string(b),
+	})
+	return ra, nil
+}
+
 // QueueDeleteActor broadcasts Delete(Actor) to all known followers when retiring an actor.
 func (s *Service) QueueDeleteActor(ctx context.Context, actor *store.Actor) {
 	actorURI := s.Cfg.ActorURI(actor.Handle)
@@ -1004,6 +1054,71 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			"created_at":               note.CreatedAt.Format(time.RFC3339),
 		})
 	}
+}
+
+func (s *Service) handleInboundUpdate(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
+	obj, ok := act["object"].(map[string]any)
+	if !ok {
+		return
+	}
+	objType, _ := obj["type"].(string)
+	switch objType {
+	case "Note":
+		// Only the note's original author may update it.
+		if attributedToURI(obj["attributedTo"]) != remote.URI {
+			return
+		}
+		noteURI, _ := obj["id"].(string)
+		if noteURI == "" {
+			return
+		}
+		rawHTML, _ := obj["content"].(string)
+		cleanHTML := s.Sanitizer.Sanitize(rawHTML)
+		plainText := StripHTML(cleanHTML)
+		summaryCW, _ := obj["summary"].(string)
+		_, _ = s.Store.UpdateRemoteNote(ctx, noteURI, remote.URI, cleanHTML, plainText, summaryCW)
+	case "Person", "Service", "Application", "Group", "Organization":
+		objID, _ := obj["id"].(string)
+		if objID != remote.URI {
+			return
+		}
+		// Refresh the cached remote actor directly from its authoritative origin.
+		_, _ = s.FetchRemoteActor(ctx, remote.URI, true)
+	}
+}
+
+func (s *Service) handleInboundMove(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
+	objURI, _ := act["object"].(string)
+	targetURI, _ := act["target"].(string)
+	if objURI != remote.URI || targetURI == "" || targetURI == remote.URI {
+		return
+	}
+	// Per ActivityPub Move semantics, the target actor must list remote.URI in its alsoKnownAs.
+	doc, finalURL, err := s.fetchJSON(ctx, targetURI)
+	if err != nil {
+		return
+	}
+	targetID, _ := doc["id"].(string)
+	if targetID == "" {
+		targetID = targetURI
+	}
+	if sameHost(targetID, finalURL) != nil {
+		return
+	}
+	confirmed := false
+	for _, aka := range collectStringSlice(doc["alsoKnownAs"]) {
+		if aka == remote.URI {
+			confirmed = true
+			break
+		}
+	}
+	if !confirmed {
+		return
+	}
+	if _, err := s.FetchRemoteActor(ctx, targetID, true); err != nil {
+		return
+	}
+	_, _ = s.Store.MigrateRemoteFollows(ctx, remote.URI, targetID)
 }
 
 func (s *Service) handleInboundDelete(ctx context.Context, remote *store.RemoteActor, act map[string]any) {

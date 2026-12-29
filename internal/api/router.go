@@ -93,6 +93,10 @@ func (s *Server) Handler() http.Handler {
 
 	// --- Native Streamable HTTP MCP Server ---
 	mux.Handle("POST /mcp", s.MCP)
+	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "POST required for MCP Streamable HTTP", http.StatusMethodNotAllowed)
+	})
 
 	// --- Management & Governance REST API (/api/v1) ---
 	mux.HandleFunc("POST /api/v1/sponsors", s.handleCreateSponsor)
@@ -117,6 +121,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/follow", s.handleFollowAPI)
+	mux.HandleFunc("DELETE /api/v1/actors/{handle}/follow", s.handleUnfollowAPI)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/unfollow", s.handleUnfollowAPI)
 
 	mux.HandleFunc("GET /api/v1/drafts", s.handleListDrafts)
 	mux.HandleFunc("POST /api/v1/drafts/{id}/decide", s.handleDecideDraft)
@@ -1152,6 +1158,35 @@ func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "follow_sent", "target_uri": ra.URI})
+}
+
+func (s *Server) handleUnfollowAPI(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	var req struct {
+		TargetHandle string `json:"target_handle"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.TargetHandle == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target_handle_required"})
+		return
+	}
+	ra, err := s.AP.SendUnfollow(r.Context(), actor, req.TargetHandle)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "unfollow_sent", "target_uri": ra.URI})
 }
 
 func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
