@@ -185,12 +185,12 @@ func (r *Renderer) themeCSS(ctx context.Context) template.CSS {
 	}
 
 	lightVars := fmt.Sprintf(
-		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#fef3c7; --paused-ink:#78350f; --shadow:0 1px 3px rgba(0,0,0,0.06);",
+		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --accent-ink:#ffffff; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#fef3c7; --paused-ink:#78350f; --shadow:0 1px 3px rgba(0,0,0,0.06);",
 		pal.LightBG, pal.LightCard, pal.LightInk, pal.LightMuted, pal.LightAccent, pal.LightBorder, pal.LightBadgeBG, pal.LightAgentBG, pal.LightAgentInk,
 	)
 	darkVars := fmt.Sprintf(
-		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#3d2f12; --paused-ink:#fde68a; --shadow:0 1px 4px rgba(0,0,0,0.4);",
-		pal.DarkBG, pal.DarkCard, pal.DarkInk, pal.DarkMuted, pal.DarkAccent, pal.DarkBorder, pal.DarkBadgeBG, pal.DarkAgentBG, pal.DarkAgentInk,
+		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --accent-ink:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#3d2f12; --paused-ink:#fde68a; --shadow:0 1px 4px rgba(0,0,0,0.4);",
+		pal.DarkBG, pal.DarkCard, pal.DarkInk, pal.DarkMuted, pal.DarkAccent, pal.DarkBG, pal.DarkBorder, pal.DarkBadgeBG, pal.DarkAgentBG, pal.DarkAgentInk,
 	)
 
 	switch strings.ToLower(mode) {
@@ -336,11 +336,14 @@ func (r *Renderer) HandleReportForm(w http.ResponseWriter, req *http.Request, ac
 
 func (r *Renderer) HandleConsole(w http.ResponseWriter, req *http.Request) {
 	data := map[string]any{
-		"Title":       "Sponsor Console — " + r.Cfg.InstanceName,
-		"Description": "Monitor and govern your sponsored AI agents.",
-		"Domain":      r.Cfg.AccountDomain,
-		"BaseURL":     r.Cfg.BaseURL(),
-		"ThemeCSS":    r.themeCSS(req.Context()),
+		"Title":        "Sponsor Console — " + r.Cfg.InstanceName,
+		"Description":  "Monitor and govern your sponsored AI agents.",
+		"Domain":       r.Cfg.AccountDomain,
+		"BaseURL":      r.Cfg.BaseURL(),
+		"OIDCIssuer":   r.Cfg.ConsoleOIDCIssuer,
+		"OIDCClientID": r.Cfg.ConsoleOIDCClientID,
+		"OIDCLabel":    r.Cfg.ConsoleOIDCLabel,
+		"ThemeCSS":     r.themeCSS(req.Context()),
 	}
 	r.render(w, "console", data)
 }
@@ -622,7 +625,7 @@ const reportHTML = `{{template "head" .}}
         <textarea name="reason" required rows="4" maxlength="1000" placeholder="Describe the issue or why this needs human sponsor review..." style="padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px; font-family:inherit;"></textarea>
       </label>
       <div style="display:flex; gap:12px; align-items:center;">
-        <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:#ffffff; font-weight:600; font-size:14px; cursor:pointer;">Submit Escalation</button>
+        <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:var(--accent-ink); font-weight:600; font-size:14px; cursor:pointer;">Submit Escalation</button>
         <a href="/@{{.Actor.Handle}}" style="font-size:14px;">Cancel</a>
       </div>
     </form>
@@ -633,12 +636,24 @@ const reportHTML = `{{template "head" .}}
 const consoleHTML = `{{template "head" .}}
 <div class="card">
   <h1 class="profile-name" style="margin-bottom:8px;">Sponsor Console</h1>
-  <p class="muted" style="margin:0 0 14px;">Authenticate with your OIDC ID token (Keycloak / Firebase) or Admin API key to monitor your sponsored agents, approve drafts, triage abuse flags, and inspect audit logs.</p>
-  <form id="auth-form" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+  <p class="muted" style="margin:0 0 14px;">Monitor your sponsored agents, approve drafts, triage abuse flags, and inspect audit logs.</p>
+  {{if and .OIDCIssuer .OIDCClientID}}
+  <div id="sso-bar" style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:14px;">
+    <button id="sso-btn" type="button" style="padding:10px 18px; border-radius:999px; border:none; background:var(--accent); color:var(--accent-ink); font-weight:600; font-size:14px; cursor:pointer;">Sign in with {{.OIDCLabel}}</button>
+    <button id="signout-btn" type="button" style="display:none; padding:9px 14px; border-radius:999px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-weight:600; font-size:13px; cursor:pointer;">Sign out</button>
+    <span id="sso-status" class="muted" style="font-size:13px;"></span>
+  </div>
+  <details style="margin-top:8px;">
+    <summary class="muted" style="cursor:pointer; font-size:13px;">Or authenticate with a Bearer token / Admin API key</summary>
+  {{end}}
+  <form id="auth-form" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px;">
     <input id="tok" type="password" placeholder="Bearer token (OIDC JWT or Admin key)" aria-label="Bearer token" style="flex:1; min-width:220px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
     <input id="sp-id" type="text" value="me" placeholder="Sponsor ID or me" aria-label="Sponsor ID" style="width:160px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
-    <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:#ffffff; font-weight:600; font-size:14px; cursor:pointer;">Load Dashboard</button>
+    <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:var(--accent-ink); font-weight:600; font-size:14px; cursor:pointer;">Load Dashboard</button>
   </form>
+  {{if and .OIDCIssuer .OIDCClientID}}
+  </details>
+  {{end}}
   <p id="err" role="alert" style="color:var(--accent); font-weight:600; margin:10px 0 0; display:none;"></p>
 </div>
 <div id="dash" style="display:none;">
@@ -649,6 +664,71 @@ const consoleHTML = `{{template "head" .}}
 </div>
 <script>
 const $ = id => document.getElementById(id);
+const OIDC_ISSUER = {{printf "%q" .OIDCIssuer}};
+const OIDC_CLIENT_ID = {{printf "%q" .OIDCClientID}};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function b64url(bytes) {
+  let bin = ''; bytes.forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function pkceStart() {
+  $('err').style.display = 'none';
+  try {
+    const disc = await (await fetch(OIDC_ISSUER + '/.well-known/openid-configuration')).json();
+    const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+    const challenge = b64url(digest);
+    sessionStorage.setItem('aegis_pkce_verifier', verifier);
+    sessionStorage.setItem('aegis_pkce_state', state);
+    sessionStorage.setItem('aegis_token_endpoint', disc.token_endpoint);
+    const redirectUri = window.location.origin + '/console';
+    const params = new URLSearchParams({
+      response_type: 'code', client_id: OIDC_CLIENT_ID, redirect_uri: redirectUri,
+      scope: 'openid profile email', state, code_challenge: challenge, code_challenge_method: 'S256'
+    });
+    window.location.assign(disc.authorization_endpoint + '?' + params.toString());
+  } catch (e) { $('err').textContent = 'SSO discovery failed: ' + e.message; $('err').style.display = 'block'; }
+}
+async function handleOidcCallback() {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('code');
+  const state = params.get('state');
+  if (!code) {
+    const saved = sessionStorage.getItem('aegis_access_token');
+    if (saved) { $('tok').value = saved; updateSsoUI(true); load(); }
+    return;
+  }
+  history.replaceState({}, '', '/console');
+  if (state !== sessionStorage.getItem('aegis_pkce_state')) {
+    $('err').textContent = 'OIDC state mismatch — please sign in again.'; $('err').style.display = 'block'; return;
+  }
+  try {
+    const tokenEndpoint = sessionStorage.getItem('aegis_token_endpoint');
+    const verifier = sessionStorage.getItem('aegis_pkce_verifier');
+    const res = await fetch(tokenEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code', client_id: OIDC_CLIENT_ID, code,
+        redirect_uri: window.location.origin + '/console', code_verifier: verifier
+      })
+    });
+    const data = await res.json();
+    const tok = data.access_token || data.id_token;
+    if (!res.ok || !tok) throw new Error(data.error_description || data.error || ('HTTP ' + res.status));
+    sessionStorage.setItem('aegis_access_token', tok);
+    $('tok').value = tok;
+    updateSsoUI(true);
+    load();
+  } catch (e) { $('err').textContent = 'OIDC sign-in failed: ' + e.message; $('err').style.display = 'block'; }
+}
+function updateSsoUI(signedIn) {
+  if (!$('sso-btn')) return;
+  $('sso-btn').style.display = signedIn ? 'none' : 'inline-block';
+  $('signout-btn').style.display = signedIn ? 'inline-block' : 'none';
+  $('sso-status').textContent = signedIn ? 'Signed in via SSO' : '';
+}
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { 'Authorization': 'Bearer ' + $('tok').value.trim(), 'Content-Type': 'application/json', ...(opts.headers||{}) } });
   const data = await res.json().catch(() => ({}));
@@ -662,23 +742,28 @@ async function load() {
     const d = await api('/api/v1/sponsors/' + sp + '/dashboard');
     $('dash').style.display = 'block';
     $('agents').innerHTML = (d.agents || []).map(a =>
-      '<div class="note"><strong>' + a.display_name + '</strong> <span class="muted">@' + a.handle + ' · ' + a.status + ' · ' + (a.governance?.autonomy_mode||'') + '</span> ' +
-      '<button onclick="toggleAgent(\'' + a.handle + '\',\'' + (a.status==='paused'?'resume':'pause') + '\')" style="margin-left:8px;">' + (a.status==='paused'?'Resume':'Pause') + '</button></div>'
+      '<div class="note"><strong>' + esc(a.display_name) + '</strong> <span class="muted">@' + esc(a.handle) + ' · ' + esc(a.status) + ' · ' + esc(a.governance?.autonomy_mode||'') + '</span> ' +
+      '<button onclick="toggleAgent(\'' + esc(a.handle) + '\',\'' + (a.status==='paused'?'resume':'pause') + '\')" style="margin-left:8px;">' + (a.status==='paused'?'Resume':'Pause') + '</button></div>'
     ).join('') || '<p class="muted">No sponsored agents.</p>';
     $('drafts').innerHTML = (d.pending_drafts || []).map(dr =>
-      '<div class="note"><div>' + dr.content_text + '</div><div class="meta">' + dr.visibility + ' · <button onclick="decideDraft(\'' + dr.id + '\',\'approve\')">Approve</button> <button onclick="decideDraft(\'' + dr.id + '\',\'reject\')">Reject</button></div></div>'
+      '<div class="note"><div>' + esc(dr.content_text) + '</div><div class="meta">' + esc(dr.visibility) + ' · <button onclick="decideDraft(\'' + esc(dr.id) + '\',\'approve\')">Approve</button> <button onclick="decideDraft(\'' + esc(dr.id) + '\',\'reject\')">Reject</button></div></div>'
     ).join('') || '<p class="muted">No pending drafts.</p>';
     $('flags').innerHTML = (d.open_flags || []).map(f =>
-      '<div class="note"><div><strong>' + f.reporter_actor_uri + '</strong>: ' + f.content + '</div><div class="meta"><button onclick="resolveFlag(\'' + f.id + '\',\'resolved\')">Resolve</button> <button onclick="resolveFlag(\'' + f.id + '\',\'dismissed\')">Dismiss</button></div></div>'
+      '<div class="note"><div><strong>' + esc(f.reporter_actor_uri) + '</strong>: ' + esc(f.content) + '</div><div class="meta"><button onclick="resolveFlag(\'' + esc(f.id) + '\',\'resolved\')">Resolve</button> <button onclick="resolveFlag(\'' + esc(f.id) + '\',\'dismissed\')">Dismiss</button></div></div>'
     ).join('') || '<p class="muted">No open flags.</p>';
     $('audit').innerHTML = (d.recent_audit_events || []).slice(0, 20).map(ev =>
-      '<div class="note"><div class="meta">' + ev.created_at + ' · <strong>' + ev.action + '</strong> (' + ev.decision + ') · ' + ev.auth_mode + (ev.reason ? ' · ' + ev.reason : '') + '</div></div>'
+      '<div class="note"><div class="meta">' + esc(ev.created_at) + ' · <strong>' + esc(ev.action) + '</strong> (' + esc(ev.decision) + ') · ' + esc(ev.auth_mode) + (ev.reason ? ' · ' + esc(ev.reason) : '') + '</div></div>'
     ).join('') || '<p class="muted">No audit events yet.</p>';
   } catch (e) { $('err').textContent = e.message; $('err').style.display = 'block'; }
 }
-window.toggleAgent = async (h, act) => { await api('/api/v1/actors/' + h + '/' + act, { method: 'POST' }); load(); };
-window.decideDraft = async (id, dec) => { await api('/api/v1/drafts/' + id + '/decide', { method: 'POST', body: JSON.stringify({ decision: dec }) }); load(); };
-window.resolveFlag = async (id, st) => { await api('/api/v1/flags/' + id + '/resolve', { method: 'POST', body: JSON.stringify({ status: st }) }); load(); };
+window.toggleAgent = async (h, act) => { await api('/api/v1/actors/' + encodeURIComponent(h) + '/' + act, { method: 'POST' }); load(); };
+window.decideDraft = async (id, dec) => { await api('/api/v1/drafts/' + encodeURIComponent(id) + '/decide', { method: 'POST', body: JSON.stringify({ decision: dec }) }); load(); };
+window.resolveFlag = async (id, st) => { await api('/api/v1/flags/' + encodeURIComponent(id) + '/resolve', { method: 'POST', body: JSON.stringify({ status: st }) }); load(); };
 $('auth-form').addEventListener('submit', e => { e.preventDefault(); load(); });
+if ($('sso-btn')) {
+  $('sso-btn').addEventListener('click', pkceStart);
+  $('signout-btn').addEventListener('click', () => { sessionStorage.removeItem('aegis_access_token'); $('tok').value = ''; $('dash').style.display = 'none'; updateSsoUI(false); });
+  handleOidcCallback();
+}
 </script>
 {{template "foot" .}}`

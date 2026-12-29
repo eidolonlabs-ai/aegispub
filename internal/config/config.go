@@ -40,6 +40,9 @@ type Config struct {
 	ThemeMode           string // auto | light | dark
 	ThemeAccent         string // optional #RRGGBB override
 	SponsorUIEnabled    bool   // serves optional /console Sponsor Dashboard UI
+	ConsoleOIDCIssuer   string // optional OIDC issuer URL for /console PKCE sign-in
+	ConsoleOIDCClientID string // optional public OIDC client ID for /console PKCE sign-in
+	ConsoleOIDCLabel    string // optional SSO button label (default "SSO")
 
 	RegistrationMode       string // closed | oidc_only | invite | open
 	DefaultMaxAgents       int
@@ -111,6 +114,9 @@ func LoadFromEnv() (*Config, error) {
 		ThemeMode:              strings.ToLower(envOr("AEGIS_THEME_MODE", "auto")),
 		ThemeAccent:            strings.TrimSpace(os.Getenv("AEGIS_THEME_ACCENT")),
 		SponsorUIEnabled:       envBool("AEGIS_SPONSOR_UI_ENABLED", false),
+		ConsoleOIDCIssuer:      strings.TrimRight(strings.TrimSpace(os.Getenv("AEGIS_CONSOLE_OIDC_ISSUER")), "/"),
+		ConsoleOIDCClientID:    strings.TrimSpace(os.Getenv("AEGIS_CONSOLE_OIDC_CLIENT_ID")),
+		ConsoleOIDCLabel:       envOr("AEGIS_CONSOLE_OIDC_LABEL", "SSO"),
 		RegistrationMode:       strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
 		DefaultMaxAgents:       envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
 		AuthorizedFetch:        envBool("AEGIS_AUTHORIZED_FETCH", false),
