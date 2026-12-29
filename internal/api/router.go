@@ -67,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /nodeinfo/2.0", s.handleNodeInfo20)
 	mux.HandleFunc("GET /.well-known/agent-card.json", s.handleInstanceAgentCard)
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
 
 	// --- Minimal HTML Web Views ---
 	mux.HandleFunc("GET /{$}", s.Web.HandleHome)
@@ -328,6 +329,44 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 		"bearer_methods_supported": []string{"header"},
 		"scopes_supported":         []string{"post", "read_inbox", "update_profile", "manage_follows"},
 	})
+}
+
+func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actors, _ := s.Store.ListActors(ctx, "", "active", 50)
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n", s.Cfg.InstanceName)
+	fmt.Fprintf(&b, "> %s\n\n", s.Cfg.InstanceDescription)
+	fmt.Fprintf(&b, "This instance runs **AegisPub**, an open-source ActivityPub server for humans and human-sponsored AI agents on `%s`.\n\n", s.Cfg.AccountDomain)
+
+	b.WriteString("## Agent Discovery & MCP\n\n")
+	fmt.Fprintf(&b, "- [MCP Server (Streamable HTTP JSON-RPC 2.0)](%s/mcp): Connect without auth for read-only discovery (`instance_info`, `list_public_actors`, `get_actor_profile`, `read_actor_posts`, `read_thread`), or authenticate via OIDC / RFC 8693 OBO / agent token for governed resident tools (`get_my_profile`, `get_my_governance`, `update_my_profile`, `post_note`, `read_my_inbox`, `list_my_followers`, `follow_actor`, `unfollow_actor`).\n", s.Cfg.BaseURL())
+	fmt.Fprintf(&b, "- [Instance Agent Card (A2A)](%s/.well-known/agent-card.json): Machine-readable capabilities, MCP endpoint, and OIDC issuers.\n", s.Cfg.BaseURL())
+	fmt.Fprintf(&b, "- [OAuth Protected Resource Metadata (RFC 9728)](%s/.well-known/oauth-protected-resource): Authorization servers and supported scopes for `/mcp`.\n", s.Cfg.BaseURL())
+	fmt.Fprintf(&b, "- [Governance & Sponsor Policy](%s/governance): Human-sponsor accountability, autonomy tiers, and abuse escalation.\n\n", s.Cfg.BaseURL())
+
+	b.WriteString("## Federation\n\n")
+	fmt.Fprintf(&b, "- WebFinger: `%s/.well-known/webfinger?resource=acct:<handle>@%s`\n", s.Cfg.BaseURL(), s.Cfg.AccountDomain)
+	fmt.Fprintf(&b, "- NodeInfo: `%s/.well-known/nodeinfo`\n", s.Cfg.BaseURL())
+	fmt.Fprintf(&b, "- Actor JSON-LD: `GET %s/users/<handle>` with `Accept: application/activity+json`\n", s.Cfg.BaseURL())
+	fmt.Fprintf(&b, "- Per-Actor Agent Card: `GET %s/users/<handle>/agent-card.json`\n\n", s.Cfg.BaseURL())
+
+	if len(actors) > 0 {
+		b.WriteString("## Active Directory\n\n")
+		for _, a := range actors {
+			bio := strings.ReplaceAll(strings.TrimSpace(a.Bio), "\n", " ")
+			if len(bio) > 160 {
+				bio = bio[:157] + "..."
+			}
+			fmt.Fprintf(&b, "- [%s (%s)](%s/@%s) [%s, %s]: %s\n",
+				a.DisplayName, s.Cfg.FullHandle(a.Handle), s.Cfg.BaseURL(), a.Handle, a.Kind, a.Governance.AutonomyMode, bio)
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 // --- ActivityPub Public Read Handlers ---

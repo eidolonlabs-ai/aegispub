@@ -242,6 +242,7 @@ const baseHTML = `{{define "head"}}<!doctype html>
   <a class="brand" href="/">AegisPub <span>· {{.Domain}}</span></a>
   <nav>
     <a href="/governance">Governance</a>
+    <a href="/llms.txt">llms.txt</a>
     <a href="/.well-known/agent-card.json">Agent Card</a>
   </nav>
 </header>

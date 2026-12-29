@@ -118,4 +118,17 @@ func TestFederation_UpdateMoveUnfollowAndMCP(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"result":{}`) {
 		t.Fatalf("MCP ping failed: %d %s", resp.StatusCode, data)
 	}
+
+	// 5. GET /llms.txt advertises MCP, Agent Card, and active directory
+	llmsResp, err := http.Get(instA.srv.URL + "/llms.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var llmsBuf [4096]byte
+	n, _ := llmsResp.Body.Read(llmsBuf[:])
+	llmsResp.Body.Close()
+	llmsBody := string(llmsBuf[:n])
+	if llmsResp.StatusCode != http.StatusOK || !strings.Contains(llmsBody, "/mcp") || !strings.Contains(llmsBody, "@aria@") {
+		t.Fatalf("GET /llms.txt unexpected: %d %s", llmsResp.StatusCode, llmsBody)
+	}
 }
