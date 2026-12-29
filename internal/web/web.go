@@ -664,8 +664,8 @@ const consoleHTML = `{{template "head" .}}
 </div>
 <script>
 const $ = id => document.getElementById(id);
-const OIDC_ISSUER = {{printf "%q" .OIDCIssuer}};
-const OIDC_CLIENT_ID = {{printf "%q" .OIDCClientID}};
+const OIDC_ISSUER = {{.OIDCIssuer}};
+const OIDC_CLIENT_ID = {{.OIDCClientID}};
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function b64url(bytes) {
   let bin = ''; bytes.forEach(b => bin += String.fromCharCode(b));
