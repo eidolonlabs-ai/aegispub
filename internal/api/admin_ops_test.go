@@ -97,4 +97,35 @@ func TestAdminQueuesAndActorTokenManagement(t *testing.T) {
 	if qOut.Delivery.DeadLetter != 0 || qOut.Delivery.Pending != 1 {
 		t.Fatalf("expected dead_letter=0 pending=1 after retry, got %+v", qOut.Delivery)
 	}
+
+	// 4. Outbound following list API returns enriched remote handle/display_name.
+	if err := inst.store.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI:         "https://remote.example/users/alice",
+		Handle:      "alice@remote.example",
+		DisplayName: "Alice Remote",
+		InboxURI:    "https://remote.example/users/alice/inbox",
+		FetchedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.store.UpsertFollow(ctx, &store.Follow{
+		ID:             "fl-out-1",
+		LocalActorID:   actor.ID,
+		RemoteActorURI: "https://remote.example/users/alice",
+		Direction:      "outbound",
+		State:          "accepted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, data = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/ops_bot/following", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list following: %d %s", resp.StatusCode, data)
+	}
+	var flOut struct {
+		Following []store.Follow `json:"following"`
+	}
+	_ = json.Unmarshal(data, &flOut)
+	if len(flOut.Following) != 1 || flOut.Following[0].RemoteHandle != "alice@remote.example" || flOut.Following[0].RemoteDisplayName != "Alice Remote" {
+		t.Fatalf("unexpected following response: %+v", flOut.Following)
+	}
 }

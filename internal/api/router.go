@@ -145,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/actors/{handle}/notes", s.handlePublishNote)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
+	mux.HandleFunc("GET /api/v1/actors/{handle}/following", s.handleListFollowingAPI)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/follow", s.handleFollowAPI)
 	mux.HandleFunc("DELETE /api/v1/actors/{handle}/follow", s.handleUnfollowAPI)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/unfollow", s.handleUnfollowAPI)
@@ -1768,17 +1769,7 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": notes})
 }
 
-func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) {
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
-		return
-	}
-	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "inbound", "accepted")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
+func (s *Server) enrichFollowHandles(ctx context.Context, follows []*store.Follow) {
 	handleCache := make(map[string]struct{ handle, name string })
 	for i := range follows {
 		uri := follows[i].RemoteActorURI
@@ -1790,7 +1781,7 @@ func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) 
 			follows[i].RemoteDisplayName = cached.name
 			continue
 		}
-		if ra, err := s.Store.GetRemoteActorByURI(r.Context(), uri); err == nil && ra != nil {
+		if ra, err := s.Store.GetRemoteActorByURI(ctx, uri); err == nil && ra != nil {
 			handleCache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
 			follows[i].RemoteHandle = ra.Handle
 			follows[i].RemoteDisplayName = ra.DisplayName
@@ -1798,7 +1789,36 @@ func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) 
 			handleCache[uri] = struct{ handle, name string }{}
 		}
 	}
+}
+
+func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) {
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "inbound", "accepted")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.enrichFollowHandles(r.Context(), follows)
 	writeJSON(w, http.StatusOK, map[string]any{"followers": follows})
+}
+
+func (s *Server) handleListFollowingAPI(w http.ResponseWriter, r *http.Request) {
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "outbound", "")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.enrichFollowHandles(r.Context(), follows)
+	writeJSON(w, http.StatusOK, map[string]any{"following": follows})
 }
 
 func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
@@ -1811,7 +1831,7 @@ func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && p.ActorID != actor.ID {
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}

@@ -794,6 +794,17 @@ const consoleHTML = `{{template "head" .}}
     </div>
   </div>
 
+  <!-- Agent Following -->
+  <div class="card">
+    <h2 style="margin:0 0 10px; font-size:17px;">Following (Fediverse)</h2>
+    <form id="follow-form" class="row" style="margin-bottom:10px;">
+      <select id="fl-handle" class="field" aria-label="Agent handle" style="min-width:150px;"></select>
+      <input id="fl-target" class="field" placeholder="@user@mastodon.social" aria-label="Remote handle to follow" style="flex:1; min-width:180px;">
+      <button type="submit" class="btn primary sm">Follow</button>
+    </form>
+    <div id="following-list" class="muted" style="font-size:12.5px;">Select an agent to manage who it follows.</div>
+  </div>
+
   <!-- Agent API Tokens -->
   <div class="card">
     <h2 style="margin:0 0 10px; font-size:17px;">Agent API &amp; MCP Tokens</h2>
@@ -926,6 +937,11 @@ async function load() {
     } else {
       $('admin-card').style.display = 'none';
     }
+    const prevFlHandle = $('fl-handle').value;
+    $('fl-handle').innerHTML = (d.agents || []).map(a => '<option value="' + esc(a.handle) + '">@' + esc(a.handle) + '</option>').join('');
+    if (prevFlHandle && (d.agents || []).some(a => a.handle === prevFlHandle)) $('fl-handle').value = prevFlHandle;
+    if ($('fl-handle').value) loadFollowing($('fl-handle').value);
+    else $('following-list').textContent = 'No agents available.';
     const prevTkHandle = $('tk-handle').value;
     $('tk-handle').innerHTML = (d.agents || []).map(a => '<option value="' + esc(a.handle) + '">@' + esc(a.handle) + '</option>').join('');
     if (prevTkHandle && (d.agents || []).some(a => a.handle === prevTkHandle)) $('tk-handle').value = prevTkHandle;
@@ -981,6 +997,7 @@ $('dash').addEventListener('click', async e => {
   if (act === 'unblock-actor') return unblockActor(btn.dataset.uri);
   if (act === 'retry-dl') return retryDeadLetter(btn.dataset.kind, btn.dataset.id);
   if (act === 'revoke-token') return revokeToken(btn.dataset.handle, btn.dataset.id);
+  if (act === 'unfollow-actor') return unfollowActor(btn.dataset.handle, btn.dataset.target);
 });
 async function loadQueues() {
   try {
@@ -995,6 +1012,39 @@ async function loadQueues() {
     ).join('') || '<div class="muted" style="font-size:12.5px;">No dead-lettered jobs.</div>';
   } catch (e) { $('queue-summary').textContent = 'Queue status unavailable: ' + e.message; }
 }
+async function loadFollowing(handle) {
+  try {
+    const res = await api('/api/v1/actors/' + encodeURIComponent(handle) + '/following');
+    $('following-list').innerHTML = (res.following || []).map(f => {
+      const label = f.remote_handle ? '@' + f.remote_handle : f.remote_actor_uri;
+      const target = f.remote_handle || f.remote_actor_uri;
+      return '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><strong>' + esc(label) + '</strong>' +
+        (f.remote_display_name ? ' <span class="muted">(' + esc(f.remote_display_name) + ')</span>' : '') +
+        ' <span class="badge' + (f.state !== 'accepted' ? ' paused' : '') + '">' + esc(f.state) + '</span></div>' +
+        '<button type="button" class="btn sm" data-act="unfollow-actor" data-handle="' + esc(handle) + '" data-target="' + esc(target) + '">Unfollow</button></div>';
+    }).join('') || '<div class="muted" style="font-size:12.5px;">@' + esc(handle) + ' is not following anyone yet.</div>';
+  } catch (e) { $('following-list').textContent = e.message; }
+}
+window.unfollowActor = async (handle, target) => {
+  try {
+    await api('/api/v1/actors/' + encodeURIComponent(handle) + '/unfollow', { method: 'POST', body: JSON.stringify({ target_handle: target }) });
+    flashOk('Sent unfollow for ' + target + '.');
+    loadFollowing(handle);
+  } catch (e) { flashErr(e.message); }
+};
+$('fl-handle').addEventListener('change', () => { if ($('fl-handle').value) loadFollowing($('fl-handle').value); });
+$('follow-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const h = $('fl-handle').value;
+  const target = $('fl-target').value.trim();
+  if (!h || !target) return;
+  try {
+    await api('/api/v1/actors/' + encodeURIComponent(h) + '/follow', { method: 'POST', body: JSON.stringify({ target_handle: target }) });
+    $('fl-target').value = '';
+    flashOk('Sent follow request from @' + h + ' to ' + target + '.');
+    loadFollowing(h);
+  } catch (err) { flashErr(err.message); }
+});
 async function loadTokens(handle) {
   try {
     const res = await api('/api/v1/actors/' + encodeURIComponent(handle) + '/tokens');
