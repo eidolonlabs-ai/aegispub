@@ -2,9 +2,13 @@ package api_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
@@ -130,5 +134,94 @@ func TestFederation_UpdateMoveUnfollowAndMCP(t *testing.T) {
 	llmsBody := string(llmsBuf[:n])
 	if llmsResp.StatusCode != http.StatusOK || !strings.Contains(llmsBody, "/mcp") || !strings.Contains(llmsBody, "@aria@") {
 		t.Fatalf("GET /llms.txt unexpected: %d %s", llmsResp.StatusCode, llmsBody)
+	}
+}
+
+func TestFederation_TombstoneDeleteSkipsUnknownFetchAndPurgesKnownFollower(t *testing.T) {
+	ctx := context.Background()
+	instA := newTestInstance(t, "", "")
+	defer instA.cleanup()
+	instB := newTestInstance(t, "", "")
+	defer instB.cleanup()
+
+	spA := createSponsor(t, instA, "mark")
+	_, _ = provision(t, instA, map[string]any{"handle": "aria", "kind": "agent", "sponsor_id": spA, "mint_token": true})
+	bobTok, _ := provision(t, instB, map[string]any{"handle": "bob", "kind": "human", "mint_token": true})
+	ariaHandle := "@aria@" + instA.cfg.AccountDomain
+
+	// Mock remote server returning 410 Gone for a deleted spam account.
+	var fetchHits atomic.Int32
+	goneSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchHits.Add(1)
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer goneSrv.Close()
+
+	ghostPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghostURI := goneSrv.URL + "/users/deleted_spammer"
+	ghostKeyID := ghostURI + "#main-key"
+
+	// 1. Delete(Actor) from an unknown remote actor returns 202 Accepted with ZERO outbound HTTP fetches.
+	delStatus := signedPost(t, instA.srv.URL+"/inbox", ghostKeyID, ghostPriv, map[string]any{
+		"id":     ghostURI + "#delete",
+		"type":   "Delete",
+		"actor":  ghostURI,
+		"object": ghostURI,
+	})
+	if delStatus != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for unknown Delete tombstone, got %d", delStatus)
+	}
+	if got := fetchHits.Load(); got != 0 {
+		t.Fatalf("expected 0 outbound fetches for uncached Delete tombstone, got %d", got)
+	}
+
+	// 2. Non-Delete activity (Create) from a 410 Gone actor is rejected with 401 and hits remote server only ONCE (no duplicate GET).
+	createStatus := signedPost(t, instA.srv.URL+"/inbox", ghostKeyID, ghostPriv, map[string]any{
+		"id":     ghostURI + "/act/1",
+		"type":   "Create",
+		"actor":  ghostURI,
+		"object": map[string]any{"id": ghostURI + "/notes/1", "type": "Note", "content": "spam"},
+	})
+	if createStatus != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for Create from 410 actor, got %d", createStatus)
+	}
+	if got := fetchHits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 outbound key fetch (no duplicate GET), got %d", got)
+	}
+	// Cached 410 tombstone prevents any second fetch on retry.
+	_ = signedPost(t, instA.srv.URL+"/inbox", ghostKeyID, ghostPriv, map[string]any{
+		"id":     ghostURI + "/act/2",
+		"type":   "Create",
+		"actor":  ghostURI,
+		"object": map[string]any{"id": ghostURI + "/notes/2", "type": "Note", "content": "spam2"},
+	})
+	if got := fetchHits.Load(); got != 1 {
+		t.Fatalf("expected cached 410 tombstone to avoid refetch, got %d", got)
+	}
+
+	// 3. Known follower @bob sends signed Delete(Actor) -> verified from cached key and purges follow row.
+	_, _ = doJSON(t, http.MethodPost, instB.srv.URL+"/api/v1/actors/bob/follow", bobTok, map[string]any{"target_handle": ariaHandle})
+	drainAll(t, instA, instB)
+	ariaActor, _ := instA.store.GetActorByHandle(ctx, "aria")
+	if followers, _ := instA.store.ListFollows(ctx, ariaActor.ID, "inbound", "accepted"); len(followers) != 1 {
+		t.Fatalf("expected 1 follower before Delete(Actor), got %d", len(followers))
+	}
+
+	bobActor, _ := instB.store.GetActorByHandle(ctx, "bob")
+	bobPEM, _ := instB.sealer.Open(bobActor.RSAPrivateKeyEnc, bobActor.ID)
+	bobPriv, _ := crypto.ParseRSAPrivateKey(string(bobPEM))
+	bobURI := instB.cfg.ActorURI("bob")
+	signedPost(t, instA.srv.URL+"/inbox", bobActor.PublicKeyURI, bobPriv, map[string]any{
+		"id":     bobURI + "#delete",
+		"type":   "Delete",
+		"actor":  bobURI,
+		"object": bobURI,
+	})
+	drainAll(t, instA)
+	if followers, _ := instA.store.ListFollows(ctx, ariaActor.ID, "inbound", "accepted"); len(followers) != 0 {
+		t.Fatalf("expected 0 followers after verified Delete(Actor), got %d", len(followers))
 	}
 }

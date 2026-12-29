@@ -904,6 +904,17 @@ func (s *Store) DeleteRemoteNote(ctx context.Context, uri, actorURI string) (int
 	return res.RowsAffected()
 }
 
+// PurgeRemoteActor removes cached follows, inbound notes, and the remote_actors row when a verified remote actor deletes itself.
+func (s *Store) PurgeRemoteActor(ctx context.Context, remoteActorURI string) error {
+	if remoteActorURI == "" {
+		return nil
+	}
+	_, _ = s.db.ExecContext(ctx, s.rebind(`DELETE FROM follows WHERE remote_actor_uri = ?`), remoteActorURI)
+	_, _ = s.db.ExecContext(ctx, s.rebind(`DELETE FROM notes WHERE actor_uri = ? AND direction = 'inbound'`), remoteActorURI)
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM remote_actors WHERE uri = ?`), remoteActorURI)
+	return err
+}
+
 // UpdateRemoteNote updates inbound copies of a note authored by actorURI.
 func (s *Store) UpdateRemoteNote(ctx context.Context, uri, actorURI, contentHTML, contentText, summaryCW string) (int64, error) {
 	res, err := s.db.ExecContext(ctx, s.rebind(

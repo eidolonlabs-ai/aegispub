@@ -59,7 +59,26 @@ type Service struct {
 	inboxLimiter  *ratelimit.Keyed
 	senderLimiter *ratelimit.Keyed
 	inboxPool     *jobs.Pool[*store.InboxItem]
-	failedKeys   sync.Map // keyID -> time.Time of last failed fetch
+	failedKeys    sync.Map // keyID -> failedKeyEntry
+}
+
+type failedKeyEntry struct {
+	until      time.Time
+	tombstoned bool
+}
+
+type httpStatusError struct {
+	URL        string
+	StatusCode int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("fetch %s returned HTTP %d", e.URL, e.StatusCode)
+}
+
+func isGoneStatus(err error) bool {
+	var se *httpStatusError
+	return errors.As(err, &se) && (se.StatusCode == http.StatusGone || se.StatusCode == http.StatusNotFound)
 }
 
 // NewService constructs an ActivityPub Service.
@@ -807,15 +826,54 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
-	if t, ok := s.failedKeys.Load(parsedSig.KeyID); ok && time.Since(t.(time.Time)) < time.Minute {
-		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+
+	var activity map[string]any
+	if err := json.Unmarshal(body, &activity); err != nil {
+		http.Error(w, "invalid activity json", http.StatusBadRequest)
 		return
+	}
+	actID, _ := activity["id"].(string)
+	actType, _ := activity["type"].(string)
+	actActor, _ := activity["actor"].(string)
+
+	// Fast-path for Fediverse Delete tombstones from unknown remote actors:
+	// Large servers (e.g. mastodon.social) broadcast Delete(Actor) to every peer whenever they ban/delete
+	// an account. If we have zero cached records for the actor or signing key, we have nothing to delete
+	// locally and fetching the already-deleted actor would only hit 410 Gone and trigger remote retries.
+	if actType == "Delete" && actActor != "" && sameHost(parsedSig.KeyID, actActor) == nil {
+		_, errByKey := s.Store.GetRemoteActorByKeyID(ctx, parsedSig.KeyID)
+		_, errByActor := s.Store.GetRemoteActorByURI(ctx, actActor)
+		if errors.Is(errByKey, store.ErrNotFound) && errors.Is(errByActor, store.ErrNotFound) {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
+
+	if v, ok := s.failedKeys.Load(parsedSig.KeyID); ok {
+		entry := v.(failedKeyEntry)
+		if time.Now().Before(entry.until) {
+			if entry.tombstoned && actType == "Delete" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+			return
+		}
 	}
 
 	// Resolve remote actor & verify signature (with 1 forced key refresh on mismatch).
 	remoteActor, err := s.resolveKeyOwner(ctx, parsedSig.KeyID, false)
 	if err != nil {
-		s.failedKeys.Store(parsedSig.KeyID, time.Now())
+		gone := isGoneStatus(err)
+		ttl := time.Minute
+		if gone {
+			ttl = 24 * time.Hour
+		}
+		s.failedKeys.Store(parsedSig.KeyID, failedKeyEntry{until: time.Now().Add(ttl), tombstoned: gone})
+		if gone && actType == "Delete" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
 		return
 	}
@@ -848,14 +906,6 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		}
 	}
 
-	var activity map[string]any
-	if err := json.Unmarshal(body, &activity); err != nil {
-		http.Error(w, "invalid activity json", http.StatusBadRequest)
-		return
-	}
-	actID, _ := activity["id"].(string)
-	actType, _ := activity["type"].(string)
-	actActor, _ := activity["actor"].(string)
 	if actActor != "" && actActor != remoteActor.URI {
 		http.Error(w, "activity actor does not match signing key owner", http.StatusForbidden)
 		return
@@ -1182,7 +1232,11 @@ func (s *Service) handleInboundDelete(ctx context.Context, remote *store.RemoteA
 	case map[string]any:
 		target, _ = obj["id"].(string)
 	}
-	if target == "" || target == remote.URI {
+	if target == "" {
+		return
+	}
+	if target == remote.URI {
+		_ = s.Store.PurgeRemoteActor(ctx, remote.URI)
 		return
 	}
 	// Only inbound copies authored by the signing remote actor can be deleted.
@@ -1308,27 +1362,33 @@ func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefres
 	if idx := strings.Index(keyDocURI, "#"); idx > 0 {
 		keyDocURI = keyDocURI[:idx]
 	}
-	// Mastodon key IDs are "<actor>#main-key"; GoToSocial uses "<actor>/main-key", which serves a key
-	// document whose owner is the actor. Resolve the owner in that case.
-	actorURI := keyDocURI
-	if doc, finalURL, err := s.fetchJSON(ctx, keyDocURI); err == nil {
-		if _, hasInbox := doc["inbox"]; !hasInbox {
-			owner, _ := doc["owner"].(string)
-			if pk, ok := doc["publicKey"].(map[string]any); ok && owner == "" {
-				owner, _ = pk["owner"].(string)
-			}
-			if owner == "" {
-				return nil, errors.New("key document has no owner")
-			}
-			if err := sameHost(owner, finalURL); err != nil {
-				return nil, fmt.Errorf("key owner: %w", err)
-			}
-			actorURI = owner
-		}
-	}
-	ra, err := s.FetchRemoteActor(ctx, actorURI, true)
+	// Mastodon key IDs are "<actor>#main-key" (serving the full actor document with "inbox");
+	// GoToSocial uses "<actor>/main-key" (which may serve a standalone key document whose owner is the actor).
+	doc, finalURL, err := s.fetchJSON(ctx, keyDocURI)
 	if err != nil {
 		return nil, err
+	}
+	var ra *store.RemoteActor
+	if _, hasInbox := doc["inbox"]; hasInbox {
+		ra, err = s.parseAndStoreRemoteActor(ctx, keyDocURI, doc, finalURL)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		owner, _ := doc["owner"].(string)
+		if pk, ok := doc["publicKey"].(map[string]any); ok && owner == "" {
+			owner, _ = pk["owner"].(string)
+		}
+		if owner == "" {
+			return nil, errors.New("key document has no owner")
+		}
+		if err := sameHost(owner, finalURL); err != nil {
+			return nil, fmt.Errorf("key owner: %w", err)
+		}
+		ra, err = s.FetchRemoteActor(ctx, owner, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if ra.PublicKeyID != keyID {
 		return nil, fmt.Errorf("actor %s does not publish key %s", ra.URI, keyID)
@@ -1347,6 +1407,10 @@ func (s *Service) FetchRemoteActor(ctx context.Context, actorURI string, forceRe
 	if err != nil {
 		return nil, err
 	}
+	return s.parseAndStoreRemoteActor(ctx, actorURI, doc, finalURL)
+}
+
+func (s *Service) parseAndStoreRemoteActor(ctx context.Context, actorURI string, doc map[string]any, finalURL string) (*store.RemoteActor, error) {
 	id, _ := doc["id"].(string)
 	if id == "" {
 		id = actorURI
@@ -1567,7 +1631,7 @@ func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("fetch %s returned HTTP %d", uri, resp.StatusCode)
+		return nil, "", &httpStatusError{URL: uri, StatusCode: resp.StatusCode}
 	}
 	body, err := httpclient.ReadBounded(resp.Body, 512<<10)
 	if err != nil {
