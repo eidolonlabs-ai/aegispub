@@ -233,13 +233,20 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 
 	// Check for OIDC admin role (e.g. Keycloak realm_access.roles).
 	if hasAdminRole(claims, state.cfg.AdminRole, state.cfg.AdminClaim) {
-		return &Principal{
+		p := &Principal{
 			Mode:    ModeAdmin,
 			IsAdmin: true,
 			Subject: sub,
 			Issuer:  issNorm,
 			Scopes:  map[string]bool{"*": true},
-		}, nil
+		}
+		if sub != "" {
+			if sp, err := a.store.GetSponsorByExternalRef(ctx, sub); err == nil && sp.Status == "active" {
+				p.SponsorID = sp.ID
+				p.ActorID = sp.PublicActorID
+			}
+		}
+		return p, nil
 	}
 
 	// RFC 8693 On-Behalf-Of (OBO): token carries both human sponsor (`sub`) AND acting agent (`act.sub` or `act.client_id`).
