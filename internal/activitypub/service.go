@@ -379,6 +379,21 @@ func (s *Service) BuildNoteObject(ctx context.Context, actor *store.Actor, n *st
 	if len(tags) > 0 {
 		obj["tag"] = tags
 	}
+	if len(n.Attachments) > 0 {
+		atts := make([]map[string]any, 0, len(n.Attachments))
+		for _, a := range n.Attachments {
+			item := map[string]any{
+				"type":      "Document",
+				"mediaType": a.MediaType,
+				"url":       a.URL,
+			}
+			if a.AltText != "" {
+				item["name"] = a.AltText
+			}
+			atts = append(atts, item)
+		}
+		obj["attachment"] = atts
+	}
 	return obj
 }
 
@@ -416,6 +431,7 @@ type PublishNoteInput struct {
 	SummaryCW    string
 	InReplyToURI string
 	Mentions     []string
+	MediaIDs     []string
 	SkipApproval bool
 }
 
@@ -497,6 +513,10 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 
 	noteID := uuid.NewString()
 	noteURI := s.Cfg.NoteURI(actor.Handle, noteID)
+	attachments, err := s.Store.BindMediaToNote(ctx, actor.ID, noteID, s.Cfg.BaseURL(), in.MediaIDs)
+	if err != nil {
+		return nil, err
+	}
 	note := &store.Note{
 		ID:                noteID,
 		URI:               noteURI,
@@ -509,6 +529,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		ContentText:       text,
 		SummaryCW:         in.SummaryCW,
 		Mentions:          mentions,
+		Attachments:       attachments,
 		BotHopCount:       hopCount,
 		SenderIsBot:       actor.Kind == "agent",
 		TrustTier:         "local",
@@ -605,6 +626,7 @@ func (s *Service) deliverLocally(ctx context.Context, sender *store.Actor, recip
 		ContentText:       outbound.ContentText,
 		SummaryCW:         outbound.SummaryCW,
 		Mentions:          outbound.Mentions,
+		Attachments:       outbound.Attachments,
 		BotHopCount:       nextHop,
 		SenderIsBot:       sender.Kind == "agent",
 		TrustTier:         "local",
@@ -1110,6 +1132,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		}
 	}
 
+	inboundAtts := extractInboundAttachments(obj["attachment"])
 	for _, recip := range recipients {
 		if recip.Status != "active" {
 			continue
@@ -1131,6 +1154,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			ContentHTML:       cleanHTML,
 			ContentText:       plainText,
 			SummaryCW:         summaryCW,
+			Attachments:       inboundAtts,
 			BotHopCount:       hopCount,
 			SenderIsBot:       remote.IsBot,
 			TrustTier:         trustTier,
@@ -1697,4 +1721,40 @@ func attributedToURI(v any) string {
 		}
 	}
 	return ""
+}
+
+func extractInboundAttachments(raw any) []store.NoteAttachment {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	var out []store.NoteAttachment
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		u, _ := m["url"].(string)
+		u = strings.TrimSpace(u)
+		if u == "" || (!strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://")) {
+			continue
+		}
+		mt, _ := m["mediaType"].(string)
+		if mt != "" && !strings.HasPrefix(strings.ToLower(mt), "image/") {
+			continue
+		}
+		alt, _ := m["name"].(string)
+		if alt == "" {
+			alt, _ = m["summary"].(string)
+		}
+		out = append(out, store.NoteAttachment{
+			URL:       u,
+			MediaType: mt,
+			AltText:   strings.TrimSpace(alt),
+		})
+		if len(out) == 4 {
+			break
+		}
+	}
+	return out
 }

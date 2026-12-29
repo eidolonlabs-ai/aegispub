@@ -107,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 		s.AP.HandleInbox(w, r, "")
 	})
 	mux.HandleFunc("GET /media/avatars/{handle}", s.handleAvatarGet)
+	mux.HandleFunc("GET /media/attachments/{id}", s.handleAttachmentGet)
 
 	// --- Native Streamable HTTP MCP Server ---
 	mux.Handle("POST /mcp", s.MCP)
@@ -140,6 +141,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/actors/{handle}/tokens", s.handleMintActorToken)
 	mux.HandleFunc("DELETE /api/v1/actors/{handle}/tokens/{tokenId}", s.handleRevokeActorToken)
 
+	mux.HandleFunc("POST /api/v1/actors/{handle}/media", s.handleUploadMedia)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/notes", s.handlePublishNote)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
@@ -710,6 +712,126 @@ func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleAttachmentGet(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	m, err := s.Store.GetMediaAttachment(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == m.ETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", m.ContentType)
+	w.Header().Set("ETag", m.ETag)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(m.Data)
+}
+
+func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.resolveAPIActor(r, p)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if !p.HasScope("post") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_post_scope"})
+		return
+	}
+
+	const maxMediaBytes = 5 << 20 // 5 MiB
+	var data []byte
+	altText := strings.TrimSpace(r.URL.Query().Get("alt"))
+	if altText == "" {
+		altText = strings.TrimSpace(r.Header.Get("X-Alt-Text"))
+	}
+
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, maxMediaBytes+(64<<10))
+		if err := r.ParseMultipartForm(maxMediaBytes); err != nil {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "media_too_large_or_invalid_multipart"})
+			return
+		}
+		if v := strings.TrimSpace(r.FormValue("alt_text")); v != "" {
+			altText = v
+		} else if v := strings.TrimSpace(r.FormValue("description")); v != "" {
+			altText = v
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file_field_required"})
+			return
+		}
+		defer file.Close()
+		data, err = io.ReadAll(io.LimitReader(file, maxMediaBytes+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read_failed"})
+			return
+		}
+	} else {
+		data, err = io.ReadAll(io.LimitReader(r.Body, maxMediaBytes+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read_failed"})
+			return
+		}
+	}
+	if len(data) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty_body"})
+		return
+	}
+	if len(data) > maxMediaBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "media_exceeds_5mib_limit"})
+		return
+	}
+	ct := http.DetectContentType(data)
+	switch ct {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+	default:
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "unsupported_media_type: expected png, jpeg, webp, or gif"})
+		return
+	}
+	if len([]rune(altText)) > 1500 {
+		altText = string([]rune(altText)[:1500])
+	}
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	mediaID := uuid.NewString()
+	m := &store.MediaAttachment{
+		ID:          mediaID,
+		ActorID:     actor.ID,
+		ContentType: ct,
+		ETag:        etag,
+		AltText:     altText,
+		Data:        data,
+	}
+	if err := s.Store.CreateMediaAttachment(r.Context(), m); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":         m.ID,
+		"url":        fmt.Sprintf("%s/media/attachments/%s", s.Cfg.BaseURL(), m.ID),
+		"media_type": m.ContentType,
+		"alt_text":   m.AltText,
+		"etag":       m.ETag,
+	})
 }
 
 // --- REST API Handlers ---
@@ -1553,6 +1675,7 @@ func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 		ContentWarning string   `json:"content_warning"`
 		InReplyTo      string   `json:"in_reply_to"`
 		Mentions       []string `json:"mentions"`
+		MediaIDs       []string `json:"media_ids"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -1564,6 +1687,7 @@ func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 		SummaryCW:    req.ContentWarning,
 		InReplyToURI: req.InReplyTo,
 		Mentions:     req.Mentions,
+		MediaIDs:     req.MediaIDs,
 	})
 	if err != nil {
 		status := http.StatusBadRequest

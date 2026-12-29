@@ -55,6 +55,7 @@ type Report struct {
 	HumansImported       int      `json:"humans_imported"`
 	AvatarsImported      int      `json:"avatars_imported"`
 	NotesImported        int      `json:"notes_imported"`
+	AttachmentsImported  int      `json:"attachments_imported"`
 	RetiredImported      int      `json:"retired_handles_imported"`
 	RemoteActorsImported int      `json:"remote_actors_imported"`
 	FollowsImported      int      `json:"follows_imported"`
@@ -339,9 +340,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 	}
 
-	// 5. Import local statuses (preserving URIs, visibility, timestamps, and content warnings).
+	// 5. Import local statuses (preserving URIs, visibility, timestamps, content warnings, and optional media).
+	gtsStatusToNote := map[string]struct{ noteID, actorID string }{}
 	sRows, err := src.QueryContext(ctx, `
-		SELECT account_id, uri, COALESCE(account_uri, ''), COALESCE(in_reply_to_uri, ''),
+		SELECT id, account_id, uri, COALESCE(account_uri, ''), COALESCE(in_reply_to_uri, ''),
 		       COALESCE(content, ''), COALESCE(text, ''), COALESCE(content_warning, ''),
 		       visibility, created_at
 		FROM statuses
@@ -349,10 +351,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		ORDER BY created_at ASC`)
 	if err == nil {
 		for sRows.Next() {
-			var gtsAcctID, uri, acctURI, inReplyTo, contentHTML, textRaw, cw string
+			var gtsStatusID, gtsAcctID, uri, acctURI, inReplyTo, contentHTML, textRaw, cw string
 			var visInt int
 			var createdAt time.Time
-			if err := sRows.Scan(&gtsAcctID, &uri, &acctURI, &inReplyTo, &contentHTML, &textRaw, &cw, &visInt, &createdAt); err != nil {
+			if err := sRows.Scan(&gtsStatusID, &gtsAcctID, &uri, &acctURI, &inReplyTo, &contentHTML, &textRaw, &cw, &visInt, &createdAt); err != nil {
 				break
 			}
 			localID, ok := gtsIDToLocalID[gtsAcctID]
@@ -367,8 +369,9 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			if plain == "" {
 				continue
 			}
+			noteID := uuid.NewString()
 			if err := dst.CreateNote(ctx, &store.Note{
-				ID:                uuid.NewString(),
+				ID:                noteID,
 				URI:               uri,
 				ActorURI:          acctURI,
 				LocalActorID:      localID,
@@ -383,10 +386,67 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				SignatureVerified: true,
 				CreatedAt:         createdAt.UTC(),
 			}); err == nil {
+				gtsStatusToNote[gtsStatusID] = struct{ noteID, actorID string }{noteID, localID}
 				rep.NotesImported++
 			}
 		}
 		sRows.Close()
+	}
+
+	// 6. Optional: import image attachments for imported local statuses when --storage-dir is set.
+	if opts.StorageDir != "" && len(gtsStatusToNote) > 0 {
+		mRows, err := src.QueryContext(ctx, `
+			SELECT status_id, COALESCE(file_path, ''), COALESCE(description, '')
+			FROM media_attachments
+			WHERE status_id IS NOT NULL AND status_id != '' AND COALESCE(file_path, '') != ''`)
+		if err == nil {
+			byNote := map[string][]store.NoteAttachment{}
+			for mRows.Next() {
+				var stID, relPath, desc string
+				if err := mRows.Scan(&stID, &relPath, &desc); err != nil {
+					break
+				}
+				target, ok := gtsStatusToNote[stID]
+				if !ok || len(byNote[target.noteID]) >= 4 {
+					continue
+				}
+				fullPath := filepath.Join(opts.StorageDir, filepath.Clean(strings.TrimPrefix(relPath, "/")))
+				data, err := os.ReadFile(fullPath)
+				if err != nil || len(data) == 0 || len(data) > 5<<20 {
+					continue
+				}
+				ct := http.DetectContentType(data)
+				switch ct {
+				case "image/png", "image/jpeg", "image/webp", "image/gif":
+				default:
+					continue
+				}
+				sum := sha256.Sum256(data)
+				etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+				mid := uuid.NewString()
+				if err := dst.CreateMediaAttachment(ctx, &store.MediaAttachment{
+					ID:          mid,
+					ActorID:     target.actorID,
+					NoteID:      target.noteID,
+					ContentType: ct,
+					ETag:        etag,
+					AltText:     strings.TrimSpace(desc),
+					Data:        data,
+				}); err == nil {
+					byNote[target.noteID] = append(byNote[target.noteID], store.NoteAttachment{
+						ID:        mid,
+						URL:       fmt.Sprintf("%s/media/attachments/%s", cfg.BaseURL(), mid),
+						MediaType: ct,
+						AltText:   strings.TrimSpace(desc),
+					})
+					rep.AttachmentsImported++
+				}
+			}
+			mRows.Close()
+			for nid, atts := range byNote {
+				_ = dst.UpdateNoteAttachments(ctx, nid, atts)
+			}
+		}
 	}
 
 	return rep, nil

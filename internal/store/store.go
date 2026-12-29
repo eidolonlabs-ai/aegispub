@@ -907,6 +907,10 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 		n.CreatedAt = time.Now().UTC()
 	}
 	mentionsJSON, _ := json.Marshal(n.Mentions)
+	attachmentsJSON, _ := json.Marshal(n.Attachments)
+	if len(n.Attachments) == 0 {
+		attachmentsJSON = []byte("[]")
+	}
 	var localID, recipID any
 	if n.LocalActorID != "" {
 		localID = n.LocalActorID
@@ -916,12 +920,12 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 	}
 	q := s.rebind(`INSERT INTO notes (
 		id, uri, actor_uri, local_actor_id, recipient_actor_id, direction, visibility,
-		in_reply_to_uri, content_html, content_text, summary_cw, mentions_json,
+		in_reply_to_uri, content_html, content_text, summary_cw, mentions_json, attachments_json,
 		bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.db.ExecContext(ctx, q,
 		n.ID, n.URI, n.ActorURI, localID, recipID, n.Direction, n.Visibility,
-		n.InReplyToURI, n.ContentHTML, n.ContentText, n.SummaryCW, string(mentionsJSON),
+		n.InReplyToURI, n.ContentHTML, n.ContentText, n.SummaryCW, string(mentionsJSON), string(attachmentsJSON),
 		n.BotHopCount, boolToInt(n.SenderIsBot), n.TrustTier, boolToInt(n.SignatureVerified),
 		n.RawActivityJSON, n.CreatedAt,
 	)
@@ -929,7 +933,7 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 }
 
 const noteSelectCols = `id, uri, actor_uri, local_actor_id, recipient_actor_id, direction, visibility,
-	in_reply_to_uri, content_html, content_text, summary_cw, mentions_json,
+	in_reply_to_uri, content_html, content_text, summary_cw, mentions_json, attachments_json,
 	bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at`
 
 func (s *Store) GetNoteByID(ctx context.Context, id string) (*Note, error) {
@@ -1069,11 +1073,11 @@ func (s *Store) scanNoteRow(row *sql.Row) (*Note, error) {
 func scanNoteScanner(row rowScanner) (*Note, error) {
 	var n Note
 	var localID, recipID sql.NullString
-	var mentionsRaw string
+	var mentionsRaw, attachmentsRaw string
 	var isBotInt, sigVerInt int
 	err := row.Scan(
 		&n.ID, &n.URI, &n.ActorURI, &localID, &recipID, &n.Direction, &n.Visibility,
-		&n.InReplyToURI, &n.ContentHTML, &n.ContentText, &n.SummaryCW, &mentionsRaw,
+		&n.InReplyToURI, &n.ContentHTML, &n.ContentText, &n.SummaryCW, &mentionsRaw, &attachmentsRaw,
 		&n.BotHopCount, &isBotInt, &n.TrustTier, &sigVerInt, &n.RawActivityJSON, &n.CreatedAt,
 	)
 	if err != nil {
@@ -1084,7 +1088,91 @@ func scanNoteScanner(row rowScanner) (*Note, error) {
 	n.SenderIsBot = isBotInt != 0
 	n.SignatureVerified = sigVerInt != 0
 	_ = json.Unmarshal([]byte(mentionsRaw), &n.Mentions)
+	if attachmentsRaw != "" && attachmentsRaw != "[]" {
+		_ = json.Unmarshal([]byte(attachmentsRaw), &n.Attachments)
+	}
 	return &n, nil
+}
+
+// --- Media Attachments ---
+
+func (s *Store) CreateMediaAttachment(ctx context.Context, m *MediaAttachment) error {
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(
+		`INSERT INTO media_attachments (id, actor_id, note_id, content_type, etag, alt_text, data, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+		m.ID, m.ActorID, m.NoteID, m.ContentType, m.ETag, m.AltText, m.Data, m.CreatedAt,
+	)
+	return mapDBErr(err)
+}
+
+func (s *Store) GetMediaAttachment(ctx context.Context, id string) (*MediaAttachment, error) {
+	var m MediaAttachment
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, actor_id, note_id, content_type, etag, alt_text, data, created_at
+		 FROM media_attachments WHERE id = ?`), id).Scan(
+		&m.ID, &m.ActorID, &m.NoteID, &m.ContentType, &m.ETag, &m.AltText, &m.Data, &m.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// BindMediaToNote verifies that every mediaID is owned by actorID, binds them to noteID,
+// and returns the ordered NoteAttachment metadata slice (preserving caller order).
+func (s *Store) BindMediaToNote(ctx context.Context, actorID, noteID, baseURL string, mediaIDs []string) ([]NoteAttachment, error) {
+	if len(mediaIDs) == 0 {
+		return nil, nil
+	}
+	if len(mediaIDs) > 4 {
+		return nil, fmt.Errorf("at most 4 media attachments allowed per note")
+	}
+	out := make([]NoteAttachment, 0, len(mediaIDs))
+	seen := map[string]bool{}
+	for _, mid := range mediaIDs {
+		mid = strings.TrimSpace(mid)
+		if mid == "" || seen[mid] {
+			continue
+		}
+		seen[mid] = true
+		var ownerID, ct, alt string
+		err := s.db.QueryRowContext(ctx, s.rebind(
+			`SELECT actor_id, content_type, alt_text FROM media_attachments WHERE id = ?`), mid).Scan(&ownerID, &ct, &alt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("media %q not found", mid)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if ownerID != actorID {
+			return nil, fmt.Errorf("media %q is not owned by actor", mid)
+		}
+		if noteID != "" {
+			_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE media_attachments SET note_id = ? WHERE id = ? AND actor_id = ?`), noteID, mid, actorID)
+		}
+		out = append(out, NoteAttachment{
+			ID:        mid,
+			URL:       fmt.Sprintf("%s/media/attachments/%s", strings.TrimRight(baseURL, "/"), mid),
+			MediaType: ct,
+			AltText:   alt,
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) UpdateNoteAttachments(ctx context.Context, noteID string, attachments []NoteAttachment) error {
+	b, _ := json.Marshal(attachments)
+	if len(attachments) == 0 {
+		b = []byte("[]")
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`UPDATE notes SET attachments_json = ? WHERE id = ?`), string(b), noteID)
+	return err
 }
 
 // --- Draft Notes ---

@@ -61,7 +61,10 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 					"id": "https://mastodon.social/users/scout_bot/statuses/1",
 					"type": "Note",
 					"content": "<p>Hello world from Mastodon!</p>",
-					"published": "2026-12-01T10:00:00Z"
+					"published": "2026-12-01T10:00:00Z",
+					"attachment": [
+						{"type": "Document", "mediaType": "image/png", "url": "media_attachments/post1.png", "name": "Migrated screenshot"}
+					]
 				}
 			},
 			{
@@ -110,6 +113,7 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 	writeEntry("actor.json", []byte(actorJSON))
 	writeEntry("outbox.json", []byte(outboxJSON))
 	writeEntry("avatar.png", pngBytes)
+	writeEntry("media_attachments/post1.png", pngBytes)
 	writeEntry("following_accounts.csv", []byte(followingCSV))
 	_ = zw.Close()
 	_ = zf.Close()
@@ -124,8 +128,8 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 	if !rep.CreatedNewActor || rep.Handle != "scout_bot" || !rep.AvatarImported {
 		t.Fatalf("unexpected report: %+v", rep)
 	}
-	if rep.NotesImported != 2 || rep.NotesSkipped != 2 {
-		t.Fatalf("expected 2 imported and 2 skipped (DM + Announce), got %+v", rep)
+	if rep.NotesImported != 2 || rep.NotesSkipped != 2 || rep.AttachmentsImported != 1 {
+		t.Fatalf("expected 2 imported, 2 skipped, 1 attachment, got %+v", rep)
 	}
 	if len(rep.FollowingHandles) != 2 || rep.FollowingHandles[0] != "@alice@mastodon.social" {
 		t.Fatalf("unexpected following handles: %+v", rep.FollowingHandles)

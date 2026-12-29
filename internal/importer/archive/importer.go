@@ -41,6 +41,7 @@ import (
 const (
 	maxJSONBytes   = 64 << 20 // 64 MiB max for outbox.json
 	maxAvatarBytes = 2 << 20  // 2 MiB max for avatar image
+	maxMediaBytes  = 5 << 20  // 5 MiB max per post image attachment
 	publicColl     = "https://www.w3.org/ns/activitystreams#Public"
 )
 
@@ -69,9 +70,10 @@ type Report struct {
 	CreatedNewActor  bool     `json:"created_new_actor"`
 	OldActorURI      string   `json:"old_actor_uri,omitempty"`
 	AlsoKnownAs      []string `json:"also_known_as,omitempty"`
-	AvatarImported   bool     `json:"avatar_imported"`
-	NotesImported    int      `json:"notes_imported"`
-	NotesSkipped     int      `json:"notes_skipped"`
+	AvatarImported      bool     `json:"avatar_imported"`
+	NotesImported       int      `json:"notes_imported"`
+	AttachmentsImported int      `json:"attachments_imported"`
+	NotesSkipped        int      `json:"notes_skipped"`
 	FollowingHandles []string `json:"following_handles,omitempty"`
 	MoveHint         string   `json:"move_hint,omitempty"`
 }
@@ -284,6 +286,7 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 				summaryCW, _ := noteObj["summary"].(string)
 				inReplyTo, _ := noteObj["inReplyTo"].(string)
 				mentions := extractMentions(contentText)
+				atts := importArchiveAttachments(ctx, dst, cfg, ar, actor.ID, noteID, noteObj["attachment"])
 				if err := dst.CreateNote(ctx, &store.Note{
 					ID:                noteID,
 					URI:               noteURI,
@@ -296,6 +299,7 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					ContentText:       contentText,
 					SummaryCW:         strings.TrimSpace(summaryCW),
 					Mentions:          mentions,
+					Attachments:       atts,
 					SenderIsBot:       actor.Kind == "agent",
 					TrustTier:         "local",
 					SignatureVerified: true,
@@ -305,6 +309,7 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					continue
 				}
 				rep.NotesImported++
+				rep.AttachmentsImported += len(atts)
 			}
 		}
 	}
@@ -319,6 +324,63 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 		)
 	}
 	return rep, nil
+}
+
+func importArchiveAttachments(ctx context.Context, dst *store.Store, cfg *config.Config, ar archiveReader, actorID, noteID string, raw any) []store.NoteAttachment {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	var out []store.NoteAttachment
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		u, _ := m["url"].(string)
+		u = strings.TrimSpace(strings.TrimPrefix(u, "/"))
+		if u == "" || strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			continue
+		}
+		data, err := ar.ReadFile(u, maxMediaBytes+1)
+		if err != nil || len(data) == 0 || len(data) > maxMediaBytes {
+			continue
+		}
+		ct := http.DetectContentType(data)
+		switch ct {
+		case "image/png", "image/jpeg", "image/webp", "image/gif":
+		default:
+			continue
+		}
+		alt, _ := m["name"].(string)
+		if alt == "" {
+			alt, _ = m["summary"].(string)
+		}
+		sum := sha256.Sum256(data)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		mid := uuid.NewString()
+		if err := dst.CreateMediaAttachment(ctx, &store.MediaAttachment{
+			ID:          mid,
+			ActorID:     actorID,
+			NoteID:      noteID,
+			ContentType: ct,
+			ETag:        etag,
+			AltText:     strings.TrimSpace(alt),
+			Data:        data,
+		}); err != nil {
+			continue
+		}
+		out = append(out, store.NoteAttachment{
+			ID:        mid,
+			URL:       fmt.Sprintf("%s/media/attachments/%s", cfg.BaseURL(), mid),
+			MediaType: ct,
+			AltText:   strings.TrimSpace(alt),
+		})
+		if len(out) == 4 {
+			break
+		}
+	}
+	return out
 }
 
 func unwrapNoteObject(item map[string]any) map[string]any {

@@ -50,6 +50,7 @@ type Report struct {
 	HumansImported       int      `json:"humans_imported"`
 	AvatarsImported      int      `json:"avatars_imported"`
 	NotesImported        int      `json:"notes_imported"`
+	AttachmentsImported  int      `json:"attachments_imported"`
 	RetiredImported      int      `json:"retired_handles_imported"`
 	RemoteActorsImported int      `json:"remote_actors_imported"`
 	FollowsImported      int      `json:"follows_imported"`
@@ -291,6 +292,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	}
 
 	// 4. Local non-reblog statuses (preserving /users/{handle}/statuses/{id} permalinks)
+	importedStatusActor := map[string]string{}
 	sRows, err := src.QueryContext(ctx, `
 		SELECT CAST(id AS TEXT), CAST(account_id AS TEXT), COALESCE(uri, ''),
 		       COALESCE(text, ''), COALESCE(spoiler_text, ''), visibility, created_at
@@ -331,10 +333,40 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				SignatureVerified: true,
 				CreatedAt:         createdAt.UTC(),
 			}); err == nil {
+				importedStatusActor[stID] = localID
 				rep.NotesImported++
 			}
 		}
 		sRows.Close()
+	}
+
+	// 5. Optional: import Mastodon image media_attachments when --storage-dir is set.
+	if opts.StorageDir != "" && len(importedStatusActor) > 0 {
+		mRows, err := src.QueryContext(ctx, `
+			SELECT CAST(id AS TEXT), CAST(status_id AS TEXT), COALESCE(file_file_name, ''), COALESCE(description, '')
+			FROM media_attachments
+			WHERE status_id IS NOT NULL AND COALESCE(file_file_name, '') != ''`)
+		if err == nil {
+			byNote := map[string][]store.NoteAttachment{}
+			for mRows.Next() {
+				var mID, stID, fileName, desc string
+				if err := mRows.Scan(&mID, &stID, &fileName, &desc); err != nil {
+					continue
+				}
+				actorID, ok := importedStatusActor[stID]
+				if !ok || len(byNote[stID]) >= 4 {
+					continue
+				}
+				if att, ok := importMastodonMediaFile(ctx, dst, cfg, opts.StorageDir, mID, fileName, actorID, stID, desc); ok {
+					byNote[stID] = append(byNote[stID], att)
+					rep.AttachmentsImported++
+				}
+			}
+			mRows.Close()
+			for stID, atts := range byNote {
+				_ = dst.UpdateNoteAttachments(ctx, stID, atts)
+			}
+		}
 	}
 
 	return rep, nil
@@ -411,6 +443,53 @@ func importMastodonAvatar(ctx context.Context, dst *store.Store, actor *store.Ac
 		}
 	}
 	return false
+}
+
+func importMastodonMediaFile(ctx context.Context, dst *store.Store, cfg *config.Config, storageDir, mediaID, fileName, actorID, noteID, desc string) (store.NoteAttachment, bool) {
+	if strings.Contains(fileName, "..") || strings.Contains(fileName, "/") {
+		return store.NoteAttachment{}, false
+	}
+	padded := mediaID
+	for len(padded) < 9 {
+		padded = "0" + padded
+	}
+	candidates := []string{
+		filepath.Join(storageDir, "media_attachments", "files", padded[:3], padded[3:6], padded[6:9], "original", fileName),
+		filepath.Join(storageDir, "media_attachments", "files", mediaID, "original", fileName),
+		filepath.Join(storageDir, fileName),
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 || len(data) > 5<<20 {
+			continue
+		}
+		ct := http.DetectContentType(data)
+		switch ct {
+		case "image/png", "image/jpeg", "image/webp", "image/gif":
+		default:
+			continue
+		}
+		sum := sha256.Sum256(data)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		mid := uuid.NewString()
+		if err := dst.CreateMediaAttachment(ctx, &store.MediaAttachment{
+			ID:          mid,
+			ActorID:     actorID,
+			NoteID:      noteID,
+			ContentType: ct,
+			ETag:        etag,
+			AltText:     strings.TrimSpace(desc),
+			Data:        data,
+		}); err == nil {
+			return store.NoteAttachment{
+				ID:        mid,
+				URL:       fmt.Sprintf("%s/media/attachments/%s", cfg.BaseURL(), mid),
+				MediaType: ct,
+				AltText:   strings.TrimSpace(desc),
+			}, true
+		}
+	}
+	return store.NoteAttachment{}, false
 }
 
 func parsePGArray(raw string) []string {

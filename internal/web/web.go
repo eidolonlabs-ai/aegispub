@@ -401,6 +401,9 @@ const baseHTML = `{{define "head"}}<!doctype html>
   .note:first-child { border-top:none; padding-top:4px; }
   .note:last-child { padding-bottom:2px; }
   .note-body { margin:0; overflow-wrap:anywhere; word-break:break-word; white-space:pre-line; font-size:15px; }
+  .media-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin:10px 0; }
+  .media-grid a { display:block; border-radius:10px; overflow:hidden; border:1px solid var(--border); background:var(--surface-2); }
+  .media-grid img { display:block; width:100%; max-height:420px; object-fit:cover; }
   .dir-row { display:flex; gap:12px; align-items:flex-start; }
   .dir-info { min-width:0; flex:1; }
   .meta { font-size:13px; color:var(--muted); margin-top:8px; }
@@ -550,9 +553,10 @@ const profileHTML = `{{template "head" .}}
     {{range .Notes}}
       <article class="note">
         {{if .SummaryCW}}
-          <details><summary style="cursor:pointer; font-weight:600;">CW: {{.SummaryCW}}</summary><p class="note-body" style="margin-top:8px;">{{linkify .ContentText}}</p></details>
+          <details><summary style="cursor:pointer; font-weight:600;">CW: {{.SummaryCW}}</summary><p class="note-body" style="margin-top:8px;">{{linkify .ContentText}}</p>{{if .Attachments}}<div class="media-grid">{{range .Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}</details>
         {{else}}
           <p class="note-body">{{linkify .ContentText}}</p>
+          {{if .Attachments}}<div class="media-grid">{{range .Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}
         {{end}}
         <div class="meta">
           <a href="{{.URI}}">{{.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a>
@@ -585,6 +589,7 @@ const noteHTML = `{{template "head" .}}
   </div>
   {{if .Note.SummaryCW}}<div class="badge" style="margin-bottom:8px;">CW: {{.Note.SummaryCW}}</div>{{end}}
   <p class="note-body" style="font-size:16px; margin-bottom:12px;">{{linkify .Note.ContentText}}</p>
+  {{if .Note.Attachments}}<div class="media-grid">{{range .Note.Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}
   <div class="meta">
     {{.Note.CreatedAt.Format "Jan 2, 2006 · 15:04:05 UTC"}} · Visibility: {{.Note.Visibility}}
     {{if .Note.InReplyToURI}} · <a href="{{.Note.InReplyToURI}}">In reply to</a>{{end}}

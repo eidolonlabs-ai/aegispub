@@ -143,28 +143,49 @@ type Follow struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+// NoteAttachment is lightweight metadata for an image attached to a Note (local or remote).
+type NoteAttachment struct {
+	ID        string `json:"id,omitempty"`
+	URL       string `json:"url"`
+	MediaType string `json:"media_type"`
+	AltText   string `json:"alt_text,omitempty"`
+}
+
+// MediaAttachment holds a stored local image binary owned by a local actor.
+type MediaAttachment struct {
+	ID          string    `json:"id"`
+	ActorID     string    `json:"actor_id"`
+	NoteID      string    `json:"note_id,omitempty"`
+	ContentType string    `json:"content_type"`
+	ETag        string    `json:"etag"`
+	AltText     string    `json:"alt_text,omitempty"`
+	Data        []byte    `json:"-"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 // Note represents a local, outbound, or inbound ActivityPub Note.
 type Note struct {
-	ID                string    `json:"id"`
-	URI               string    `json:"uri"`
-	ActorURI          string    `json:"actor_uri"`
-	ActorHandle       string    `json:"actor_handle,omitempty"`
-	ActorDisplayName  string    `json:"actor_display_name,omitempty"`
-	LocalActorID      string    `json:"local_actor_id,omitempty"`
-	RecipientActorID  string    `json:"recipient_actor_id,omitempty"`
-	Direction         string    `json:"direction"`  // inbound | outbound | local
-	Visibility        string    `json:"visibility"` // public | unlisted | followers | direct
-	InReplyToURI      string    `json:"in_reply_to_uri,omitempty"`
-	ContentHTML       string    `json:"content_html"`
-	ContentText       string    `json:"content_text"`
-	SummaryCW         string    `json:"summary_cw,omitempty"`
-	Mentions          []string  `json:"mentions,omitempty"`
-	BotHopCount       int       `json:"bot_hop_count"`
-	SenderIsBot       bool      `json:"sender_is_bot"`
-	TrustTier         string    `json:"trust_tier"` // stranger | follower | mutual | trusted_peer | local
-	SignatureVerified bool      `json:"signature_verified"`
-	RawActivityJSON   string    `json:"-"`
-	CreatedAt         time.Time `json:"created_at"`
+	ID                string           `json:"id"`
+	URI               string           `json:"uri"`
+	ActorURI          string           `json:"actor_uri"`
+	ActorHandle       string           `json:"actor_handle,omitempty"`
+	ActorDisplayName  string           `json:"actor_display_name,omitempty"`
+	LocalActorID      string           `json:"local_actor_id,omitempty"`
+	RecipientActorID  string           `json:"recipient_actor_id,omitempty"`
+	Direction         string           `json:"direction"`  // inbound | outbound | local
+	Visibility        string           `json:"visibility"` // public | unlisted | followers | direct
+	InReplyToURI      string           `json:"in_reply_to_uri,omitempty"`
+	ContentHTML       string           `json:"content_html"`
+	ContentText       string           `json:"content_text"`
+	SummaryCW         string           `json:"summary_cw,omitempty"`
+	Mentions          []string         `json:"mentions,omitempty"`
+	Attachments       []NoteAttachment `json:"attachments,omitempty"`
+	BotHopCount       int              `json:"bot_hop_count"`
+	SenderIsBot       bool             `json:"sender_is_bot"`
+	TrustTier         string           `json:"trust_tier"` // stranger | follower | mutual | trusted_peer | local
+	SignatureVerified bool             `json:"signature_verified"`
+	RawActivityJSON   string           `json:"-"`
+	CreatedAt         time.Time        `json:"created_at"`
 }
 
 // DraftNote is a pending outbound note awaiting Human Sponsor approval (supervised autonomy).
