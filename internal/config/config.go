@@ -39,6 +39,7 @@ type Config struct {
 	Theme               string // warm | slate | forest | high-contrast
 	ThemeMode           string // auto | light | dark
 	ThemeAccent         string // optional #RRGGBB override
+	SponsorUIEnabled    bool   // serves optional /console Sponsor Dashboard UI
 
 	RegistrationMode       string // closed | oidc_only | invite | open
 	DefaultMaxAgents       int
@@ -109,6 +110,7 @@ func LoadFromEnv() (*Config, error) {
 		Theme:                  strings.ToLower(envOr("AEGIS_THEME", "warm")),
 		ThemeMode:              strings.ToLower(envOr("AEGIS_THEME_MODE", "auto")),
 		ThemeAccent:            strings.TrimSpace(os.Getenv("AEGIS_THEME_ACCENT")),
+		SponsorUIEnabled:       envBool("AEGIS_SPONSOR_UI_ENABLED", false),
 		RegistrationMode:       strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
 		DefaultMaxAgents:       envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
 		AuthorizedFetch:        envBool("AEGIS_AUTHORIZED_FETCH", false),

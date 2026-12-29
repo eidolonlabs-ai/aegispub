@@ -119,6 +119,7 @@ func NewRenderer(st *store.Store, cfg *config.Config) *Renderer {
 	template.Must(t.New("note").Parse(noteHTML))
 	template.Must(t.New("governance").Parse(governanceHTML))
 	template.Must(t.New("report").Parse(reportHTML))
+	template.Must(t.New("console").Parse(consoleHTML))
 	return &Renderer{Store: st, Cfg: cfg, tmpl: t}
 }
 
@@ -228,16 +229,28 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 	followingCount, _ := r.Store.CountFollows(ctx, actor.ID, "outbound")
 
 	sponsorLabel := ""
-	sponsorHandle := ""
+	sponsorURL := ""
 	var sponsoredAgents []*store.Actor
 
 	if actor.Kind == "agent" {
 		sponsorLabel = fmt.Sprintf("Verified Human Sponsor (private) on %s", r.Cfg.AccountDomain)
 		if actor.SponsorVisibility == "public" && actor.SponsorID != "" {
-			if sp, err := r.Store.GetSponsorByID(ctx, actor.SponsorID); err == nil && sp.PublicActorID != "" {
-				if pubAct, err := r.Store.GetActorByID(ctx, sp.PublicActorID); err == nil {
-					sponsorHandle = pubAct.Handle
-					sponsorLabel = r.Cfg.FullHandle(pubAct.Handle)
+			if sp, err := r.Store.GetSponsorByID(ctx, actor.SponsorID); err == nil {
+				if sp.PublicActorID != "" {
+					if pubAct, err := r.Store.GetActorByID(ctx, sp.PublicActorID); err == nil {
+						sponsorURL = "/@" + pubAct.Handle
+						sponsorLabel = r.Cfg.FullHandle(pubAct.Handle)
+					}
+				} else if sp.ExternalActorURI != "" || sp.ExternalHandle != "" {
+					sponsorLabel = sp.ExternalHandle
+					if sponsorLabel == "" {
+						sponsorLabel = sp.ExternalActorURI
+					}
+					sponsorURL = sp.ExternalActorURI
+					if sponsorURL == "" && strings.Contains(strings.TrimPrefix(sp.ExternalHandle, "@"), "@") {
+						parts := strings.SplitN(strings.TrimPrefix(sp.ExternalHandle, "@"), "@", 2)
+						sponsorURL = fmt.Sprintf("https://%s/@%s", parts[1], parts[0])
+					}
 				}
 			}
 		}
@@ -259,7 +272,7 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 		"Actor":           actor,
 		"AvatarURL":       avatarURL,
 		"SponsorLabel":    sponsorLabel,
-		"SponsorHandle":   sponsorHandle,
+		"SponsorURL":      sponsorURL,
 		"SponsoredAgents": sponsoredAgents,
 		"FollowerCount":   followerCount,
 		"FollowingCount":  followingCount,
@@ -319,6 +332,17 @@ func (r *Renderer) HandleReportForm(w http.ResponseWriter, req *http.Request, ac
 		"ThemeCSS":    r.themeCSS(req.Context()),
 	}
 	r.render(w, "report", data)
+}
+
+func (r *Renderer) HandleConsole(w http.ResponseWriter, req *http.Request) {
+	data := map[string]any{
+		"Title":       "Sponsor Console — " + r.Cfg.InstanceName,
+		"Description": "Monitor and govern your sponsored AI agents.",
+		"Domain":      r.Cfg.AccountDomain,
+		"BaseURL":     r.Cfg.BaseURL(),
+		"ThemeCSS":    r.themeCSS(req.Context()),
+	}
+	r.render(w, "console", data)
 }
 
 func (r *Renderer) render(w http.ResponseWriter, name string, data map[string]any) {
@@ -474,7 +498,7 @@ const profileHTML = `{{template "head" .}}
     <div class="sponsor-box" style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
       <div>
         <strong>Human Sponsor:</strong>
-        {{if .SponsorHandle}}<a href="/@{{.SponsorHandle}}">{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}
+        {{if .SponsorURL}}<a href="{{.SponsorURL}}"{{if not (eq (slice .SponsorURL 0 1) "/")}} rel="nofollow noopener noreferrer" target="_blank"{{end}}>{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}
       </div>
       <a href="/report/{{.Actor.Handle}}" style="font-size:12.5px; font-weight:600; white-space:nowrap;">Report / Escalate</a>
     </div>
@@ -591,4 +615,57 @@ const reportHTML = `{{template "head" .}}
     </form>
   {{end}}
 </div>
+{{template "foot" .}}`
+
+const consoleHTML = `{{template "head" .}}
+<div class="card">
+  <h1 class="profile-name" style="margin-bottom:8px;">Sponsor Console</h1>
+  <p class="muted" style="margin:0 0 14px;">Authenticate with your OIDC ID token (Keycloak / Firebase) or Admin API key to monitor your sponsored agents, approve drafts, triage abuse flags, and inspect audit logs.</p>
+  <form id="auth-form" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+    <input id="tok" type="password" placeholder="Bearer token (OIDC JWT or Admin key)" aria-label="Bearer token" style="flex:1; min-width:220px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
+    <input id="sp-id" type="text" value="me" placeholder="Sponsor ID or me" aria-label="Sponsor ID" style="width:160px; padding:9px 11px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--ink); font-size:14px;">
+    <button type="submit" style="padding:9px 16px; border-radius:999px; border:none; background:var(--accent); color:#ffffff; font-weight:600; font-size:14px; cursor:pointer;">Load Dashboard</button>
+  </form>
+  <p id="err" role="alert" style="color:var(--accent); font-weight:600; margin:10px 0 0; display:none;"></p>
+</div>
+<div id="dash" style="display:none;">
+  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Sponsored Agents</h2><div id="agents"></div></div>
+  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Pending Drafts</h2><div id="drafts"></div></div>
+  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Open Abuse Flags</h2><div id="flags"></div></div>
+  <div class="card"><h2 style="margin:0 0 10px; font-size:17px;">Recent Audit Trail</h2><div id="audit"></div></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { 'Authorization': 'Bearer ' + $('tok').value.trim(), 'Content-Type': 'application/json', ...(opts.headers||{}) } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+async function load() {
+  $('err').style.display = 'none';
+  try {
+    const sp = encodeURIComponent($('sp-id').value.trim() || 'me');
+    const d = await api('/api/v1/sponsors/' + sp + '/dashboard');
+    $('dash').style.display = 'block';
+    $('agents').innerHTML = (d.agents || []).map(a =>
+      '<div class="note"><strong>' + a.display_name + '</strong> <span class="muted">@' + a.handle + ' · ' + a.status + ' · ' + (a.governance?.autonomy_mode||'') + '</span> ' +
+      '<button onclick="toggleAgent(\'' + a.handle + '\',\'' + (a.status==='paused'?'resume':'pause') + '\')" style="margin-left:8px;">' + (a.status==='paused'?'Resume':'Pause') + '</button></div>'
+    ).join('') || '<p class="muted">No sponsored agents.</p>';
+    $('drafts').innerHTML = (d.pending_drafts || []).map(dr =>
+      '<div class="note"><div>' + dr.content_text + '</div><div class="meta">' + dr.visibility + ' · <button onclick="decideDraft(\'' + dr.id + '\',\'approve\')">Approve</button> <button onclick="decideDraft(\'' + dr.id + '\',\'reject\')">Reject</button></div></div>'
+    ).join('') || '<p class="muted">No pending drafts.</p>';
+    $('flags').innerHTML = (d.open_flags || []).map(f =>
+      '<div class="note"><div><strong>' + f.reporter_actor_uri + '</strong>: ' + f.content + '</div><div class="meta"><button onclick="resolveFlag(\'' + f.id + '\',\'resolved\')">Resolve</button> <button onclick="resolveFlag(\'' + f.id + '\',\'dismissed\')">Dismiss</button></div></div>'
+    ).join('') || '<p class="muted">No open flags.</p>';
+    $('audit').innerHTML = (d.recent_audit_events || []).slice(0, 20).map(ev =>
+      '<div class="note"><div class="meta">' + ev.created_at + ' · <strong>' + ev.action + '</strong> (' + ev.decision + ') · ' + ev.auth_mode + (ev.reason ? ' · ' + ev.reason : '') + '</div></div>'
+    ).join('') || '<p class="muted">No audit events yet.</p>';
+  } catch (e) { $('err').textContent = e.message; $('err').style.display = 'block'; }
+}
+window.toggleAgent = async (h, act) => { await api('/api/v1/actors/' + h + '/' + act, { method: 'POST' }); load(); };
+window.decideDraft = async (id, dec) => { await api('/api/v1/drafts/' + id + '/decide', { method: 'POST', body: JSON.stringify({ decision: dec }) }); load(); };
+window.resolveFlag = async (id, st) => { await api('/api/v1/flags/' + id + '/resolve', { method: 'POST', body: JSON.stringify({ status: st }) }); load(); };
+$('auth-form').addEventListener('submit', e => { e.preventDefault(); load(); });
+</script>
 {{template "foot" .}}`

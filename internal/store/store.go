@@ -210,10 +210,10 @@ func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
 	if sp.ExternalRef != "" {
 		extRef = sp.ExternalRef
 	}
-	q := s.rebind(`INSERT INTO sponsors (id, external_ref, display_name, email, public_actor_id, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	q := s.rebind(`INSERT INTO sponsors (id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.db.ExecContext(ctx, q,
-		sp.ID, extRef, sp.DisplayName, sp.Email, sp.PublicActorID,
+		sp.ID, extRef, sp.DisplayName, sp.Email, sp.PublicActorID, sp.ExternalHandle, sp.ExternalActorURI,
 		sp.Status, sp.MaxAgents, sp.WebhookURL, sp.WebhookSecretEnc, sp.CreatedAt, sp.UpdatedAt,
 	)
 	return mapDBErr(err)
@@ -221,14 +221,29 @@ func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
 
 func (s *Store) GetSponsorByID(ctx context.Context, id string) (*Sponsor, error) {
 	return s.scanSponsor(s.db.QueryRowContext(ctx, s.rebind(
-		`SELECT id, external_ref, display_name, email, public_actor_id, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
+		`SELECT id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
 		 FROM sponsors WHERE id = ?`), id))
 }
 
 func (s *Store) GetSponsorByExternalRef(ctx context.Context, ref string) (*Sponsor, error) {
 	return s.scanSponsor(s.db.QueryRowContext(ctx, s.rebind(
-		`SELECT id, external_ref, display_name, email, public_actor_id, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
+		`SELECT id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
 		 FROM sponsors WHERE external_ref = ?`), ref))
+}
+
+func (s *Store) UpdateSponsorProfile(ctx context.Context, sp *Sponsor) error {
+	sp.UpdatedAt = time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE sponsors SET display_name = ?, email = ?, external_handle = ?, external_actor_uri = ?, webhook_url = ?, updated_at = ? WHERE id = ?`),
+		sp.DisplayName, sp.Email, sp.ExternalHandle, sp.ExternalActorURI, sp.WebhookURL, sp.UpdatedAt, sp.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) UpdateSponsorStatus(ctx context.Context, sponsorID, status string) error {
@@ -264,7 +279,7 @@ func (s *Store) scanSponsor(row *sql.Row) (*Sponsor, error) {
 	var sp Sponsor
 	var extRef sql.NullString
 	err := row.Scan(
-		&sp.ID, &extRef, &sp.DisplayName, &sp.Email, &sp.PublicActorID,
+		&sp.ID, &extRef, &sp.DisplayName, &sp.Email, &sp.PublicActorID, &sp.ExternalHandle, &sp.ExternalActorURI,
 		&sp.Status, &sp.MaxAgents, &sp.WebhookURL, &sp.WebhookSecretEnc, &sp.CreatedAt, &sp.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1143,6 +1158,65 @@ func (s *Store) CreateAbuseFlag(ctx context.Context, f *AbuseFlag) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(activity_uri) DO NOTHING`)
 	_, err := s.db.ExecContext(ctx, q, f.ID, f.ActivityURI, f.ReporterActorURI, f.TargetActorID, f.TargetNoteURI, f.Content, f.Status, f.CreatedAt)
 	return err
+}
+
+func (s *Store) GetAbuseFlag(ctx context.Context, id string) (*AbuseFlag, error) {
+	var f AbuseFlag
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT id, activity_uri, reporter_actor_uri, target_actor_id, target_note_uri, content, status, created_at
+		 FROM abuse_flags WHERE id = ?`), id).Scan(
+		&f.ID, &f.ActivityURI, &f.ReporterActorURI, &f.TargetActorID, &f.TargetNoteURI, &f.Content, &f.Status, &f.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &f, err
+}
+
+func (s *Store) ListAbuseFlagsForSponsor(ctx context.Context, sponsorID, status string, limit int) ([]*AbuseFlag, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := `SELECT f.id, f.activity_uri, f.reporter_actor_uri, f.target_actor_id, f.target_note_uri, f.content, f.status, f.created_at
+		  FROM abuse_flags f
+		  LEFT JOIN actors a ON a.id = f.target_actor_id
+		  WHERE 1=1`
+	var args []any
+	if sponsorID != "" {
+		q += " AND a.sponsor_id = ?"
+		args = append(args, sponsorID)
+	}
+	if status != "" {
+		q += " AND f.status = ?"
+		args = append(args, status)
+	}
+	q += " ORDER BY f.created_at DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*AbuseFlag
+	for rows.Next() {
+		var f AbuseFlag
+		if err := rows.Scan(&f.ID, &f.ActivityURI, &f.ReporterActorURI, &f.TargetActorID, &f.TargetNoteURI, &f.Content, &f.Status, &f.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateAbuseFlagStatus(ctx context.Context, id, status string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE abuse_flags SET status = ? WHERE id = ?`), status, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) WriteAuditEvent(ctx context.Context, ev *AuditEvent) error {

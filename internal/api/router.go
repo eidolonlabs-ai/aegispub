@@ -74,6 +74,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /governance", s.Web.HandleGovernance)
 	mux.HandleFunc("GET /report/{handle}", s.handleReportFormGet)
 	mux.HandleFunc("POST /report/{handle}", s.handleReportFormPost)
+	if s.Cfg.SponsorUIEnabled {
+		mux.HandleFunc("GET /console", s.Web.HandleConsole)
+	}
 	mux.HandleFunc("GET /{atHandle}", s.handleAtProfile)
 
 	// --- ActivityPub Endpoints ---
@@ -106,9 +109,13 @@ func (s *Server) Handler() http.Handler {
 	// --- Management & Governance REST API (/api/v1) ---
 	mux.HandleFunc("POST /api/v1/sponsors", s.handleCreateSponsor)
 	mux.HandleFunc("GET /api/v1/sponsors/{id}", s.handleGetSponsor)
+	mux.HandleFunc("PATCH /api/v1/sponsors/{id}", s.handleUpdateSponsor)
+	mux.HandleFunc("GET /api/v1/sponsors/{id}/dashboard", s.handleSponsorDashboard)
+	mux.HandleFunc("GET /api/v1/sponsors/{id}/flags", s.handleSponsorFlags)
 	mux.HandleFunc("POST /api/v1/sponsors/{id}/suspend", s.handleSuspendSponsor)
 	mux.HandleFunc("POST /api/v1/sponsors/{id}/restore", s.handleRestoreSponsor)
 	mux.HandleFunc("GET /api/v1/sponsors/{id}/audit-events", s.handleSponsorAuditEvents)
+	mux.HandleFunc("POST /api/v1/flags/{id}/resolve", s.handleResolveFlag)
 
 	mux.HandleFunc("POST /api/v1/actors", s.handleProvisionActor)
 	mux.HandleFunc("GET /api/v1/actors/{handle}", s.handleGetActorAPI)
@@ -657,13 +664,15 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ExternalRef   string `json:"external_ref"`
-		DisplayName   string `json:"display_name"`
-		Email         string `json:"email"`
-		MaxAgents     int    `json:"max_agents"`
-		WebhookURL    string `json:"webhook_url"`
-		WebhookSecret string `json:"webhook_secret"`
-		Upsert        bool   `json:"upsert"`
+		ExternalRef      string `json:"external_ref"`
+		DisplayName      string `json:"display_name"`
+		Email            string `json:"email"`
+		ExternalHandle   string `json:"external_handle"`
+		ExternalActorURI string `json:"external_actor_uri"`
+		MaxAgents        int    `json:"max_agents"`
+		WebhookURL       string `json:"webhook_url"`
+		WebhookSecret    string `json:"webhook_secret"`
+		Upsert           bool   `json:"upsert"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -698,6 +707,8 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		ExternalRef:      strings.TrimSpace(req.ExternalRef),
 		DisplayName:      strings.TrimSpace(req.DisplayName),
 		Email:            strings.TrimSpace(req.Email),
+		ExternalHandle:   strings.TrimSpace(req.ExternalHandle),
+		ExternalActorURI: strings.TrimSpace(req.ExternalActorURI),
 		Status:           "active",
 		MaxAgents:        req.MaxAgents,
 		WebhookURL:       strings.TrimSpace(req.WebhookURL),
@@ -732,6 +743,151 @@ func (s *Server) handleGetSponsor(w http.ResponseWriter, r *http.Request) {
 	}
 	agents, _ := s.Store.ListSponsoredAgents(r.Context(), sp.ID, false)
 	writeJSON(w, http.StatusOK, map[string]any{"sponsor": sp, "agents": agents})
+}
+
+func (s *Server) resolveSponsorID(p *auth.Principal, rawID string) (string, bool) {
+	if rawID == "me" {
+		if p.SponsorID == "" {
+			return "", false
+		}
+		return p.SponsorID, true
+	}
+	if !p.IsAdmin && !p.IsSponsorOf(rawID) {
+		return "", false
+	}
+	return rawID, true
+}
+
+func (s *Server) handleUpdateSponsor(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, allowed := s.resolveSponsorID(p, r.PathValue("id"))
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	sp, err := s.Store.GetSponsorByID(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	var req struct {
+		DisplayName      *string `json:"display_name"`
+		Email            *string `json:"email"`
+		ExternalHandle   *string `json:"external_handle"`
+		ExternalActorURI *string `json:"external_actor_uri"`
+		WebhookURL       *string `json:"webhook_url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.DisplayName != nil {
+		sp.DisplayName = strings.TrimSpace(*req.DisplayName)
+	}
+	if req.Email != nil {
+		sp.Email = strings.TrimSpace(*req.Email)
+	}
+	if req.ExternalHandle != nil {
+		sp.ExternalHandle = strings.TrimSpace(*req.ExternalHandle)
+	}
+	if req.ExternalActorURI != nil {
+		sp.ExternalActorURI = strings.TrimSpace(*req.ExternalActorURI)
+	}
+	if req.WebhookURL != nil {
+		sp.WebhookURL = strings.TrimSpace(*req.WebhookURL)
+	}
+	if err := s.Store.UpdateSponsorProfile(r.Context(), sp); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "sponsor.update", "sponsor", sp.ID, "allowed", "", nil)
+	writeJSON(w, http.StatusOK, sp)
+}
+
+func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, allowed := s.resolveSponsorID(p, r.PathValue("id"))
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	sp, err := s.Store.GetSponsorByID(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	agents, _ := s.Store.ListSponsoredAgents(r.Context(), sp.ID, false)
+	drafts, _ := s.Store.ListDraftNotes(r.Context(), sp.ID, "pending_approval")
+	flags, _ := s.Store.ListAbuseFlagsForSponsor(r.Context(), sp.ID, "open", 50)
+	audit, _ := s.Store.ListAuditEvents(r.Context(), sp.ID, "", 50)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sponsor":             sp,
+		"agents":              agents,
+		"pending_drafts":      drafts,
+		"open_flags":          flags,
+		"recent_audit_events": audit,
+	})
+}
+
+func (s *Server) handleSponsorFlags(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	id, allowed := s.resolveSponsorID(p, r.PathValue("id"))
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	status := r.URL.Query().Get("status")
+	flags, err := s.Store.ListAbuseFlagsForSponsor(r.Context(), id, status, 100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"flags": flags})
+}
+
+func (s *Server) handleResolveFlag(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	flag, err := s.Store.GetAbuseFlag(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin {
+		actor, err := s.Store.GetActorByID(r.Context(), flag.TargetActorID)
+		if err != nil || !p.IsSponsorOf(actor.SponsorID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+			return
+		}
+	}
+	var req struct {
+		Status string `json:"status"` // resolved | dismissed
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.Status != "resolved" && req.Status != "dismissed" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "status must be resolved or dismissed"})
+		return
+	}
+	if err := s.Store.UpdateAbuseFlagStatus(r.Context(), flag.ID, req.Status); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "flag."+req.Status, "flag", flag.ID, "allowed", "", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"id": flag.ID, "status": req.Status})
 }
 
 func (s *Server) handleSuspendSponsor(w http.ResponseWriter, r *http.Request) {

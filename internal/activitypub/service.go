@@ -181,10 +181,23 @@ func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) ma
 		sponsorLabel := fmt.Sprintf("Verified Human Sponsor (private) on %s", s.Cfg.AccountDomain)
 		sponsoredByURI := ""
 		if actor.SponsorVisibility == "public" && actor.SponsorID != "" {
-			if sp, err := s.Store.GetSponsorByID(ctx, actor.SponsorID); err == nil && sp.PublicActorID != "" {
-				if pubAct, err := s.Store.GetActorByID(ctx, sp.PublicActorID); err == nil {
-					sponsoredByURI = s.Cfg.ActorURI(pubAct.Handle)
-					sponsorLabel = fmt.Sprintf(`<a href="%s/users/%s">%s</a>`, s.Cfg.BaseURL(), pubAct.Handle, html.EscapeString(s.Cfg.FullHandle(pubAct.Handle)))
+			if sp, err := s.Store.GetSponsorByID(ctx, actor.SponsorID); err == nil {
+				if sp.PublicActorID != "" {
+					if pubAct, err := s.Store.GetActorByID(ctx, sp.PublicActorID); err == nil {
+						sponsoredByURI = s.Cfg.ActorURI(pubAct.Handle)
+						sponsorLabel = fmt.Sprintf(`<a href="%s/@%s">%s</a>`, s.Cfg.BaseURL(), pubAct.Handle, html.EscapeString(s.Cfg.FullHandle(pubAct.Handle)))
+					}
+				} else if sp.ExternalActorURI != "" || sp.ExternalHandle != "" {
+					sponsoredByURI = sp.ExternalActorURI
+					label := sp.ExternalHandle
+					if label == "" {
+						label = sp.ExternalActorURI
+					}
+					if sp.ExternalActorURI != "" {
+						sponsorLabel = fmt.Sprintf(`<a href="%s" rel="nofollow noopener noreferrer">%s</a>`, html.EscapeString(sp.ExternalActorURI), html.EscapeString(label))
+					} else {
+						sponsorLabel = html.EscapeString(label)
+					}
 				}
 			}
 		}

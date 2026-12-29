@@ -56,6 +56,8 @@ type Sponsor struct {
 	DisplayName      string    `json:"display_name"`
 	Email            string    `json:"email,omitempty"`
 	PublicActorID    string    `json:"public_actor_id,omitempty"`
+	ExternalHandle   string    `json:"external_handle,omitempty"`
+	ExternalActorURI string    `json:"external_actor_uri,omitempty"`
 	Status           string    `json:"status"` // active | suspended | revoked
 	MaxAgents        int       `json:"max_agents"`
 	WebhookURL       string    `json:"webhook_url,omitempty"`
