@@ -136,6 +136,79 @@ func TestOIDC_OBO_ClientCreds_And_NativeToken(t *testing.T) {
 	if err != nil || p.Mode != ModeOIDCOBO || p.SponsorID != "sp-1" || p.ActorID != "act-1" {
 		t.Fatalf("OBO auth failed: p=%+v err=%v", p, err)
 	}
+	if len(p.DelegationChain) != 1 || p.DelegationChain[0] != "agent-aria-client" {
+		t.Fatalf("expected 1-hop delegation chain [agent-aria-client], got %v", p.DelegationChain)
+	}
+
+	// 3b. Multi-hop RFC 8693 OBO JWT (Human -> chief_of_staff -> research -> agent-aria-client)
+	multiHopJWT := signJWT(jwt.MapClaims{
+		"sub":   "kc-human-42",
+		"scope": "post",
+		"act": map[string]any{
+			"client_id": "agent-aria-client",
+			"act": map[string]any{
+				"client_id": "agent-research",
+				"act": map[string]any{
+					"sub": "agent-chief-of-staff",
+				},
+			},
+		},
+	})
+	p, err = authn.Authenticate(ctx, "Bearer "+multiHopJWT)
+	if err != nil || p.Mode != ModeOIDCOBO || p.SponsorID != "sp-1" || p.ActorID != "act-1" {
+		t.Fatalf("multi-hop OBO auth failed: p=%+v err=%v", p, err)
+	}
+	wantChain := []string{"agent-chief-of-staff", "agent-research", "agent-aria-client"}
+	if len(p.DelegationChain) != len(wantChain) ||
+		p.DelegationChain[0] != wantChain[0] ||
+		p.DelegationChain[1] != wantChain[1] ||
+		p.DelegationChain[2] != wantChain[2] {
+		t.Fatalf("expected chronological delegation chain %v, got %v", wantChain, p.DelegationChain)
+	}
+
+	// 3c. Malformed nested `act` claim must be rejected
+	badInnerActJWT := signJWT(jwt.MapClaims{
+		"sub": "kc-human-42",
+		"act": map[string]any{
+			"client_id": "agent-aria-client",
+			"act":       "not-an-object",
+		},
+	})
+	if _, err := authn.Authenticate(ctx, "Bearer "+badInnerActJWT); err == nil {
+		t.Fatalf("expected malformed inner act claim to fail")
+	}
+
+	// 3d. Excessively deep `act` nesting (> maxDelegationDepth) must be rejected
+	deepAct := map[string]any{"client_id": "hop-0"}
+	for i := 1; i <= maxDelegationDepth+1; i++ {
+		deepAct = map[string]any{
+			"client_id": "agent-aria-client",
+			"act":       deepAct,
+		}
+	}
+	deepJWT := signJWT(jwt.MapClaims{
+		"sub": "kc-human-42",
+		"act": deepAct,
+	})
+	if _, err := authn.Authenticate(ctx, "Bearer "+deepJWT); err == nil {
+		t.Fatalf("expected overly deep act chain to fail")
+	}
+
+	// 3e. Cross-sponsor OBO hijack must be rejected (Sponsor 2 cannot delegate to Sponsor 1's agent)
+	if err := st.CreateSponsor(ctx, &store.Sponsor{
+		ID: "sp-2", ExternalRef: "kc-human-99", DisplayName: "Other Human", Status: "active", MaxAgents: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crossSponsorJWT := signJWT(jwt.MapClaims{
+		"sub": "kc-human-99",
+		"act": map[string]any{
+			"client_id": "agent-aria-client",
+		},
+	})
+	if _, err := authn.Authenticate(ctx, "Bearer "+crossSponsorJWT); err == nil {
+		t.Fatalf("expected cross-sponsor OBO token to be rejected")
+	}
 
 	// 4. OAuth2 agent client_credentials JWT
 	ccJWT := signJWT(jwt.MapClaims{

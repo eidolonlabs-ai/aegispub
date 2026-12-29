@@ -82,9 +82,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
 		mode := auth.ModeAnonymous
 		actorID := ""
+		sponsorID := ""
+		var delegationChain []string
 		if principal != nil {
 			mode = principal.Mode
 			actorID = principal.ActorID
+			sponsorID = principal.SponsorID
+			delegationChain = principal.DelegationChain
 		}
 		attrs := []attribute.KeyValue{
 			attribute.String("mcp.method", req.Method),
@@ -92,6 +96,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if actorID != "" {
 			attrs = append(attrs, attribute.String("aegis.actor_id", actorID))
+		}
+		if sponsorID != "" {
+			attrs = append(attrs, attribute.String("aegis.sponsor_id", sponsorID))
+		}
+		if len(delegationChain) > 0 {
+			attrs = append(attrs,
+				attribute.StringSlice("aegis.delegation_chain", delegationChain),
+				attribute.Int("aegis.delegation_depth", len(delegationChain)),
+			)
 		}
 		span.SetAttributes(attrs...)
 	}

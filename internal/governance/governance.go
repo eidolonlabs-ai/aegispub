@@ -137,14 +137,37 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 	mode := auth.ModeAnonymous
 	sponsorID := ""
 	actingActorID := ""
+	var delegationChain []string
+	delegationSub := ""
 	if p != nil {
 		mode = p.Mode
 		sponsorID = p.SponsorID
 		actingActorID = p.ActorID
+		delegationChain = p.DelegationChain
+		delegationSub = p.Subject
 	}
 	var diffRaw json.RawMessage
 	if diff != nil {
 		if b, err := json.Marshal(diff); err == nil {
+			diffRaw = b
+		}
+	}
+	if len(delegationChain) > 0 {
+		diffMap := map[string]any{}
+		if len(diffRaw) > 0 {
+			if err := json.Unmarshal(diffRaw, &diffMap); err != nil {
+				diffMap = map[string]any{"detail": json.RawMessage(diffRaw)}
+			}
+		}
+		if _, exists := diffMap["delegation_chain"]; !exists {
+			diffMap["delegation_chain"] = delegationChain
+		}
+		if delegationSub != "" {
+			if _, exists := diffMap["delegation_subject"]; !exists {
+				diffMap["delegation_subject"] = delegationSub
+			}
+		}
+		if b, err := json.Marshal(diffMap); err == nil {
 			diffRaw = b
 		}
 	}
@@ -165,7 +188,7 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 		if e.Telemetry != nil && e.Telemetry.Metrics != nil {
 			e.Telemetry.Metrics.GovernanceDenials.Add(ctx, 1)
 		}
-		slog.WarnContext(ctx, "governance action denied",
+		logArgs := []any{
 			"action", action,
 			"reason", reason,
 			"target_type", targetType,
@@ -173,7 +196,11 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 			"sponsor_id", sponsorID,
 			"auth_mode", string(mode),
 			"request_id", reqID,
-		)
+		}
+		if len(delegationChain) > 0 {
+			logArgs = append(logArgs, "delegation_chain", delegationChain, "delegation_depth", len(delegationChain))
+		}
+		slog.WarnContext(ctx, "governance action denied", logArgs...)
 	}
 	if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
 		attrs := []attribute.KeyValue{
@@ -188,6 +215,12 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 		}
 		if actingActorID != "" {
 			attrs = append(attrs, attribute.String("aegis.acting_actor_id", actingActorID))
+		}
+		if len(delegationChain) > 0 {
+			attrs = append(attrs,
+				attribute.StringSlice("aegis.delegation_chain", delegationChain),
+				attribute.Int("aegis.delegation_depth", len(delegationChain)),
+			)
 		}
 		if reason != "" {
 			attrs = append(attrs, attribute.String("aegis.reason", reason))

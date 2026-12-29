@@ -36,14 +36,57 @@ const (
 
 // Principal is the authenticated identity resolved for an API or MCP request.
 type Principal struct {
-	Mode      string
-	IsAdmin   bool
-	SponsorID string
-	ActorID   string
-	Handle    string
-	Subject   string
-	Issuer    string
-	Scopes    map[string]bool
+	Mode            string
+	IsAdmin         bool
+	SponsorID       string
+	ActorID         string
+	Handle          string
+	Subject         string
+	Issuer          string
+	Scopes          map[string]bool
+	DelegationChain []string // Chronological RFC 8693 `act` hop chain: earliest intermediary -> immediate caller.
+}
+
+// maxDelegationDepth caps nested RFC 8693 `act` claims to guard against malformed or abusive tokens.
+const maxDelegationDepth = 10
+
+// extractDelegationChain unrolls an RFC 8693 `act` claim (including nested `act.act` multi-hop chains)
+// into chronological order [earliest_intermediary, ..., immediate_caller].
+// Per RFC 8693 Section 4.1, the outermost `act` is the most recent acting party and inner `act`
+// objects represent prior actors in the delegation chain.
+func extractDelegationChain(actRaw any, maxDepth int) ([]string, error) {
+	if maxDepth <= 0 {
+		maxDepth = maxDelegationDepth
+	}
+	var reverse []string
+	cur := actRaw
+	for depth := 0; cur != nil; depth++ {
+		if depth >= maxDepth {
+			return nil, errors.New("oidc obo delegation chain exceeds max depth")
+		}
+		actMap, ok := cur.(map[string]any)
+		if !ok {
+			return nil, errors.New("malformed oidc obo act claim")
+		}
+		id, _ := actMap["client_id"].(string)
+		if id == "" {
+			id, _ = actMap["sub"].(string)
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil, errors.New("oidc obo act claim missing client_id and sub")
+		}
+		reverse = append(reverse, id)
+		cur = actMap["act"]
+	}
+	if len(reverse) == 0 {
+		return nil, errors.New("empty oidc obo act claim")
+	}
+	chain := make([]string, len(reverse))
+	for i := range reverse {
+		chain[i] = reverse[len(reverse)-1-i]
+	}
+	return chain, nil
 }
 
 // HasScope checks if the principal has the requested scope (or is admin).
@@ -249,41 +292,42 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		return p, nil
 	}
 
-	// RFC 8693 On-Behalf-Of (OBO): token carries both human sponsor (`sub`) AND acting agent (`act.sub` or `act.client_id`).
+	// RFC 8693 On-Behalf-Of (OBO), including multi-hop nested `act.act` delegation chains:
+	// token carries human sponsor (`sub`) AND outermost acting agent (`act.client_id` or `act.sub`),
+	// with any prior intermediate agents nested under `act.act`.
 	if actRaw, hasAct := claims["act"]; hasAct {
-		if actMap, ok := actRaw.(map[string]any); ok {
-			actSub, _ := actMap["sub"].(string)
-			actClient, _ := actMap["client_id"].(string)
-			if actClient == "" {
-				actClient = actSub
-			}
-			if sub == "" || actClient == "" {
-				return nil, errors.New("oidc obo token missing sub or act identity")
-			}
-			sponsor, err := a.store.GetSponsorByExternalRef(ctx, sub)
-			if err != nil {
-				return nil, errors.New("oidc obo human sponsor not registered")
-			}
-			actor, err := a.store.GetActorByOIDCClientID(ctx, actClient)
-			if err != nil {
-				return nil, errors.New("oidc obo acting agent not registered")
-			}
-			if actor.SponsorID != sponsor.ID {
-				return nil, errors.New("oidc obo acting agent does not belong to sponsor")
-			}
-			if err := a.checkActorActive(ctx, actor); err != nil {
-				return nil, err
-			}
-			return &Principal{
-				Mode:      ModeOIDCOBO,
-				SponsorID: sponsor.ID,
-				ActorID:   actor.ID,
-				Handle:    actor.Handle,
-				Subject:   sub,
-				Issuer:    issNorm,
-				Scopes:    parseScopes(claims, true),
-			}, nil
+		chain, err := extractDelegationChain(actRaw, maxDelegationDepth)
+		if err != nil {
+			return nil, err
 		}
+		actClient := chain[len(chain)-1]
+		if sub == "" {
+			return nil, errors.New("oidc obo token missing sub identity")
+		}
+		sponsor, err := a.store.GetSponsorByExternalRef(ctx, sub)
+		if err != nil {
+			return nil, errors.New("oidc obo human sponsor not registered")
+		}
+		actor, err := a.store.GetActorByOIDCClientID(ctx, actClient)
+		if err != nil {
+			return nil, errors.New("oidc obo acting agent not registered")
+		}
+		if actor.SponsorID != sponsor.ID {
+			return nil, errors.New("oidc obo acting agent does not belong to sponsor")
+		}
+		if err := a.checkActorActive(ctx, actor); err != nil {
+			return nil, err
+		}
+		return &Principal{
+			Mode:            ModeOIDCOBO,
+			SponsorID:       sponsor.ID,
+			ActorID:         actor.ID,
+			Handle:          actor.Handle,
+			Subject:         sub,
+			Issuer:          issNorm,
+			Scopes:          parseScopes(claims, true),
+			DelegationChain: chain,
+		}, nil
 	}
 
 	// OAuth2 Agent Credentials (`client_credentials` / Keycloak service account): matches actors.oidc_client_id.

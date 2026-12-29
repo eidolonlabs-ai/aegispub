@@ -843,6 +843,24 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (*auth.Prin
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return nil, false
 	}
+	if span := trace.SpanFromContext(r.Context()); span != nil && span.IsRecording() {
+		attrs := []attribute.KeyValue{
+			attribute.String("aegis.auth_mode", string(p.Mode)),
+		}
+		if p.SponsorID != "" {
+			attrs = append(attrs, attribute.String("aegis.sponsor_id", p.SponsorID))
+		}
+		if p.ActorID != "" {
+			attrs = append(attrs, attribute.String("aegis.actor_id", p.ActorID))
+		}
+		if len(p.DelegationChain) > 0 {
+			attrs = append(attrs,
+				attribute.StringSlice("aegis.delegation_chain", p.DelegationChain),
+				attribute.Int("aegis.delegation_depth", len(p.DelegationChain)),
+			)
+		}
+		span.SetAttributes(attrs...)
+	}
 	return p, true
 }
 
