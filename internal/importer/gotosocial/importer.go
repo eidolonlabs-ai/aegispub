@@ -54,15 +54,23 @@ type Report struct {
 	Skipped              []string `json:"skipped,omitempty"`
 }
 
-// Import connects to a GoToSocial PostgreSQL database and imports it into AegisPub.
+// Import connects to a GoToSocial PostgreSQL or SQLite database and imports it into AegisPub.
+// Pass a postgres:// / postgresql:// DSN for Postgres, or sqlite:///path/to/sqlite.db (or a plain file path) for SQLite.
 func Import(ctx context.Context, gtsDSN string, dst *store.Store, cfg *config.Config, sealer *crypto.Sealer, defaultSponsorID string) (*Report, error) {
-	src, err := sql.Open("pgx", gtsDSN)
+	low := strings.ToLower(strings.TrimSpace(gtsDSN))
+	driver := "sqlite"
+	dsn := strings.TrimPrefix(strings.TrimSpace(gtsDSN), "sqlite://")
+	if strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://") {
+		driver = "pgx"
+		dsn = gtsDSN
+	}
+	src, err := sql.Open(driver, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open gotosocial db: %w", err)
+		return nil, fmt.Errorf("open gotosocial db (%s): %w", driver, err)
 	}
 	defer src.Close()
 	if err := src.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("ping gotosocial db: %w", err)
+		return nil, fmt.Errorf("ping gotosocial db (%s): %w", driver, err)
 	}
 	return ImportFromDB(ctx, src, dst, cfg, sealer, defaultSponsorID)
 }
