@@ -15,8 +15,11 @@ import (
 
 const MaxSignatureClockSkew = 5 * time.Minute
 
-// SignRequest signs an outbound HTTP request with both draft-cavage-http-signatures-12
-// (required by Mastodon/GoToSocial/Pleroma) and RFC 9421 Signature-Input/Signature headers.
+// SignRequest signs an outbound HTTP request with draft-cavage-http-signatures-12 (rsa-sha256),
+// the scheme Mastodon, GoToSocial, Pleroma and Misskey all accept. RFC 9421 is intentionally not
+// emitted: sending Signature-Input next to a Cavage Signature header makes RFC 9421-aware servers
+// try to parse the Cavage header as an RFC 9421 dictionary and reject the request. Proper RFC 9421
+// support needs "double-knock" (retry with the other scheme) and is tracked separately.
 func SignRequest(req *http.Request, body []byte, keyID string, privKey *rsa.PrivateKey, now time.Time) error {
 	if privKey == nil {
 		return errors.New("nil private key")
@@ -40,7 +43,6 @@ func SignRequest(req *http.Request, body []byte, keyID string, privKey *rsa.Priv
 		sum := sha256.Sum256(body)
 		digestB64 := base64.StdEncoding.EncodeToString(sum[:])
 		req.Header.Set("Digest", "SHA-256="+digestB64)
-		req.Header.Set("Content-Digest", fmt.Sprintf("sha-256=:%s:", digestB64))
 		signedHeaders = append(signedHeaders, "digest")
 	}
 
@@ -58,22 +60,6 @@ func SignRequest(req *http.Request, body []byte, keyID string, privKey *rsa.Priv
 		strings.Join(signedHeaders, " "),
 		sigB64,
 	))
-
-	// Also emit RFC 9421 Signature-Input / Signature for modern ActivityPub servers.
-	created := now.Unix()
-	components := `("@method" "@target-uri" "@authority" "date"`
-	if req.Header.Get("Content-Digest") != "" {
-		components += ` "content-digest"`
-	}
-	components += `)`
-	sigParams := fmt.Sprintf(`%s;created=%d;keyid="%s";alg="rsa-v1_5-sha256"`, components, created, keyID)
-	rfcBase := buildRFC9421SigningBase(req, req.Header.Get("Content-Digest") != "", sigParams)
-	rfcHash := sha256.Sum256([]byte(rfcBase))
-	rfcSig, err := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, rfcHash[:])
-	if err == nil {
-		req.Header.Set("Signature-Input", "sig1="+sigParams)
-		req.Header.Set("Signature-RFC9421", fmt.Sprintf("sig1=:%s:", base64.StdEncoding.EncodeToString(rfcSig)))
-	}
 
 	return nil
 }
@@ -203,6 +189,18 @@ func VerifyRequestSignature(req *http.Request, body []byte, parsed *ParsedSignat
 		return fmt.Errorf("unsupported signature algorithm %q", parsed.Algorithm)
 	}
 
+	// The signature must bind the method/path and host, or a captured signed body could be
+	// replayed to a different inbox within the Date window.
+	covered := map[string]bool{}
+	for _, h := range parsed.Headers {
+		covered[h] = true
+	}
+	for _, required := range []string{"(request-target)", "host", "date"} {
+		if !covered[required] {
+			return fmt.Errorf("Signature headers must cover %s", required)
+		}
+	}
+
 	signingString := buildCavageSigningString(req, parsed.Headers)
 	hashed := sha256.Sum256([]byte(signingString))
 	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, hashed[:], parsed.Signature); err != nil {
@@ -250,23 +248,5 @@ func buildCavageSigningString(req *http.Request, headers []string) string {
 			lines = append(lines, fmt.Sprintf("%s: %s", h, strings.Join(vals, ", ")))
 		}
 	}
-	return strings.Join(lines, "\n")
-}
-
-func buildRFC9421SigningBase(req *http.Request, hasContentDigest bool, sigParams string) string {
-	host := req.Host
-	if host == "" && req.URL != nil {
-		host = req.URL.Host
-	}
-	lines := []string{
-		fmt.Sprintf(`"@method": %s`, req.Method),
-		fmt.Sprintf(`"@target-uri": %s`, req.URL.String()),
-		fmt.Sprintf(`"@authority": %s`, host),
-		fmt.Sprintf(`"date": %s`, req.Header.Get("Date")),
-	}
-	if hasContentDigest {
-		lines = append(lines, fmt.Sprintf(`"content-digest": %s`, req.Header.Get("Content-Digest")))
-	}
-	lines = append(lines, fmt.Sprintf(`"@signature-params": %s`, sigParams))
 	return strings.Join(lines, "\n")
 }

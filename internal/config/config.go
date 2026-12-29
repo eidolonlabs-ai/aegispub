@@ -24,13 +24,13 @@ type OIDCIssuerConfig struct {
 
 // Config holds all runtime settings for AegisPub.
 type Config struct {
-	ListenAddr     string
-	Scheme         string
-	HostDomain     string
-	AccountDomain  string
-	DatabaseURL    string
-	MasterKey      []byte
-	AdminAPIKey    string
+	ListenAddr    string
+	Scheme        string
+	HostDomain    string
+	AccountDomain string
+	DatabaseURL   string
+	MasterKey     []byte
+	AdminAPIKey   string
 
 	InstanceName        string
 	InstanceDescription string
@@ -83,26 +83,26 @@ func (c *Config) FullHandle(handle string) string {
 // LoadFromEnv loads and validates AegisPub configuration from environment variables.
 func LoadFromEnv() (*Config, error) {
 	cfg := &Config{
-		ListenAddr:          envOr("AEGIS_LISTEN_ADDR", ":8080"),
-		Scheme:              strings.ToLower(envOr("AEGIS_SCHEME", "https")),
-		HostDomain:          strings.ToLower(strings.TrimSpace(envOr("AEGIS_HOST_DOMAIN", "localhost:8080"))),
-		AccountDomain:       strings.ToLower(strings.TrimSpace(os.Getenv("AEGIS_ACCOUNT_DOMAIN"))),
-		DatabaseURL:         envOr("AEGIS_DATABASE_URL", "sqlite://aegispub.db"),
-		AdminAPIKey:         strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
-		InstanceName:        envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
-		InstanceDescription: envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
-		AdminContactEmail:   strings.TrimSpace(os.Getenv("AEGIS_ADMIN_CONTACT_EMAIL")),
-		GovernancePolicyURL: strings.TrimSpace(os.Getenv("AEGIS_GOVERNANCE_POLICY_URL")),
-		RegistrationMode:    strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
-		DefaultMaxAgents:    envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
-		AuthorizedFetch:     envBool("AEGIS_AUTHORIZED_FETCH", false),
+		ListenAddr:             envOr("AEGIS_LISTEN_ADDR", ":8080"),
+		Scheme:                 strings.ToLower(envOr("AEGIS_SCHEME", "https")),
+		HostDomain:             strings.ToLower(strings.TrimSpace(envOr("AEGIS_HOST_DOMAIN", "localhost:8080"))),
+		AccountDomain:          strings.ToLower(strings.TrimSpace(os.Getenv("AEGIS_ACCOUNT_DOMAIN"))),
+		DatabaseURL:            envOr("AEGIS_DATABASE_URL", "sqlite://aegispub.db"),
+		AdminAPIKey:            strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
+		InstanceName:           envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
+		InstanceDescription:    envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
+		AdminContactEmail:      strings.TrimSpace(os.Getenv("AEGIS_ADMIN_CONTACT_EMAIL")),
+		GovernancePolicyURL:    strings.TrimSpace(os.Getenv("AEGIS_GOVERNANCE_POLICY_URL")),
+		RegistrationMode:       strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
+		DefaultMaxAgents:       envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
+		AuthorizedFetch:        envBool("AEGIS_AUTHORIZED_FETCH", false),
 		AllowPrivateFederation: envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
-		WebhookURL:          strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
-		WebhookSecret:       strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
-		LogFormat:           strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),
-		LogLevel:            strings.ToLower(envOr("AEGIS_LOG_LEVEL", "info")),
-		OTLPEndpoint:        strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
-		OTELServiceName:     envOr("OTEL_SERVICE_NAME", "aegispub"),
+		WebhookURL:             strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
+		WebhookSecret:          strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
+		LogFormat:              strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),
+		LogLevel:               strings.ToLower(envOr("AEGIS_LOG_LEVEL", "info")),
+		OTLPEndpoint:           strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		OTELServiceName:        envOr("OTEL_SERVICE_NAME", "aegispub"),
 	}
 
 	if cfg.AccountDomain == "" {
@@ -124,8 +124,10 @@ func LoadFromEnv() (*Config, error) {
 
 	masterRaw := strings.TrimSpace(os.Getenv("AEGIS_MASTER_KEY"))
 	if masterRaw == "" {
-		if cfg.Scheme == "https" && !strings.HasPrefix(cfg.HostDomain, "localhost") {
-			return nil, errors.New("AEGIS_MASTER_KEY is required in production (32-byte hex or passphrase)")
+		// An ephemeral key is only safe with an in-memory database: with a persistent database every
+		// sealed RSA key would become unreadable on the next restart.
+		if cfg.DatabaseURL != ":memory:" && cfg.DatabaseURL != "sqlite://:memory:" {
+			return nil, errors.New("AEGIS_MASTER_KEY is required (32-byte hex or passphrase) unless AEGIS_DATABASE_URL=:memory:")
 		}
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err != nil {

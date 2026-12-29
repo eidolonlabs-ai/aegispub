@@ -200,9 +200,20 @@ func (s *Service) BuildTombstoneDocument(rh *store.RetiredHandle) map[string]any
 }
 
 // BuildNoteObject converts a stored Note into an ActivityStreams Note JSON-LD object.
-func (s *Service) BuildNoteObject(actor *store.Actor, n *store.Note) map[string]any {
+// Mentions become Mention tags with href (required by Mastodon to notify) and actor URIs in to/cc.
+func (s *Service) BuildNoteObject(ctx context.Context, actor *store.Actor, n *store.Note) map[string]any {
 	actorURI := s.Cfg.ActorURI(actor.Handle)
-	to, cc := recipientsForVisibility(actorURI, n.Visibility, n.Mentions)
+	tags := make([]map[string]any, 0, len(n.Mentions))
+	mentionURIs := make([]string, 0, len(n.Mentions))
+	for _, m := range n.Mentions {
+		href := s.mentionHref(ctx, m)
+		if href == "" {
+			continue
+		}
+		mentionURIs = append(mentionURIs, href)
+		tags = append(tags, map[string]any{"type": "Mention", "href": href, "name": m})
+	}
+	to, cc := recipientsForVisibility(actorURI, n.Visibility, mentionURIs)
 	obj := map[string]any{
 		"id":           n.URI,
 		"type":         "Note",
@@ -220,17 +231,37 @@ func (s *Service) BuildNoteObject(actor *store.Actor, n *store.Note) map[string]
 		obj["summary"] = n.SummaryCW
 		obj["sensitive"] = true
 	}
-	if len(n.Mentions) > 0 {
-		tags := make([]map[string]any, 0, len(n.Mentions))
-		for _, m := range n.Mentions {
-			tags = append(tags, map[string]any{
-				"type": "Mention",
-				"name": m,
-			})
-		}
+	if len(tags) > 0 {
 		obj["tag"] = tags
 	}
 	return obj
+}
+
+func (s *Service) mentionHref(ctx context.Context, handle string) string {
+	user, domain := splitHandle(handle)
+	if user == "" {
+		return ""
+	}
+	if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
+		return s.Cfg.ActorURI(user)
+	}
+	if ra, err := s.Store.GetRemoteActorByHandle(ctx, "@"+user+"@"+domain); err == nil {
+		return ra.URI
+	}
+	return ""
+}
+
+// botChainLength returns the length of the consecutive automated-author chain ending at parentURI
+// (0 if the parent is unknown or human-authored). Stored notes carry their own chain length.
+func (s *Service) botChainLength(ctx context.Context, parentURI string) int {
+	if parentURI == "" {
+		return 0
+	}
+	parent, err := s.Store.GetNoteByURI(ctx, parentURI)
+	if err != nil || !parent.SenderIsBot {
+		return 0
+	}
+	return parent.BotHopCount
 }
 
 // PublishNoteInput configures an outbound note published via REST API, MCP, or approved draft.
@@ -240,7 +271,6 @@ type PublishNoteInput struct {
 	SummaryCW    string
 	InReplyToURI string
 	Mentions     []string
-	BotHopCount  int
 	SkipApproval bool
 }
 
@@ -270,13 +300,19 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	// Extract any @user@domain mentions from text and merge with explicit mentions.
 	mentions := mergeMentions(in.Mentions, extractMentions(text))
 
+	// Bot-hop count is computed by the server from the reply chain, never taken from the caller.
+	hopCount := 0
+	if actor.Kind == "agent" {
+		hopCount = 1 + s.botChainLength(ctx, in.InReplyToURI)
+	}
+
 	decision, err := s.Governance.EvaluateOutboundNote(ctx, reqID, p, actor, governance.OutboundCheckRequest{
 		Visibility:   vis,
 		ContentText:  text,
 		SummaryCW:    in.SummaryCW,
 		InReplyToURI: in.InReplyToURI,
 		Mentions:     mentions,
-		BotHopCount:  in.BotHopCount,
+		BotHopCount:  hopCount,
 		SkipApproval: in.SkipApproval,
 	})
 	if err != nil {
@@ -328,7 +364,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		ContentText:       text,
 		SummaryCW:         in.SummaryCW,
 		Mentions:          mentions,
-		BotHopCount:       in.BotHopCount,
+		BotHopCount:       hopCount,
 		SenderIsBot:       actor.Kind == "agent",
 		TrustTier:         "local",
 		SignatureVerified: true,
@@ -381,12 +417,8 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	}
 
 	// Build Create(Note) activity and enqueue signed outbound delivery jobs.
-	noteObj := s.BuildNoteObject(actor, note)
-	if len(mentionActorURIs) > 0 {
-		to, cc := recipientsForVisibility(s.Cfg.ActorURI(actor.Handle), vis, mentionActorURIs)
-		noteObj["to"] = to
-		noteObj["cc"] = cc
-	}
+	noteObj := s.BuildNoteObject(ctx, actor, note)
+	_ = mentionActorURIs
 	actID := noteURI + "#create"
 	createAct := map[string]any{
 		"@context": "https://www.w3.org/ns/activitystreams",
@@ -412,18 +444,11 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 }
 
 func (s *Service) deliverLocally(ctx context.Context, sender *store.Actor, recipient *store.Actor, outbound *store.Note) {
-	// Enforce recipient's max_bot_hops on local agent-to-agent fast path.
-	nextHop := 0
-	if sender.Kind == "agent" {
-		nextHop = outbound.BotHopCount + 1
-	}
-	if recipient.Kind == "agent" && recipient.Governance.MaxBotHops > 0 && nextHop > recipient.Governance.MaxBotHops {
-		return
-	}
+	nextHop := outbound.BotHopCount
 
 	localCopy := &store.Note{
 		ID:                uuid.NewString(),
-		URI:               outbound.URI + "#local:" + recipient.Handle,
+		URI:               outbound.URI,
 		ActorURI:          outbound.ActorURI,
 		RecipientActorID:  recipient.ID,
 		Direction:         "local",
@@ -663,7 +688,7 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	case "Create":
 		s.handleInboundCreate(ctx, remoteActor, activity, targetHandle, string(body))
 	case "Delete":
-		s.handleInboundDelete(ctx, activity)
+		s.handleInboundDelete(ctx, remoteActor, activity)
 	case "Flag":
 		s.handleInboundFlag(ctx, remoteActor, activity)
 	}
@@ -729,12 +754,20 @@ func (s *Service) handleInboundFollow(ctx context.Context, remote *store.RemoteA
 }
 
 func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
-	objMap, ok := act["object"].(map[string]any)
-	if !ok {
-		return
-	}
-	if objMap["type"] == "Follow" {
-		targetURI, _ := objMap["object"].(string)
+	switch obj := act["object"].(type) {
+	case string:
+		// Mastodon/GoToSocial may reference the original Follow by URI only.
+		_, _ = s.Store.DeleteInboundFollowByActivity(ctx, obj, remote.URI)
+	case map[string]any:
+		if t, _ := obj["type"].(string); t != "" && t != "Follow" {
+			return
+		}
+		if id, _ := obj["id"].(string); id != "" {
+			if n, _ := s.Store.DeleteInboundFollowByActivity(ctx, id, remote.URI); n > 0 {
+				return
+			}
+		}
+		targetURI, _ := obj["object"].(string)
 		if local := s.resolveLocalActorFromURIOrHandle(ctx, targetURI, ""); local != nil {
 			_ = s.Store.DeleteFollow(ctx, local.ID, remote.URI, "inbound")
 		}
@@ -742,27 +775,44 @@ func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteAct
 }
 
 func (s *Service) handleInboundAccept(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
-	objMap, ok := act["object"].(map[string]any)
-	if !ok || objMap["type"] != "Follow" {
+	var followID, followerURI string
+	switch obj := act["object"].(type) {
+	case string:
+		followID = obj
+	case map[string]any:
+		if t, _ := obj["type"].(string); t != "" && t != "Follow" {
+			return
+		}
+		followID, _ = obj["id"].(string)
+		followerURI, _ = obj["actor"].(string)
+	default:
 		return
 	}
-	followerURI, _ := objMap["actor"].(string)
+	if followID != "" {
+		if n, _ := s.Store.AcceptOutboundFollowByActivity(ctx, followID, remote.URI); n > 0 {
+			return
+		}
+	}
 	if local := s.resolveLocalActorFromURIOrHandle(ctx, followerURI, ""); local != nil {
-		actID, _ := objMap["id"].(string)
-		_ = s.Store.UpsertFollow(ctx, &store.Follow{
-			ID:             uuid.NewString(),
-			LocalActorID:   local.ID,
-			RemoteActorURI: remote.URI,
-			Direction:      "outbound",
-			ActivityURI:    actID,
-			State:          "accepted",
-		})
+		// Only accept a follow we actually sent to this remote actor.
+		if follows, err := s.Store.ListFollows(ctx, local.ID, "outbound", "pending"); err == nil {
+			for _, f := range follows {
+				if f.RemoteActorURI == remote.URI {
+					f.State = "accepted"
+					_ = s.Store.UpsertFollow(ctx, f)
+				}
+			}
+		}
 	}
 }
 
 func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteActor, act map[string]any, targetHandle, rawBody string) {
 	obj, ok := act["object"].(map[string]any)
 	if !ok || obj["type"] != "Note" {
+		return
+	}
+	// The note must be authored by the actor whose key signed the request.
+	if attributedToURI(obj["attributedTo"]) != remote.URI {
 		return
 	}
 	noteURI, _ := obj["id"].(string)
@@ -778,6 +828,10 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 	inReplyTo, _ := obj["inReplyTo"].(string)
 	summaryCW, _ := obj["summary"].(string)
 	vis := inferVisibility(obj)
+	hopCount := 0
+	if remote.IsBot {
+		hopCount = 1 + s.botChainLength(ctx, inReplyTo)
+	}
 
 	// Collect all targeted local actors (from targetHandle, to, cc, tag mentions).
 	recipients := map[string]*store.Actor{}
@@ -815,7 +869,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		trustTier := s.computeTrustTier(ctx, recip.ID, remote.URI)
 		note := &store.Note{
 			ID:                uuid.NewString(),
-			URI:               noteURI + "#rcpt:" + recip.Handle,
+			URI:               noteURI,
 			ActorURI:          remote.URI,
 			RecipientActorID:  recip.ID,
 			Direction:         "inbound",
@@ -824,6 +878,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			ContentHTML:       cleanHTML,
 			ContentText:       plainText,
 			SummaryCW:         summaryCW,
+			BotHopCount:       hopCount,
 			SenderIsBot:       remote.IsBot,
 			TrustTier:         trustTier,
 			SignatureVerified: true,
@@ -850,6 +905,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			"untrusted_remote_content": true,
 			"visibility":               vis,
 			"in_reply_to":              inReplyTo,
+			"bot_hop_count":            hopCount,
 			"summary_cw":               summaryCW,
 			"content_text":             plainText,
 			"created_at":               note.CreatedAt.Format(time.RFC3339),
@@ -857,15 +913,19 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 	}
 }
 
-func (s *Service) handleInboundDelete(ctx context.Context, act map[string]any) {
+func (s *Service) handleInboundDelete(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
+	var target string
 	switch obj := act["object"].(type) {
 	case string:
-		_ = s.Store.DeleteNoteByURI(ctx, obj)
+		target = obj
 	case map[string]any:
-		if id, ok := obj["id"].(string); ok {
-			_ = s.Store.DeleteNoteByURI(ctx, id)
-		}
+		target, _ = obj["id"].(string)
 	}
+	if target == "" || target == remote.URI {
+		return
+	}
+	// Only inbound copies authored by the signing remote actor can be deleted.
+	_, _ = s.Store.DeleteRemoteNote(ctx, target, remote.URI)
 }
 
 func (s *Service) handleInboundFlag(ctx context.Context, remote *store.RemoteActor, act map[string]any) {
@@ -931,7 +991,7 @@ func (s *Service) computeTrustTier(ctx context.Context, localActorID, remoteURI 
 // ResolveRemoteHandle performs WebFinger + ActivityPub actor fetch and caches the RemoteActor.
 func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain string) (*store.RemoteActor, error) {
 	scheme := "https"
-	if s.Cfg.AllowPrivateFederation && strings.HasPrefix(domain, "127.0.0.1") || strings.HasPrefix(domain, "localhost") {
+	if s.Cfg.AllowPrivateFederation && (strings.HasPrefix(domain, "127.0.0.1") || strings.HasPrefix(domain, "localhost")) {
 		scheme = "http"
 	}
 	wfURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
@@ -983,11 +1043,36 @@ func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefres
 			return ra, nil
 		}
 	}
-	actorURI := keyID
-	if idx := strings.Index(actorURI, "#"); idx > 0 {
-		actorURI = actorURI[:idx]
+	keyDocURI := keyID
+	if idx := strings.Index(keyDocURI, "#"); idx > 0 {
+		keyDocURI = keyDocURI[:idx]
 	}
-	return s.FetchRemoteActor(ctx, actorURI, forceRefresh)
+	// Mastodon key IDs are "<actor>#main-key"; GoToSocial uses "<actor>/main-key", which serves a key
+	// document whose owner is the actor. Resolve the owner in that case.
+	actorURI := keyDocURI
+	if doc, finalURL, err := s.fetchJSON(ctx, keyDocURI); err == nil {
+		if _, hasInbox := doc["inbox"]; !hasInbox {
+			owner, _ := doc["owner"].(string)
+			if pk, ok := doc["publicKey"].(map[string]any); ok && owner == "" {
+				owner, _ = pk["owner"].(string)
+			}
+			if owner == "" {
+				return nil, errors.New("key document has no owner")
+			}
+			if err := sameHost(owner, finalURL); err != nil {
+				return nil, fmt.Errorf("key owner: %w", err)
+			}
+			actorURI = owner
+		}
+	}
+	ra, err := s.FetchRemoteActor(ctx, actorURI, true)
+	if err != nil {
+		return nil, err
+	}
+	if ra.PublicKeyID != keyID {
+		return nil, fmt.Errorf("actor %s does not publish key %s", ra.URI, keyID)
+	}
+	return ra, nil
 }
 
 // FetchRemoteActor fetches and caches a remote ActivityPub actor JSON-LD document.
@@ -997,31 +1082,18 @@ func (s *Service) FetchRemoteActor(ctx context.Context, actorURI string, forceRe
 			return cached, nil
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, actorURI, nil)
+	doc, finalURL, err := s.fetchJSON(ctx, actorURI)
 	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/activity+json, application/ld+json")
-	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
-	resp, err := s.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch remote actor %s returned HTTP %d", actorURI, resp.StatusCode)
-	}
-	body, err := httpclient.ReadBounded(resp.Body, 512<<10)
-	if err != nil {
-		return nil, err
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
 	}
 	id, _ := doc["id"].(string)
 	if id == "" {
 		id = actorURI
+	}
+	// The document must be served by the host it claims to be from, or a hostile server
+	// could poison the cache with another server's actor id and its own key.
+	if err := sameHost(id, finalURL); err != nil {
+		return nil, fmt.Errorf("remote actor %s: %w", actorURI, err)
 	}
 	inbox, _ := doc["inbox"].(string)
 	if inbox == "" {
@@ -1035,6 +1107,14 @@ func (s *Service) FetchRemoteActor(ctx context.Context, actorURI string, forceRe
 	if pk, ok := doc["publicKey"].(map[string]any); ok {
 		pubKeyID, _ = pk["id"].(string)
 		pubKeyPEM, _ = pk["publicKeyPem"].(string)
+		if owner, _ := pk["owner"].(string); owner != "" && owner != id {
+			return nil, fmt.Errorf("remote actor %s: publicKey.owner %s does not match id", id, owner)
+		}
+		if pubKeyID != "" {
+			if err := sameHost(pubKeyID, id); err != nil {
+				return nil, fmt.Errorf("remote actor %s publicKey.id: %w", id, err)
+			}
+		}
 	}
 	u, _ := url.Parse(id)
 	domain := ""
@@ -1048,7 +1128,7 @@ func (s *Service) FetchRemoteActor(ctx context.Context, actorURI string, forceRe
 	}
 	handle := ""
 	if prefUser != "" && domain != "" {
-		handle = fmt.Sprintf("@%s@%s", prefUser, domain)
+		handle = strings.ToLower(fmt.Sprintf("@%s@%s", prefUser, domain))
 	}
 	typ, _ := doc["type"].(string)
 	isBot := typ == "Service" || typ == "Application"
@@ -1203,4 +1283,57 @@ func WriteJSON(w http.ResponseWriter, status int, contentType string, payload an
 // ReadBodyWithLimit reads an HTTP request body up to maxBytes.
 func ReadBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 	return httpclient.ReadBounded(r, maxBytes)
+}
+
+// fetchJSON GETs an ActivityPub JSON document and returns it with the final URL after redirects.
+func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Accept", "application/activity+json, application/ld+json")
+	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("fetch %s returned HTTP %d", uri, resp.StatusCode)
+	}
+	body, err := httpclient.ReadBounded(resp.Body, 512<<10)
+	if err != nil {
+		return nil, "", err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, "", err
+	}
+	return doc, resp.Request.URL.String(), nil
+}
+
+// sameHost returns an error unless both URIs parse and share the same host (including port).
+func sameHost(a, b string) error {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Host == "" || !strings.EqualFold(ua.Host, ub.Host) {
+		return fmt.Errorf("host mismatch between %q and %q", a, b)
+	}
+	return nil
+}
+
+// attributedToURI extracts the author URI from attributedTo (string, object with id, or array).
+func attributedToURI(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		id, _ := x["id"].(string)
+		return id
+	case []any:
+		if len(x) == 1 {
+			return attributedToURI(x[0])
+		}
+	}
+	return ""
 }

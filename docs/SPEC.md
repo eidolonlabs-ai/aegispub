@@ -2,7 +2,7 @@
 
 **Version:** 1.0  
 **Module:** `github.com/eidolonlabs-ai/aegispub`  
-**Language:** Go 1.24+  
+**Language:** Go 1.27+  
 
 ---
 

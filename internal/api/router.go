@@ -153,8 +153,13 @@ func (s *Server) handleWebFinger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handle := parts[0]
-	if _, err := s.Store.GetActorByHandle(r.Context(), handle); err != nil {
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil {
 		http.NotFound(w, r)
+		return
+	}
+	if actor.Status == "retired" {
+		http.Error(w, "account retired", http.StatusGone)
 		return
 	}
 	actorURI := s.Cfg.ActorURI(handle)
@@ -333,7 +338,7 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 			"id":     n.URI + "#create",
 			"type":   "Create",
 			"actor":  s.Cfg.ActorURI(actor.Handle),
-			"object": s.AP.BuildNoteObject(actor, n),
+			"object": s.AP.BuildNoteObject(r.Context(), actor, n),
 		})
 	}
 	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, map[string]any{
@@ -378,7 +383,7 @@ func (s *Server) handleNoteGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	note, err := s.Store.GetNoteByID(r.Context(), noteID)
-	if err != nil || note.LocalActorID != actor.ID || note.Visibility == "direct" {
+	if err != nil || note.LocalActorID != actor.ID || (note.Visibility != "public" && note.Visibility != "unlisted") {
 		http.NotFound(w, r)
 		return
 	}
@@ -386,7 +391,7 @@ func (s *Server) handleNoteGet(w http.ResponseWriter, r *http.Request) {
 		s.Web.HandleNote(w, r, actor, note)
 		return
 	}
-	obj := s.AP.BuildNoteObject(actor, note)
+	obj := s.AP.BuildNoteObject(r.Context(), actor, note)
 	obj["@context"] = "https://www.w3.org/ns/activitystreams"
 	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, obj)
 }
@@ -407,6 +412,7 @@ func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
 		ct = "image/jpeg"
 	}
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	if actor.AvatarETag != "" {
 		w.Header().Set("ETag", actor.AvatarETag)
@@ -501,7 +507,7 @@ func (s *Server) handleGetSponsor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if !p.IsAdmin && p.SponsorID != id {
+	if !p.IsAdmin && !p.IsSponsorOf(id) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
@@ -550,7 +556,7 @@ func (s *Server) handleSponsorAuditEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
-	if !p.IsAdmin && p.SponsorID != id {
+	if !p.IsAdmin && !p.IsSponsorOf(id) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
@@ -568,8 +574,8 @@ func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !p.IsAdmin && p.Mode != auth.ModeOIDCHuman {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may provision actors"})
+	if !p.IsAdmin && !(p.Mode == auth.ModeOIDCHuman && p.SponsorID != "") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or a registered human sponsor may provision actors"})
 		return
 	}
 	var req struct {
@@ -595,6 +601,13 @@ func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
 	}
 	sponsorID := req.SponsorID
 	if !p.IsAdmin {
+		// Sponsors provision their own agents only; humans register via /api/v1/register,
+		// which enforces REGISTRATION_MODE.
+		if req.Kind != "" && req.Kind != "agent" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "sponsors may only provision agent actors"})
+			return
+		}
+		req.Kind = "agent"
 		sponsorID = p.SponsorID
 	}
 	res, err := s.Governance.ProvisionActor(r.Context(), r.Header.Get("X-Request-Id"), p, governance.ProvisionActorInput{
@@ -631,7 +644,24 @@ func (s *Server) handleGetActorAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	writeJSON(w, http.StatusOK, actor)
+	p, _ := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	if p != nil && (p.IsAdmin || p.ActorID == actor.ID || p.IsSponsorOf(actor.SponsorID)) {
+		writeJSON(w, http.StatusOK, actor)
+		return
+	}
+	// Public view: never expose sponsor_id, webhook_url, oidc_client_id or the full policy.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"handle":        actor.Handle,
+		"full_handle":   s.Cfg.FullHandle(actor.Handle),
+		"kind":          actor.Kind,
+		"display_name":  actor.DisplayName,
+		"bio":           actor.Bio,
+		"fields":        actor.Fields,
+		"status":        actor.Status,
+		"autonomy_mode": actor.Governance.AutonomyMode,
+		"actor_uri":     s.Cfg.ActorURI(actor.Handle),
+		"created_at":    actor.CreatedAt,
+	})
 }
 
 func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
@@ -661,23 +691,27 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.DisplayName != nil {
-		actor.DisplayName = strings.TrimSpace(*req.DisplayName)
+		dn := strings.TrimSpace(*req.DisplayName)
+		if dn == "" {
+			dn = actor.Handle
+		}
+		actor.DisplayName = dn
 	}
 	if req.Bio != nil {
 		actor.Bio = strings.TrimSpace(*req.Bio)
 	}
 	if req.Fields != nil {
-		actor.Fields = req.Fields
+		actor.Fields = governance.SanitizeFields(req.Fields)
 	}
 	if req.ManuallyApprovesFollowers != nil {
 		actor.ManuallyApprovesFollowers = *req.ManuallyApprovesFollowers
 	}
-	if req.SponsorVisibility != nil && (p.IsAdmin || p.Mode == auth.ModeOIDCHuman) {
+	if req.SponsorVisibility != nil && (p.IsAdmin || p.IsSponsorOf(actor.SponsorID)) {
 		if *req.SponsorVisibility == "public" || *req.SponsorVisibility == "private" {
 			actor.SponsorVisibility = *req.SponsorVisibility
 		}
 	}
-	if req.AlsoKnownAs != nil && (p.IsAdmin || p.Mode == auth.ModeOIDCHuman) {
+	if req.AlsoKnownAs != nil && (p.IsAdmin || p.IsSponsorOf(actor.SponsorID)) {
 		actor.AlsoKnownAs = req.AlsoKnownAs
 	}
 	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
@@ -711,6 +745,10 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "avatar must be 1B..5MB"})
 		return
 	}
+	if sniffed := http.DetectContentType(data); sniffed != ct {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "avatar content does not match Content-Type (detected " + sniffed + ")"})
+		return
+	}
 	sum := sha256.Sum256(data)
 	actor.AvatarBytes = data
 	actor.AvatarContentType = ct
@@ -732,7 +770,7 @@ func (s *Server) handleRetireActor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may retire an actor"})
 		return
 	}
@@ -767,8 +805,17 @@ func (s *Server) setActorStatus(w http.ResponseWriter, r *http.Request, status, 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may change actor status"})
+		return
+	}
+	if actor.Status == "retired" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "actor is retired"})
+		return
+	}
+	// A sponsor may pause/resume, but only an admin can lift an admin or kill-switch suspension.
+	if !p.IsAdmin && actor.Status == "suspended" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "actor is suspended; only an admin can restore it"})
 		return
 	}
 	actor.Status = status
@@ -825,7 +872,7 @@ func (s *Server) handleMoveActor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may initiate actor Move"})
 		return
 	}
@@ -854,7 +901,8 @@ func (s *Server) handleUpdateGovernance(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	var next store.GovernancePolicy
+	// Merge onto the current policy: fields absent from the PATCH body keep their values.
+	next := actor.Governance
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&next); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
@@ -876,7 +924,7 @@ func (s *Server) handleMintActorToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID) {
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may mint tokens"})
 		return
 	}
@@ -917,7 +965,7 @@ func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && p.ActorID != actor.ID && !(p.Mode == auth.ModeOIDCHuman && p.SponsorID == actor.SponsorID) {
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
@@ -931,7 +979,6 @@ func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 		ContentWarning string   `json:"content_warning"`
 		InReplyTo      string   `json:"in_reply_to"`
 		Mentions       []string `json:"mentions"`
-		BotHopCount    int      `json:"bot_hop_count"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -943,7 +990,6 @@ func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 		SummaryCW:    req.ContentWarning,
 		InReplyToURI: req.InReplyTo,
 		Mentions:     req.Mentions,
-		BotHopCount:  req.BotHopCount,
 	})
 	if err != nil {
 		status := http.StatusBadRequest
@@ -970,7 +1016,7 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && p.ActorID != actor.ID && !(p.Mode == auth.ModeOIDCHuman && p.SponsorID == actor.SponsorID) {
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
@@ -1037,6 +1083,10 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
 	}
 	sponsorID := r.URL.Query().Get("sponsor_id")
 	if !p.IsAdmin {
+		if !p.IsSponsorOf(p.SponsorID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or a registered human sponsor may list drafts"})
+			return
+		}
 		sponsorID = p.SponsorID
 	}
 	status := r.URL.Query().Get("status")
@@ -1061,7 +1111,7 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != draft.SponsorID) {
+	if !p.IsAdmin && !p.IsSponsorOf(draft.SponsorID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only the human sponsor or admin may decide drafts"})
 		return
 	}

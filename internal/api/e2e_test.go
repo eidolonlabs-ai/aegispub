@@ -28,13 +28,26 @@ type testInstance struct {
 	srv     *httptest.Server
 	cfg     *config.Config
 	store   *store.Store
+	sealer  *crypto.Sealer
 	worker  *delivery.Worker
 	whDisp  *webhooks.Dispatcher
 	admin   string
 	cleanup func()
 }
 
+type testOpts struct {
+	webhookURL    string
+	webhookSecret string
+	issuers       []config.OIDCIssuerConfig
+	idpClient     *http.Client
+}
+
 func newTestInstance(t *testing.T, webhookURL, webhookSecret string) *testInstance {
+	return newTestInstanceWith(t, testOpts{webhookURL: webhookURL, webhookSecret: webhookSecret})
+}
+
+func newTestInstanceWith(t *testing.T, opts testOpts) *testInstance {
+	webhookURL, webhookSecret := opts.webhookURL, opts.webhookSecret
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(ctx, ":memory:")
@@ -65,7 +78,7 @@ func newTestInstance(t *testing.T, webhookURL, webhookSecret string) *testInstan
 	}
 
 	var ts *httptest.Server
-	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, opts.issuers, opts.idpClient)
 	gov := governance.NewEngine(st, cfg, sealer, nil)
 	whDisp := webhooks.NewDispatcher(st, cfg, sealer, nil)
 	apSvc := activitypub.NewService(st, cfg, sealer, gov, whDisp, nil)
@@ -95,6 +108,7 @@ func newTestInstance(t *testing.T, webhookURL, webhookSecret string) *testInstan
 		srv:    ts,
 		cfg:    cfg,
 		store:  st,
+		sealer: sealer,
 		worker: deliv,
 		whDisp: whDisp,
 		admin:  cfg.AdminAPIKey,
@@ -172,7 +186,9 @@ func TestTwoInstanceFederation_Governance_MCP_And_HTML(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create sponsor: %d %s", resp.StatusCode, data)
 	}
-	var sp struct{ ID string `json:"id"` }
+	var sp struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(data, &sp)
 
 	resp, data = doJSON(t, http.MethodPost, instA.srv.URL+"/api/v1/actors", instA.admin, map[string]any{

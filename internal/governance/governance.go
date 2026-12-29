@@ -33,6 +33,44 @@ var (
 	ErrFrozen    = errors.New("all agents are currently frozen by instance administrator")
 )
 
+// reservedFieldNames are profile field names AegisPub writes itself for agent disclosure.
+// Actors may not set them, so an agent cannot fake its own "Human Sponsor" or "Account Type".
+var reservedFieldNames = map[string]bool{
+	"account type": true, "human sponsor": true, "governance": true, "sponsor": true, "sponsored by": true,
+}
+
+// SanitizeFields drops reserved and empty fields and enforces count and length limits.
+func SanitizeFields(in []store.ProfileField) []store.ProfileField {
+	out := make([]store.ProfileField, 0, len(in))
+	for _, f := range in {
+		name := strings.TrimSpace(f.Name)
+		val := strings.TrimSpace(f.Value)
+		if name == "" || reservedFieldNames[strings.ToLower(name)] {
+			continue
+		}
+		if len([]rune(name)) > 64 {
+			name = string([]rune(name)[:64])
+		}
+		if len([]rune(val)) > 256 {
+			val = string([]rune(val)[:256])
+		}
+		out = append(out, store.ProfileField{Name: name, Value: val})
+		if len(out) == 4 {
+			break
+		}
+	}
+	return out
+}
+
+// ValidAutonomyMode reports whether mode is a supported autonomy tier.
+func ValidAutonomyMode(mode string) bool {
+	switch mode {
+	case "supervised", "bounded_autonomous", "trusted_autonomous":
+		return true
+	}
+	return false
+}
+
 // ValidateHandle enforces canonical handle format and reserved-name rules.
 func ValidateHandle(handle string) (string, error) {
 	clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(handle, "@")))
@@ -213,6 +251,9 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		if gov.AutonomyMode == "" {
 			gov.AutonomyMode = "bounded_autonomous"
 		}
+		if !ValidAutonomyMode(gov.AutonomyMode) {
+			return nil, fmt.Errorf("invalid autonomy_mode %q", gov.AutonomyMode)
+		}
 		if gov.MaxNoteLength <= 0 {
 			gov.MaxNoteLength = 500
 		}
@@ -236,7 +277,7 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		OIDCClientID:              strings.TrimSpace(in.OIDCClientID),
 		DisplayName:               displayName,
 		Bio:                       strings.TrimSpace(in.Bio),
-		Fields:                    in.Fields,
+		Fields:                    SanitizeFields(in.Fields),
 		RSAPrivateKeyEnc:          sealedPriv,
 		RSAPublicKeyPEM:           pubPEM,
 		PublicKeyURI:              e.Cfg.PublicKeyURI(handle),
@@ -323,13 +364,16 @@ func (e *Engine) RestoreSponsor(ctx context.Context, reqID string, p *auth.Princ
 
 // UpdateGovernance updates an agent's GovernancePolicy (sponsor or admin only — agents can NEVER self-elevate).
 func (e *Engine) UpdateGovernance(ctx context.Context, reqID string, p *auth.Principal, actor *store.Actor, next store.GovernancePolicy) error {
-	if p == nil || (!p.IsAdmin && (p.Mode != auth.ModeOIDCHuman || p.SponsorID != actor.SponsorID)) {
+	if p == nil || (!p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)) {
 		e.RecordAudit(ctx, reqID, p, "actor.update_governance", "actor", actor.ID, "denied", "agent_cannot_modify_own_governance", nil)
 		return fmt.Errorf("%w: only the human sponsor or admin may modify governance policy", ErrForbidden)
 	}
 	prev := actor.Governance
 	if next.AutonomyMode == "" {
 		next.AutonomyMode = prev.AutonomyMode
+	}
+	if !ValidAutonomyMode(next.AutonomyMode) {
+		return fmt.Errorf("invalid autonomy_mode %q", next.AutonomyMode)
 	}
 	if next.MaxNoteLength <= 0 {
 		next.MaxNoteLength = 500
@@ -432,8 +476,9 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			}
 		}
 
-		// Bot hop limit
-		if gov.MaxBotHops > 0 && req.BotHopCount >= gov.MaxBotHops {
+		// Bot hop limit: BotHopCount is the server-computed length of the consecutive
+		// automated-author chain this note would extend (1 for a reply to a human).
+		if gov.MaxBotHops > 0 && req.BotHopCount > gov.MaxBotHops {
 			return deny("max_bot_hops_reached")
 		}
 
@@ -484,7 +529,7 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		}
 
 		// Graduated autonomy: supervised agents queue for human sponsor approval unless already approved
-		if gov.AutonomyMode == "supervised" && !req.SkipApproval && (p == nil || (!p.IsAdmin && p.Mode != auth.ModeOIDCHuman)) {
+		if gov.AutonomyMode == "supervised" && !req.SkipApproval && (p == nil || (!p.IsAdmin && !p.IsSponsorOf(actor.SponsorID))) {
 			e.RecordAudit(ctx, reqID, p, "note.publish", "actor", actor.ID, "queued_for_approval", "supervised_autonomy", map[string]any{
 				"visibility": req.Visibility,
 			})
@@ -503,7 +548,7 @@ func (e *Engine) CanEditProfile(ctx context.Context, reqID string, p *auth.Princ
 	if p == nil {
 		return ErrForbidden
 	}
-	if p.IsAdmin || (p.Mode == auth.ModeOIDCHuman && p.SponsorID == actor.SponsorID) {
+	if p.IsAdmin || p.IsSponsorOf(actor.SponsorID) {
 		return nil
 	}
 	if p.ActorID != actor.ID {

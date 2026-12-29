@@ -55,8 +55,8 @@ func TestSignAndVerifyHTTPRequest(t *testing.T) {
 	if err := SignRequest(req, body, "https://social.eidolonlabs.ai/users/aria#main-key", priv, now); err != nil {
 		t.Fatalf("SignRequest: %v", err)
 	}
-	if req.Header.Get("Signature-Input") == "" {
-		t.Fatal("expected RFC 9421 Signature-Input header")
+	if req.Header.Get("Signature-Input") != "" {
+		t.Fatal("must not emit RFC 9421 Signature-Input next to a Cavage Signature header")
 	}
 
 	parsed, err := ParseCavageSignature(req.Header.Get("Signature"))
@@ -70,6 +70,13 @@ func TestSignAndVerifyHTTPRequest(t *testing.T) {
 	// Tampered body must fail digest verification
 	if err := VerifyRequestSignature(req, []byte(`{"tampered":true}`), parsed, pub, now); err == nil {
 		t.Fatal("expected tampered body to fail verification")
+	}
+
+	// A signature that does not cover (request-target) and host must be rejected
+	weak := *parsed
+	weak.Headers = []string{"date", "digest"}
+	if err := VerifyRequestSignature(req, body, &weak, pub, now); err == nil {
+		t.Fatal("expected signature without (request-target)/host coverage to fail")
 	}
 
 	// Replay outside 5m window must fail

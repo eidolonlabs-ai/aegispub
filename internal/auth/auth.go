@@ -60,6 +60,12 @@ func (p *Principal) HasScope(scope string) bool {
 	return false
 }
 
+// IsSponsorOf reports whether the principal is the authenticated human sponsor with the given (non-empty) sponsor ID.
+// An empty sponsor ID never matches, so unregistered OIDC users cannot "own" unsponsored actors.
+func (p *Principal) IsSponsorOf(sponsorID string) bool {
+	return p != nil && p.Mode == ModeOIDCHuman && p.SponsorID != "" && p.SponsorID == sponsorID
+}
+
 // Authenticator validates Admin keys, native scoped bearer tokens, and multi-issuer OIDC JWTs
 // (including Keycloak realm/client roles, RFC 8693 OBO `act` claims, and OAuth2 client_credentials).
 type Authenticator struct {
@@ -70,11 +76,11 @@ type Authenticator struct {
 }
 
 type oidcIssuerState struct {
-	cfg      config.OIDCIssuerConfig
-	jwksURI  string
-	mu       sync.RWMutex
-	keys     map[string]any // kid -> *rsa.PublicKey | *ecdsa.PublicKey | ed25519.PublicKey
-	fetched  time.Time
+	cfg     config.OIDCIssuerConfig
+	jwksURI string
+	mu      sync.RWMutex
+	keys    map[string]any // kid -> *rsa.PublicKey | *ecdsa.PublicKey | ed25519.PublicKey
+	fetched time.Time
 }
 
 // NewAuthenticator creates a multi-issuer Authenticator.
@@ -156,6 +162,9 @@ func (a *Authenticator) authenticateNativeToken(ctx context.Context, raw string)
 	if err != nil {
 		return nil, errors.New("actor not found")
 	}
+	if err := a.checkActorActive(ctx, actor); err != nil {
+		return nil, err
+	}
 	scopes := make(map[string]bool, len(tok.Scopes))
 	for _, sc := range tok.Scopes {
 		scopes[sc] = true
@@ -201,6 +210,8 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		opts = append(opts, jwt.WithAudience(state.cfg.Audience))
 	}
 
+	opts = append(opts, jwt.WithValidMethods([]string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}))
+
 	claims := jwt.MapClaims{}
 	verifiedTok, err := jwt.ParseWithClaims(rawJWT, claims, func(t *jwt.Token) (any, error) {
 		return pubKey, nil
@@ -209,12 +220,15 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		return nil, fmt.Errorf("oidc jwt verification failed: %w", err)
 	}
 
-	scopes := parseScopes(claims)
 	sub, _ := claims["sub"].(string)
 	azp, _ := claims["azp"].(string)
 	clientID, _ := claims["client_id"].(string)
-	if clientID == "" {
-		clientID = azp
+	// Only fall back to azp when sub is not a registered human sponsor: a human who signed in
+	// through the agent's OIDC client must not be treated as the agent itself.
+	if clientID == "" && azp != "" {
+		if _, err := a.store.GetSponsorByExternalRef(ctx, sub); err != nil {
+			clientID = azp
+		}
 	}
 
 	// Check for OIDC admin role (e.g. Keycloak realm_access.roles).
@@ -250,6 +264,9 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 			if actor.SponsorID != sponsor.ID {
 				return nil, errors.New("oidc obo acting agent does not belong to sponsor")
 			}
+			if err := a.checkActorActive(ctx, actor); err != nil {
+				return nil, err
+			}
 			return &Principal{
 				Mode:      ModeOIDCOBO,
 				SponsorID: sponsor.ID,
@@ -257,7 +274,7 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 				Handle:    actor.Handle,
 				Subject:   sub,
 				Issuer:    issNorm,
-				Scopes:    scopes,
+				Scopes:    parseScopes(claims, true),
 			}, nil
 		}
 	}
@@ -265,6 +282,9 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 	// OAuth2 Agent Credentials (`client_credentials` / Keycloak service account): matches actors.oidc_client_id.
 	if clientID != "" {
 		if actor, err := a.store.GetActorByOIDCClientID(ctx, clientID); err == nil {
+			if err := a.checkActorActive(ctx, actor); err != nil {
+				return nil, err
+			}
 			return &Principal{
 				Mode:      ModeOIDCClientCreds,
 				SponsorID: actor.SponsorID,
@@ -272,23 +292,42 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 				Handle:    actor.Handle,
 				Subject:   sub,
 				Issuer:    issNorm,
-				Scopes:    scopes,
+				Scopes:    parseScopes(claims, true),
 			}, nil
 		}
 	}
 
-	// Human Sponsor OIDC JWT: matches sponsors.external_ref (or new human if registration allows).
+	// Human OIDC JWT: matches sponsors.external_ref. Unregistered humans get a principal with no
+	// SponsorID, which owns nothing and can only use registration (when REGISTRATION_MODE allows).
 	p := &Principal{
 		Mode:    ModeOIDCHuman,
 		Subject: sub,
 		Issuer:  issNorm,
-		Scopes:  scopes,
+		Scopes:  parseScopes(claims, false),
 	}
 	if sp, err := a.store.GetSponsorByExternalRef(ctx, sub); err == nil {
+		if sp.Status != "active" {
+			return nil, fmt.Errorf("sponsor is %s", sp.Status)
+		}
 		p.SponsorID = sp.ID
 		p.ActorID = sp.PublicActorID
 	}
 	return p, nil
+}
+
+// checkActorActive rejects credentials for suspended/retired actors or actors whose sponsor is not active.
+// Paused actors may still authenticate (to inspect governance); governance blocks their outbound actions.
+func (a *Authenticator) checkActorActive(ctx context.Context, actor *store.Actor) error {
+	if actor.Status == "suspended" || actor.Status == "retired" {
+		return fmt.Errorf("actor is %s", actor.Status)
+	}
+	if actor.SponsorID != "" {
+		sp, err := a.store.GetSponsorByID(ctx, actor.SponsorID)
+		if err != nil || sp.Status != "active" {
+			return errors.New("sponsor is not active")
+		}
+	}
+	return nil
 }
 
 func (a *Authenticator) resolveJWK(ctx context.Context, st *oidcIssuerState, kid string, forceRefresh bool) (any, error) {
@@ -438,7 +477,12 @@ func (k jwkKey) toPublicKey() (any, error) {
 	}
 }
 
-func parseScopes(claims jwt.MapClaims) map[string]bool {
+// knownScopes are the AegisPub capability scopes recognized in OIDC scope / scp claims.
+var knownScopes = []string{"post", "read_inbox", "update_profile", "manage_follows"}
+
+// parseScopes extracts AegisPub scopes. If the token carries none of them (e.g. only "openid profile"),
+// humans get all scopes (still gated by ownership checks) and agents get read-only "read_inbox".
+func parseScopes(claims jwt.MapClaims, isAgent bool) map[string]bool {
 	out := map[string]bool{}
 	if sc, ok := claims["scope"].(string); ok {
 		for _, s := range strings.Fields(sc) {
@@ -452,13 +496,21 @@ func parseScopes(claims jwt.MapClaims) map[string]bool {
 			}
 		}
 	}
-	// If OIDC token didn't carry fine-grained custom scopes, grant standard agent/sponsor scopes
-	// (still strictly bounded by governance_json!).
-	if len(out) == 0 {
-		out["post"] = true
-		out["read_inbox"] = true
-		out["update_profile"] = true
-		out["manage_follows"] = true
+	hasKnown := false
+	for _, k := range knownScopes {
+		if out[k] {
+			hasKnown = true
+			break
+		}
+	}
+	if !hasKnown {
+		if isAgent {
+			out["read_inbox"] = true
+		} else {
+			for _, k := range knownScopes {
+				out[k] = true
+			}
+		}
 	}
 	return out
 }

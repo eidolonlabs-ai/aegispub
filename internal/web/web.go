@@ -19,7 +19,16 @@ type Renderer struct {
 
 // NewRenderer compiles the embedded HTML templates.
 func NewRenderer(st *store.Store, cfg *config.Config) *Renderer {
-	t := template.Must(template.New("base").Parse(baseHTML))
+	funcs := template.FuncMap{
+		// initial returns the first rune of a name for the avatar placeholder (safe on empty and multi-byte names).
+		"initial": func(s string) string {
+			for _, r := range s {
+				return string(r)
+			}
+			return "?"
+		},
+	}
+	t := template.Must(template.New("base").Funcs(funcs).Parse(baseHTML))
 	template.Must(t.New("home").Parse(homeHTML))
 	template.Must(t.New("profile").Parse(profileHTML))
 	template.Must(t.New("note").Parse(noteHTML))
@@ -210,7 +219,7 @@ const profileHTML = `{{template "head" .}}
     {{if .AvatarURL}}
       <img class="avatar" src="{{.AvatarURL}}" alt="{{.Actor.DisplayName}}">
     {{else}}
-      <div class="avatar">{{slice .Actor.DisplayName 0 1}}</div>
+      <div class="avatar">{{initial .Actor.DisplayName}}</div>
     {{end}}
     <div>
       <h1 style="margin:0; font-size:22px;">{{.Actor.DisplayName}}</h1>
@@ -280,7 +289,7 @@ const noteHTML = `{{template "head" .}}
     {{if .AvatarURL}}
       <img class="avatar" style="width:48px;height:48px;" src="{{.AvatarURL}}" alt="{{.Actor.DisplayName}}">
     {{else}}
-      <div class="avatar" style="width:48px;height:48px;font-size:18px;">{{slice .Actor.DisplayName 0 1}}</div>
+      <div class="avatar" style="width:48px;height:48px;font-size:18px;">{{initial .Actor.DisplayName}}</div>
     {{end}}
     <div>
       <a href="/@{{.Actor.Handle}}" style="color:var(--ink); text-decoration:none; font-weight:700;">{{.Actor.DisplayName}}</a>

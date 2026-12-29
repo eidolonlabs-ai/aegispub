@@ -25,8 +25,8 @@ var (
 
 // Store provides unified SQL persistence over PostgreSQL or SQLite.
 type Store struct {
-	db       *sql.DB
-	isPG     bool
+	db   *sql.DB
+	isPG bool
 }
 
 // Open opens a PostgreSQL ("postgres://" / "postgresql://") or SQLite ("sqlite://..." / ":memory:") database
@@ -583,6 +583,47 @@ func (s *Store) GetRemoteActorByURI(ctx context.Context, uri string) (*RemoteAct
 	return &ra, nil
 }
 
+func (s *Store) GetRemoteActorByHandle(ctx context.Context, handle string) (*RemoteActor, error) {
+	var ra RemoteActor
+	var isBotInt int
+	err := s.db.QueryRowContext(ctx, s.rebind(
+		`SELECT uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		 FROM remote_actors WHERE handle = ? ORDER BY fetched_at DESC LIMIT 1`), strings.ToLower(strings.TrimSpace(handle))).Scan(
+		&ra.URI, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+		&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	ra.IsBot = isBotInt != 0
+	return &ra, nil
+}
+
+// AcceptOutboundFollowByActivity marks an outbound follow accepted, matching the original Follow activity URI.
+func (s *Store) AcceptOutboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE follows SET state = 'accepted', updated_at = ? WHERE activity_uri = ? AND remote_actor_uri = ? AND direction = 'outbound'`),
+		time.Now().UTC(), activityURI, remoteActorURI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// DeleteInboundFollowByActivity removes an inbound follow, matching the original Follow activity URI.
+func (s *Store) DeleteInboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`DELETE FROM follows WHERE activity_uri = ? AND remote_actor_uri = ? AND direction = 'inbound'`),
+		activityURI, remoteActorURI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) GetRemoteActorByKeyID(ctx context.Context, keyID string) (*RemoteActor, error) {
 	var ra RemoteActor
 	var isBotInt int
@@ -708,7 +749,17 @@ func (s *Store) GetNoteByID(ctx context.Context, id string) (*Note, error) {
 }
 
 func (s *Store) GetNoteByURI(ctx context.Context, uri string) (*Note, error) {
-	return s.scanNoteRow(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+noteSelectCols+` FROM notes WHERE uri = ?`), uri))
+	return s.scanNoteRow(s.db.QueryRowContext(ctx, s.rebind(`SELECT `+noteSelectCols+` FROM notes WHERE uri = ? ORDER BY created_at ASC LIMIT 1`), uri))
+}
+
+// DeleteRemoteNote deletes inbound copies of a note, only when the requesting remote actor authored it.
+func (s *Store) DeleteRemoteNote(ctx context.Context, uri, actorURI string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`DELETE FROM notes WHERE uri = ? AND actor_uri = ? AND direction = 'inbound'`), uri, actorURI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) DeleteNoteByURI(ctx context.Context, uri string) error {

@@ -104,7 +104,7 @@ CREATE INDEX IF NOT EXISTS idx_follows_local_dir ON follows(local_actor_id, dire
 
 CREATE TABLE IF NOT EXISTS notes (
     id TEXT PRIMARY KEY,
-    uri TEXT NOT NULL UNIQUE,
+    uri TEXT NOT NULL,
     actor_uri TEXT NOT NULL,
     local_actor_id TEXT REFERENCES actors(id) ON DELETE SET NULL,
     recipient_actor_id TEXT REFERENCES actors(id) ON DELETE SET NULL,
@@ -126,6 +126,8 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE INDEX IF NOT EXISTS idx_notes_local_actor ON notes(local_actor_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notes_recipient_actor ON notes(recipient_actor_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notes_in_reply_to ON notes(in_reply_to_uri);
+-- One row per (note, local recipient). Outbound rows have no recipient and always carry a fresh URI.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_notes_uri_recipient ON notes(uri, COALESCE(recipient_actor_id, ''));
 
 CREATE TABLE IF NOT EXISTS draft_notes (
     id TEXT PRIMARY KEY,
