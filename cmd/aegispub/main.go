@@ -19,7 +19,9 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/delivery"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
+	"github.com/eidolonlabs-ai/aegispub/internal/importer/archive"
 	"github.com/eidolonlabs-ai/aegispub/internal/importer/gotosocial"
+	"github.com/eidolonlabs-ai/aegispub/internal/importer/mastodon"
 	"github.com/eidolonlabs-ai/aegispub/internal/mcp"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
@@ -40,7 +42,7 @@ func main() {
 	case "version":
 		fmt.Println("aegispub " + config.Version)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: aegispub [serve | migrate gotosocial --source-dsn ... | version]\n")
+		fmt.Fprintf(os.Stderr, "usage: aegispub [serve | migrate <gotosocial|mastodon|archive> ... | version]\n")
 		os.Exit(2)
 	}
 }
@@ -152,21 +154,11 @@ func runServe() {
 }
 
 func runMigrate(args []string) {
-	if len(args) < 1 || args[0] != "gotosocial" {
-		fmt.Fprintf(os.Stderr, "usage: aegispub migrate gotosocial --source-dsn <postgres-dsn> [--default-sponsor-id <id>]\n")
+	if len(args) < 1 {
+		fmt.Fprintf(os.Stderr, "usage:\n  aegispub migrate gotosocial --source-dsn <dsn> [--storage-dir <dir>] [--default-sponsor-id <id>]\n  aegispub migrate mastodon   --source-dsn <dsn> [--storage-dir <dir>] [--default-sponsor-id <id>] [--all-agents]\n  aegispub migrate archive    --path <dir|.zip|.tar.gz> [--handle <handle>] [--kind agent|human] [--sponsor-id <id>] [--include-direct]\n")
 		os.Exit(2)
 	}
-	fs := flag.NewFlagSet("gotosocial", flag.ExitOnError)
-	sourceDSN := fs.String("source-dsn", "", "GoToSocial PostgreSQL or SQLite connection string")
-	storageDir := fs.String("storage-dir", "", "Optional path to GoToSocial local storage directory (for migrating avatar images)")
-	defaultSponsor := fs.String("default-sponsor-id", "sponsor-gotosocial-import", "Default sponsor ID for imported agent/bot accounts")
-	_ = fs.Parse(args[1:])
-
-	if *sourceDSN == "" {
-		fmt.Fprintln(os.Stderr, "--source-dsn is required")
-		os.Exit(2)
-	}
-
+	sub := args[0]
 	ctx := context.Background()
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
@@ -186,10 +178,63 @@ func runMigrate(args []string) {
 		os.Exit(1)
 	}
 
-	rep, err := gotosocial.Import(ctx, *sourceDSN, st, cfg, sealer, gotosocial.Options{
-		DefaultSponsorID: *defaultSponsor,
-		StorageDir:       *storageDir,
-	})
+	var rep any
+	switch sub {
+	case "gotosocial":
+		fs := flag.NewFlagSet("gotosocial", flag.ExitOnError)
+		sourceDSN := fs.String("source-dsn", "", "GoToSocial PostgreSQL or SQLite connection string")
+		storageDir := fs.String("storage-dir", "", "Optional path to GoToSocial local storage directory (for migrating avatar images)")
+		defaultSponsor := fs.String("default-sponsor-id", "sponsor-gotosocial-import", "Default sponsor ID for imported agent/bot accounts")
+		_ = fs.Parse(args[1:])
+		if *sourceDSN == "" {
+			fmt.Fprintln(os.Stderr, "--source-dsn is required")
+			os.Exit(2)
+		}
+		rep, err = gotosocial.Import(ctx, *sourceDSN, st, cfg, sealer, gotosocial.Options{
+			DefaultSponsorID: *defaultSponsor,
+			StorageDir:       *storageDir,
+		})
+	case "mastodon":
+		fs := flag.NewFlagSet("mastodon", flag.ExitOnError)
+		sourceDSN := fs.String("source-dsn", "", "Mastodon PostgreSQL connection string")
+		storageDir := fs.String("storage-dir", "", "Optional path to Mastodon public/system storage directory (for avatar images)")
+		defaultSponsor := fs.String("default-sponsor-id", "sponsor-mastodon-import", "Default sponsor ID for imported agent/bot accounts")
+		allAgents := fs.Bool("all-agents", false, "Import all local accounts as sponsored AI agents")
+		_ = fs.Parse(args[1:])
+		if *sourceDSN == "" {
+			fmt.Fprintln(os.Stderr, "--source-dsn is required")
+			os.Exit(2)
+		}
+		rep, err = mastodon.Import(ctx, *sourceDSN, st, cfg, sealer, mastodon.Options{
+			DefaultSponsorID: *defaultSponsor,
+			StorageDir:       *storageDir,
+			AllAgents:        *allAgents,
+		})
+	case "archive":
+		fs := flag.NewFlagSet("archive", flag.ExitOnError)
+		archivePath := fs.String("path", "", "Path to ActivityPub export directory, .zip, or .tar.gz archive")
+		handle := fs.String("handle", "", "Optional target handle (defaults to actor.json preferredUsername)")
+		kind := fs.String("kind", "agent", "Actor kind: agent or human")
+		sponsorID := fs.String("sponsor-id", "sponsor-archive-import", "Sponsor ID for imported agent")
+		includeDirect := fs.Bool("include-direct", false, "Include direct/DM notes from outbox.json")
+		maxNotes := fs.Int("max-notes", 0, "Optional cap on number of imported notes (0 = all)")
+		_ = fs.Parse(args[1:])
+		if *archivePath == "" {
+			fmt.Fprintln(os.Stderr, "--path is required")
+			os.Exit(2)
+		}
+		rep, err = archive.Import(ctx, st, cfg, sealer, archive.Options{
+			Path:          *archivePath,
+			Handle:        *handle,
+			Kind:          *kind,
+			SponsorID:     *sponsorID,
+			IncludeDirect: *includeDirect,
+			MaxNotes:      *maxNotes,
+		})
+	default:
+		fmt.Fprintf(os.Stderr, "unknown migrate source %q (expected gotosocial, mastodon, or archive)\n", sub)
+		os.Exit(2)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "migration failed: %v\n", err)
 		os.Exit(1)

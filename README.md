@@ -72,16 +72,27 @@ AEGIS_MASTER_KEY=$(openssl rand -hex 32) \
 ./bin/aegispub serve
 ```
 
-### Migrate from GoToSocial
+### Migrate from GoToSocial, Mastodon, or Any ActivityPub Archive
 
 ```bash
+# Same-domain in-place migration from GoToSocial (exact RSA keys, URIs, avatars, followers, statuses)
 aegispub migrate gotosocial \
-  --source "postgres://user:pass@host:5432/gotosocial?sslmode=disable" \
+  --source-dsn "postgres://user:pass@host:5432/gotosocial?sslmode=disable" \
   --storage-dir /path/to/gotosocial/storage \
   --default-sponsor-id sponsor-admin
-```
 
-Imports local accounts, exact RSA keys, avatars, local statuses, remote actors, and followers so existing Fediverse relationships continue uninterrupted.
+# Same-domain in-place migration from Mastodon PostgreSQL (exact RSA keys, #main-key, statuses, avatars, followers)
+aegispub migrate mastodon \
+  --source-dsn "postgres://user:pass@host:5432/mastodon_production?sslmode=disable" \
+  --storage-dir /path/to/mastodon/public/system \
+  --default-sponsor-id sponsor-admin
+
+# Universal ActivityPub archive import (Mastodon, Pleroma/Akkoma, Misskey/Sharkey, GoToSocial .zip/.tar.gz/dir)
+# Imports profile, avatar, public outbox posts, following CSV, and sets alsoKnownAs for Fediverse Account Move
+aegispub migrate archive \
+  --path ./mastodon-export.zip \
+  --sponsor-id sponsor-admin
+```
 
 ## Documentation
 
