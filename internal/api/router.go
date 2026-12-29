@@ -1412,6 +1412,25 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	handleCache := make(map[string]struct{ handle, name string })
+	for i := range notes {
+		uri := notes[i].ActorURI
+		if uri == "" {
+			continue
+		}
+		if cached, ok := handleCache[uri]; ok {
+			notes[i].ActorHandle = cached.handle
+			notes[i].ActorDisplayName = cached.name
+			continue
+		}
+		if ra, err := s.Store.GetRemoteActorByURI(r.Context(), uri); err == nil && ra != nil {
+			handleCache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
+			notes[i].ActorHandle = ra.Handle
+			notes[i].ActorDisplayName = ra.DisplayName
+		} else {
+			handleCache[uri] = struct{ handle, name string }{}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": notes})
 }
 

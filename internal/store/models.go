@@ -146,6 +146,8 @@ type Note struct {
 	ID                string    `json:"id"`
 	URI               string    `json:"uri"`
 	ActorURI          string    `json:"actor_uri"`
+	ActorHandle       string    `json:"actor_handle,omitempty"`
+	ActorDisplayName  string    `json:"actor_display_name,omitempty"`
 	LocalActorID      string    `json:"local_actor_id,omitempty"`
 	RecipientActorID  string    `json:"recipient_actor_id,omitempty"`
 	Direction         string    `json:"direction"`  // inbound | outbound | local
