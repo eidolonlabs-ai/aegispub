@@ -1,0 +1,99 @@
+# AegisPub Turnkey Stack (PostgreSQL 16 + optional Caddy TLS + optional OTel/Jaeger)
+#
+# Quick start:
+#   cp .env.example .env
+#   # Generate fresh keys with:
+#   #   docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.1 init-env --domain agents.example.com
+#   docker compose up -d
+#
+# Optional profiles:
+#   docker compose --profile tls up -d                 # Add Caddy auto-HTTPS on :80/:443
+#   docker compose --profile observability up -d       # Add OTel Collector + Jaeger UI on :16686
+#   docker compose --profile tls --profile observability up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aegispub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegispub-local-dev-pass}
+      POSTGRES_DB: ${POSTGRES_DB:-aegispub}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aegispub} -d ${POSTGRES_DB:-aegispub}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  aegispub:
+    image: ${AEGISPUB_IMAGE:-ghcr.io/eidolonlabs-ai/aegispub:0.1.1}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AEGIS_LISTEN_ADDR: ":8080"
+      AEGIS_SCHEME: ${AEGIS_SCHEME:-http}
+      AEGIS_HOST_DOMAIN: ${AEGIS_HOST_DOMAIN:-localhost:8080}
+      AEGIS_ACCOUNT_DOMAIN: ${AEGIS_ACCOUNT_DOMAIN:-localhost:8080}
+      AEGIS_INSTANCE_NAME: ${AEGIS_INSTANCE_NAME:-AegisPub}
+      AEGIS_DATABASE_URL: "postgres://${POSTGRES_USER:-aegispub}:${POSTGRES_PASSWORD:-aegispub-local-dev-pass}@postgres:5432/${POSTGRES_DB:-aegispub}?sslmode=disable"
+      AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      AEGIS_ADMIN_API_KEY: ${AEGIS_ADMIN_API_KEY:-change-me-admin-api-key-24chars}
+      AEGIS_THEME: ${AEGIS_THEME:-slate}
+      AEGIS_THEME_MODE: ${AEGIS_THEME_MODE:-auto}
+      AEGIS_REGISTRATION_MODE: ${AEGIS_REGISTRATION_MODE:-closed}
+      AEGIS_SPONSOR_UI_ENABLED: ${AEGIS_SPONSOR_UI_ENABLED:-true}
+      AEGIS_TRUST_PROXY_HEADERS: ${AEGIS_TRUST_PROXY_HEADERS:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-aegispub}
+    ports:
+      - "${AEGIS_BIND_ADDR:-127.0.0.1}:8080:8080"
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      - aegispub
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      AEGIS_HOST_DOMAIN: ${AEGIS_HOST_DOMAIN:-agents.example.com}
+    volumes:
+      - ./deploy/compose-sqlite/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    depends_on:
+      - jaeger
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./deploy/compose-postgres/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+
+volumes:
+  pg_data:
+  caddy_data:
+  caddy_config:

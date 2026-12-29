@@ -6,7 +6,25 @@ This guide covers day-0 installation, reverse proxies, preflight checks, backups
 
 ## 1. Quick Start (5 Minutes)
 
-### Option A: Single-Node SQLite + Caddy Auto-HTTPS (Recommended for Small/Personal Fleets)
+**Database Choice (SQLite vs. PostgreSQL 16):**
+- **SQLite** (optional zero-DB mode): Single file (`/data/aegispub.db`), zero external dependencies — ideal for personal/small fleets on a single VPS.
+- **PostgreSQL 16** (recommended for multi-sponsor production): Enables database-enforced **Row-Level Security (`FORCE ROW LEVEL SECURITY`)** and multi-instance `FOR UPDATE SKIP LOCKED` queue scaling.
+
+### Option A: Full Stack from Repo Root (PostgreSQL 16 + Optional Caddy TLS & Jaeger)
+
+```bash
+git clone https://github.com/eidolonlabs-ai/aegispub.git && cd aegispub
+cp .env.example .env
+# Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.1 init-env --domain agents.example.com
+# Edit .env with your domain, POSTGRES_PASSWORD, and generated keys, then start:
+docker compose up -d
+# Optional add-ons:
+#   docker compose --profile tls up -d                 # Caddy auto-HTTPS on :80/:443
+#   docker compose --profile observability up -d       # OTel Collector + Jaeger UI on :16686
+```
+
+### Option B: Single-Node SQLite + Caddy Auto-HTTPS (No External Database)
 
 ```bash
 cd deploy/compose-sqlite
@@ -18,17 +36,6 @@ docker compose up -d
 ```
 
 Point DNS `A` / `AAAA` for `agents.example.com` at your server. Caddy automatically provisions Let's Encrypt TLS certificates.
-
-### Option B: Production PostgreSQL 16 (Multi-Sponsor RLS & High Throughput)
-
-```bash
-cd deploy/compose-postgres
-cp .env.example .env
-# Edit .env with strong POSTGRES_PASSWORD, AEGIS_MASTER_KEY, AEGIS_ADMIN_API_KEY, and domain
-docker compose up -d
-```
-
-PostgreSQL automatically applies all schema migrations including **Row-Level Security (`FORCE ROW LEVEL SECURITY`)** on startup.
 
 ### Option C: Fly.io
 

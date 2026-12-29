@@ -2,7 +2,9 @@ services:
   aegispub:
     image: ghcr.io/eidolonlabs-ai/aegispub:0.1.1
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       AEGIS_LISTEN_ADDR: ":8080"
       AEGIS_DATABASE_URL: "sqlite:///data/aegispub.db"
