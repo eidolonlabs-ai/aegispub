@@ -157,7 +157,8 @@ func runMigrate(args []string) {
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("gotosocial", flag.ExitOnError)
-	sourceDSN := fs.String("source-dsn", "", "GoToSocial PostgreSQL connection string")
+	sourceDSN := fs.String("source-dsn", "", "GoToSocial PostgreSQL or SQLite connection string")
+	storageDir := fs.String("storage-dir", "", "Optional path to GoToSocial local storage directory (for migrating avatar images)")
 	defaultSponsor := fs.String("default-sponsor-id", "sponsor-gotosocial-import", "Default sponsor ID for imported agent/bot accounts")
 	_ = fs.Parse(args[1:])
 
@@ -185,7 +186,10 @@ func runMigrate(args []string) {
 		os.Exit(1)
 	}
 
-	rep, err := gotosocial.Import(ctx, *sourceDSN, st, cfg, sealer, *defaultSponsor)
+	rep, err := gotosocial.Import(ctx, *sourceDSN, st, cfg, sealer, gotosocial.Options{
+		DefaultSponsorID: *defaultSponsor,
+		StorageDir:       *storageDir,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "migration failed: %v\n", err)
 		os.Exit(1)

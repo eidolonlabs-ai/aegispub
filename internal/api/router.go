@@ -83,6 +83,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /users/{handle}/followers", s.handleFollowersCollection)
 	mux.HandleFunc("GET /users/{handle}/following", s.handleFollowingCollection)
 	mux.HandleFunc("GET /users/{handle}/notes/{id}", s.handleNoteGet)
+	// Preserve migrated GoToSocial status permalinks (/users/{handle}/statuses/{id}).
+	mux.HandleFunc("GET /users/{handle}/statuses/{id}", s.handleNoteGet)
 	mux.HandleFunc("POST /users/{handle}/inbox", func(w http.ResponseWriter, r *http.Request) {
 		s.AP.HandleInbox(w, r, r.PathValue("handle"))
 	})
@@ -461,6 +463,10 @@ func (s *Server) handleNoteGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	note, err := s.Store.GetNoteByID(r.Context(), noteID)
+	if err != nil {
+		// Fall back to URI lookup for migrated GoToSocial /users/{handle}/statuses/{id} permalinks.
+		note, err = s.Store.GetNoteByURI(r.Context(), s.Cfg.BaseURL()+r.URL.Path)
+	}
 	if err != nil || note.LocalActorID != actor.ID || (note.Visibility != "public" && note.Visibility != "unlisted") {
 		http.NotFound(w, r)
 		return

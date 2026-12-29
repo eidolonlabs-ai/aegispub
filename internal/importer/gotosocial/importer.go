@@ -13,14 +13,19 @@ package gotosocial
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"html"
 	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -48,15 +53,23 @@ type Report struct {
 	LocalActorsImported  int      `json:"local_actors_imported"`
 	AgentsImported       int      `json:"agents_imported"`
 	HumansImported       int      `json:"humans_imported"`
+	AvatarsImported      int      `json:"avatars_imported"`
+	NotesImported        int      `json:"notes_imported"`
 	RetiredImported      int      `json:"retired_handles_imported"`
 	RemoteActorsImported int      `json:"remote_actors_imported"`
 	FollowsImported      int      `json:"follows_imported"`
 	Skipped              []string `json:"skipped,omitempty"`
 }
 
+// Options configures optional GoToSocial migration features (such as local avatar storage).
+type Options struct {
+	DefaultSponsorID string
+	StorageDir       string // optional path to GoToSocial's local storage root (for avatar images)
+}
+
 // Import connects to a GoToSocial PostgreSQL or SQLite database and imports it into AegisPub.
 // Pass a postgres:// / postgresql:// DSN for Postgres, or sqlite:///path/to/sqlite.db (or a plain file path) for SQLite.
-func Import(ctx context.Context, gtsDSN string, dst *store.Store, cfg *config.Config, sealer *crypto.Sealer, defaultSponsorID string) (*Report, error) {
+func Import(ctx context.Context, gtsDSN string, dst *store.Store, cfg *config.Config, sealer *crypto.Sealer, opts Options) (*Report, error) {
 	low := strings.ToLower(strings.TrimSpace(gtsDSN))
 	driver := "sqlite"
 	dsn := strings.TrimPrefix(strings.TrimSpace(gtsDSN), "sqlite://")
@@ -72,13 +85,19 @@ func Import(ctx context.Context, gtsDSN string, dst *store.Store, cfg *config.Co
 	if err := src.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("ping gotosocial db (%s): %w", driver, err)
 	}
-	return ImportFromDB(ctx, src, dst, cfg, sealer, defaultSponsorID)
+	return ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, opts)
 }
 
-// ImportFromDB imports local accounts (with their exact RSA keys), suspended handles, remote actors,
-// and follows. Only portable SQL (CAST ... AS TEXT) is used so tests can run on a SQLite fixture.
+// ImportFromDB imports with default options (used by tests).
 func ImportFromDB(ctx context.Context, src *sql.DB, dst *store.Store, cfg *config.Config, sealer *crypto.Sealer, defaultSponsorID string) (*Report, error) {
+	return ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, Options{DefaultSponsorID: defaultSponsorID})
+}
+
+// ImportFromDBWithOptions imports local accounts (with exact RSA keys & optional avatars), suspended handles,
+// local statuses, remote actors, and follows.
+func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store, cfg *config.Config, sealer *crypto.Sealer, opts Options) (*Report, error) {
 	rep := &Report{}
+	defaultSponsorID := opts.DefaultSponsorID
 	if defaultSponsorID == "" {
 		defaultSponsorID = "sponsor-gotosocial-import"
 	}
@@ -271,7 +290,121 @@ func ImportFromDB(ctx context.Context, src *sql.DB, dst *store.Store, cfg *confi
 			}
 		}
 	}
-	return rep, fRows.Err()
+	if err := fRows.Err(); err != nil {
+		return rep, err
+	}
+
+	// 4. Import avatars from local GoToSocial storage if --storage-dir was provided.
+	if opts.StorageDir != "" {
+		avRows, err := src.QueryContext(ctx, `
+			SELECT a.id, COALESCE(m.file_path, ''), COALESCE(m.file_content_type, '')
+			FROM accounts a
+			JOIN media_attachments m ON m.id = a.avatar_media_attachment_id
+			WHERE (a.domain IS NULL OR a.domain = '') AND a.avatar_media_attachment_id IS NOT NULL`)
+		if err == nil {
+			storageRoot := filepath.Clean(opts.StorageDir)
+			for avRows.Next() {
+				var gtsID, relPath, ct string
+				if err := avRows.Scan(&gtsID, &relPath, &ct); err != nil {
+					break
+				}
+				localID, ok := gtsIDToLocalID[gtsID]
+				if !ok || relPath == "" {
+					continue
+				}
+				fullPath := filepath.Clean(filepath.Join(storageRoot, relPath))
+				if !strings.HasPrefix(fullPath, storageRoot+string(os.PathSeparator)) {
+					continue
+				}
+				data, err := os.ReadFile(fullPath)
+				if err != nil || len(data) == 0 || len(data) > 5<<20 {
+					continue
+				}
+				if ct != "image/png" && ct != "image/jpeg" && ct != "image/webp" {
+					ct = http.DetectContentType(data)
+				}
+				sum := sha256.Sum256(data)
+				etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+				if err := dst.PutAvatar(ctx, localID, ct, etag, data); err == nil {
+					if actor, err := dst.GetActorByID(ctx, localID); err == nil {
+						actor.AvatarContentType = ct
+						actor.AvatarETag = etag
+						if err := dst.UpdateActor(ctx, actor); err == nil {
+							rep.AvatarsImported++
+						}
+					}
+				}
+			}
+			avRows.Close()
+		}
+	}
+
+	// 5. Import local statuses (preserving URIs, visibility, timestamps, and content warnings).
+	sRows, err := src.QueryContext(ctx, `
+		SELECT account_id, uri, COALESCE(account_uri, ''), COALESCE(in_reply_to_uri, ''),
+		       COALESCE(content, ''), COALESCE(text, ''), COALESCE(content_warning, ''),
+		       visibility, created_at
+		FROM statuses
+		WHERE local = true AND (boost_of_id IS NULL OR boost_of_id = '')
+		ORDER BY created_at ASC`)
+	if err == nil {
+		for sRows.Next() {
+			var gtsAcctID, uri, acctURI, inReplyTo, contentHTML, textRaw, cw string
+			var visInt int
+			var createdAt time.Time
+			if err := sRows.Scan(&gtsAcctID, &uri, &acctURI, &inReplyTo, &contentHTML, &textRaw, &cw, &visInt, &createdAt); err != nil {
+				break
+			}
+			localID, ok := gtsIDToLocalID[gtsAcctID]
+			if !ok || uri == "" {
+				continue
+			}
+			vis := mapGTSVisibility(visInt)
+			plain := strings.TrimSpace(textRaw)
+			if plain == "" {
+				plain = strings.TrimSpace(html.UnescapeString(tagRE.ReplaceAllString(contentHTML, " ")))
+			}
+			if plain == "" {
+				continue
+			}
+			if err := dst.CreateNote(ctx, &store.Note{
+				ID:                uuid.NewString(),
+				URI:               uri,
+				ActorURI:          acctURI,
+				LocalActorID:      localID,
+				Direction:         "outbound",
+				Visibility:        vis,
+				InReplyToURI:      inReplyTo,
+				ContentHTML:       contentHTML,
+				ContentText:       plain,
+				SummaryCW:         cw,
+				SenderIsBot:       true,
+				TrustTier:         "local",
+				SignatureVerified: true,
+				CreatedAt:         createdAt.UTC(),
+			}); err == nil {
+				rep.NotesImported++
+			}
+		}
+		sRows.Close()
+	}
+
+	return rep, nil
+}
+
+func mapGTSVisibility(v int) string {
+	switch v {
+	case 2:
+		return "public"
+	case 3:
+		return "unlisted"
+	case 4, 5:
+		return "followers"
+	case 6:
+		return "direct"
+	default:
+		return "unlisted"
+	}
 }
 
 // gtsRSAKey mirrors the exported fields encoding/json writes for rsa.PrivateKey / rsa.PublicKey.
