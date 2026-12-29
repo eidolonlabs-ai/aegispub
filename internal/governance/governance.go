@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -487,15 +488,20 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 				if targetURI != "" {
 					lastInbound, _ = e.Store.LastInboundFrom(ctx, actor.ID, targetURI)
 				}
-				// Replying to a verified inbound note sent to this agent is never a cold DM,
-				// even when the remote sender does not follow the agent yet.
+				// Replying to a verified inbound note sent to this agent is never a cold DM
+				// to THAT sender, even when they do not follow the agent yet. Verify the current
+				// mention target actually matches parent.ActorURI so an agent cannot piggyback
+				// an unrelated stranger onto an inbound reply.
 				repliedToInbound := false
 				if req.InReplyToURI != "" {
 					if parent, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && parent != nil &&
 						parent.Direction == "inbound" && parent.RecipientActorID == actor.ID {
-						repliedToInbound = true
-						if lastInbound.IsZero() || parent.CreatedAt.After(lastInbound) {
-							lastInbound = parent.CreatedAt
+						if (targetURI != "" && strings.EqualFold(targetURI, parent.ActorURI)) ||
+							(targetURI == "" && mentionMatchesActorURI(m, parent.ActorURI)) {
+							repliedToInbound = true
+							if lastInbound.IsZero() || parent.CreatedAt.After(lastInbound) {
+								lastInbound = parent.CreatedAt
+							}
 						}
 					}
 				}
@@ -648,4 +654,30 @@ func (e *Engine) resolveHandleURI(ctx context.Context, handle string) string {
 		return ra.URI
 	}
 	return ""
+}
+
+// mentionMatchesActorURI reports whether a mention ("@user@host" or actor URI) matches actorURI
+// when the remote actor cache does not yet have an entry for that handle.
+func mentionMatchesActorURI(mention, actorURI string) bool {
+	m := strings.TrimSpace(mention)
+	if m == "" || actorURI == "" {
+		return false
+	}
+	if strings.EqualFold(m, actorURI) {
+		return true
+	}
+	h := strings.ToLower(strings.TrimPrefix(m, "@"))
+	user, domain, ok := strings.Cut(h, "@")
+	if !ok || user == "" || domain == "" {
+		return false
+	}
+	u, err := url.Parse(actorURI)
+	if err != nil || !strings.EqualFold(u.Host, domain) {
+		return false
+	}
+	path := strings.Trim(u.Path, "/")
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		path = path[idx+1:]
+	}
+	return strings.EqualFold(strings.TrimPrefix(path, "@"), user)
 }

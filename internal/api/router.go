@@ -869,6 +869,18 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 	if themeAccent == "" {
 		themeAccent = s.Cfg.ThemeAccent
 	}
+	if agents == nil {
+		agents = []*store.Actor{}
+	}
+	if drafts == nil {
+		drafts = []*store.DraftNote{}
+	}
+	if flags == nil {
+		flags = []*store.AbuseFlag{}
+	}
+	if audit == nil {
+		audit = []*store.AuditEvent{}
+	}
 	resp := map[string]any{
 		"sponsor":             sp,
 		"is_admin":            p.IsAdmin,
@@ -880,8 +892,16 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 		"recent_audit_events": audit,
 	}
 	if p.IsAdmin {
-		resp["domain_policies"], _ = s.Store.ListDomainPolicies(r.Context())
-		resp["blocked_actors"], _ = s.Store.ListBlockedActors(r.Context())
+		dps, _ := s.Store.ListDomainPolicies(r.Context())
+		if dps == nil {
+			dps = []*store.DomainPolicy{}
+		}
+		bas, _ := s.Store.ListBlockedActors(r.Context())
+		if bas == nil {
+			bas = []*store.BlockedActor{}
+		}
+		resp["domain_policies"] = dps
+		resp["blocked_actors"] = bas
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -905,6 +925,9 @@ func (s *Server) handleSponsorFlags(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+	if flags == nil {
+		flags = []*store.AbuseFlag{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"flags": flags})
 }
@@ -1756,6 +1779,9 @@ func (s *Server) handleListDomainPolicies(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if items == nil {
+		items = []*store.DomainPolicy{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"domains": items})
 }
 
@@ -1765,8 +1791,14 @@ func (s *Server) handleUpsertDomainPolicy(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req store.DomainPolicy
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.Domain == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "domain_and_action_required"})
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	req.Domain = strings.ToLower(strings.TrimSpace(req.Domain))
+	req.Action = strings.ToLower(strings.TrimSpace(req.Action))
+	if req.Domain == "" || (req.Action != "block" && req.Action != "silence" && req.Action != "allow") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "domain_and_valid_action_required"})
 		return
 	}
 	if err := s.Store.UpsertDomainPolicy(r.Context(), &req); err != nil {

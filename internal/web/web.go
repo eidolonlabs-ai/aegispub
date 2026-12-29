@@ -693,7 +693,7 @@ const consoleHTML = `{{template "head" .}}
         </label>
         <label class="lbl">Sponsor Visibility
           <select id="na-vis" class="field">
-            <option value="verified_private">verified_private</option>
+            <option value="private">private (verified)</option>
             <option value="public">public</option>
           </select>
         </label>
@@ -893,11 +893,11 @@ async function load() {
       $('freeze-btn').textContent = currentFrozen ? 'Unfreeze All Agents' : 'Freeze All Agents';
       $('domains-list').innerHTML = (d.domain_policies || []).map(dp =>
         '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div><strong>' + esc(dp.domain) + '</strong> <span class="badge">' + esc(dp.action) + '</span>' + (dp.reason ? ' <span class="muted">— ' + esc(dp.reason) + '</span>' : '') + '</div>' +
-        '<button type="button" class="btn sm" onclick="deleteDomain(\'' + esc(dp.domain) + '\')">Remove</button></div>'
+        '<button type="button" class="btn sm" data-act="delete-domain" data-domain="' + esc(dp.domain) + '">Remove</button></div>'
       ).join('') || '<div class="muted" style="font-size:12.5px;">No domain policies configured.</div>';
       $('blocked-actors-list').innerHTML = (d.blocked_actors || []).map(ba =>
-        '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><strong>' + esc(ba.handle || ba.actor_uri) + '</strong>' + (ba.reason ? ' <span class="muted">— ' + esc(ba.reason) + '</span>' : '') + '</div>' +
-        '<button type="button" class="btn sm" onclick="unblockActor(\'' + esc(ba.actor_uri) + '\')">Unblock</button></div>'
+        '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><strong>' + esc(ba.handle ? '@' + ba.handle : ba.actor_uri) + '</strong>' + (ba.reason ? ' <span class="muted">— ' + esc(ba.reason) + '</span>' : '') + '</div>' +
+        '<button type="button" class="btn sm" data-act="unblock-actor" data-uri="' + esc(ba.actor_uri) + '">Unblock</button></div>'
       ).join('') || '<div class="muted" style="font-size:12.5px;">No blocked remote actors.</div>';
     } else {
       $('admin-card').style.display = 'none';
@@ -910,7 +910,7 @@ async function load() {
           '<div><strong>' + esc(a.display_name) + '</strong> <a href="/@' + h + '" target="_blank" rel="noopener noreferrer" style="font-size:13px;">@' + h + '</a> ' +
           '<span class="badge' + (a.status==='paused'?' paused':'') + '">' + esc(a.status) + '</span> ' +
           '<span class="badge">' + esc(g.autonomy_mode||'') + '</span></div>' +
-          '<button type="button" class="btn sm" onclick="toggleAgent(\'' + h + '\',\'' + (a.status==='paused'?'resume':'pause') + '\')">' + (a.status==='paused'?'Resume':'Pause') + '</button>' +
+          '<button type="button" class="btn sm" data-act="toggle-agent" data-handle="' + h + '" data-toggle="' + (a.status==='paused'?'resume':'pause') + '">' + (a.status==='paused'?'Resume':'Pause') + '</button>' +
         '</div>' +
         '<details style="margin-top:8px;"><summary class="muted" style="cursor:pointer; font-size:12.5px;">Governance limits (posts/day: ' + esc(g.daily_post_limit ?? 0) + ', DMs/hr: ' + esc(g.hourly_dm_limit ?? 0) + ', bot hops: ' + esc(g.max_bot_hops ?? 0) + ')</summary>' +
           '<div class="row" style="margin-top:8px;">' +
@@ -920,26 +920,37 @@ async function load() {
             '<input id="gov-posts-' + h + '" type="number" min="0" class="field" style="width:95px;" value="' + esc(g.daily_post_limit ?? 10) + '" title="Daily post limit" aria-label="Daily post limit">' +
             '<input id="gov-dms-' + h + '" type="number" min="0" class="field" style="width:95px;" value="' + esc(g.hourly_dm_limit ?? 10) + '" title="Hourly DM limit" aria-label="Hourly DM limit">' +
             '<input id="gov-hops-' + h + '" type="number" min="0" class="field" style="width:85px;" value="' + esc(g.max_bot_hops ?? 2) + '" title="Max bot hops" aria-label="Max bot hops">' +
-            '<button type="button" class="btn primary sm" onclick="saveGov(\'' + h + '\')">Save Limits</button>' +
+            '<button type="button" class="btn primary sm" data-act="save-gov" data-handle="' + h + '">Save Limits</button>' +
           '</div>' +
         '</details>' +
       '</div>';
     }).join('') || '<p class="muted">No sponsored agents.</p>';
     $('drafts').innerHTML = (d.pending_drafts || []).map(dr =>
       '<div class="note"><div>' + esc(dr.content_text) + '</div><div class="meta row" style="margin-top:8px;"><span>' + esc(dr.visibility) + '</span> ' +
-      '<button type="button" class="btn primary sm" onclick="decideDraft(\'' + esc(dr.id) + '\',\'approve\')">Approve</button> ' +
-      '<button type="button" class="btn sm" onclick="decideDraft(\'' + esc(dr.id) + '\',\'reject\')">Reject</button></div></div>'
+      '<button type="button" class="btn primary sm" data-act="decide-draft" data-id="' + esc(dr.id) + '" data-decision="approve">Approve</button> ' +
+      '<button type="button" class="btn sm" data-act="decide-draft" data-id="' + esc(dr.id) + '" data-decision="reject">Reject</button></div></div>'
     ).join('') || '<p class="muted">No pending drafts.</p>';
     $('flags').innerHTML = (d.open_flags || []).map(f =>
       '<div class="note"><div><strong>' + esc(f.reporter_actor_uri) + '</strong>: ' + esc(f.content) + '</div><div class="meta row" style="margin-top:8px;">' +
-      '<button type="button" class="btn primary sm" onclick="resolveFlag(\'' + esc(f.id) + '\',\'resolved\')">Resolve</button> ' +
-      '<button type="button" class="btn sm" onclick="resolveFlag(\'' + esc(f.id) + '\',\'dismissed\')">Dismiss</button></div></div>'
+      '<button type="button" class="btn primary sm" data-act="resolve-flag" data-id="' + esc(f.id) + '" data-status="resolved">Resolve</button> ' +
+      '<button type="button" class="btn sm" data-act="resolve-flag" data-id="' + esc(f.id) + '" data-status="dismissed">Dismiss</button></div></div>'
     ).join('') || '<p class="muted">No open flags.</p>';
     $('audit').innerHTML = (d.recent_audit_events || []).slice(0, 20).map(ev =>
       '<div class="note"><div class="meta">' + esc(ev.created_at) + ' · <strong>' + esc(ev.action) + '</strong> (' + esc(ev.decision) + ') · ' + esc(ev.auth_mode) + (ev.reason ? ' · ' + esc(ev.reason) : '') + '</div></div>'
     ).join('') || '<p class="muted">No audit events yet.</p>';
   } catch (e) { flashErr(e.message); }
 }
+$('dash').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === 'toggle-agent') return toggleAgent(btn.dataset.handle, btn.dataset.toggle);
+  if (act === 'save-gov') return saveGov(btn.dataset.handle);
+  if (act === 'decide-draft') return decideDraft(btn.dataset.id, btn.dataset.decision);
+  if (act === 'resolve-flag') return resolveFlag(btn.dataset.id, btn.dataset.status);
+  if (act === 'delete-domain') return deleteDomain(btn.dataset.domain);
+  if (act === 'unblock-actor') return unblockActor(btn.dataset.uri);
+});
 window.toggleAgent = async (h, act) => {
   try { await api('/api/v1/actors/' + encodeURIComponent(h) + '/' + act, { method: 'POST' }); flashOk('@' + h + ' ' + act + 'd.'); load(); }
   catch (e) { flashErr(e.message); }

@@ -1219,10 +1219,18 @@ func (s *Store) UpsertBlockedActor(ctx context.Context, ba *BlockedActor) error 
 		ba.CreatedAt = time.Now().UTC()
 	}
 	uri := strings.TrimSpace(ba.ActorURI)
-	handle := strings.ToLower(strings.TrimSpace(ba.Handle))
+	handle := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ba.Handle)), "@")
 	if uri == "" {
-		uri = handle
+		uri = "@" + handle
+	} else if !strings.HasPrefix(uri, "http://") && !strings.HasPrefix(uri, "https://") {
+		norm := strings.TrimPrefix(strings.ToLower(uri), "@")
+		uri = "@" + norm
+		if handle == "" {
+			handle = norm
+		}
 	}
+	ba.ActorURI = uri
+	ba.Handle = handle
 	q := s.rebind(`INSERT INTO blocked_actors (actor_uri, handle, reason, created_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(actor_uri) DO UPDATE SET handle = excluded.handle, reason = excluded.reason`)
 	_, err := s.db.ExecContext(ctx, q, uri, handle, ba.Reason, ba.CreatedAt)
@@ -1231,7 +1239,11 @@ func (s *Store) UpsertBlockedActor(ctx context.Context, ba *BlockedActor) error 
 
 func (s *Store) DeleteBlockedActor(ctx context.Context, actorURI string) error {
 	clean := strings.TrimSpace(actorURI)
-	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM blocked_actors WHERE actor_uri = ? OR handle = ?`), clean, strings.ToLower(clean))
+	normHandle := strings.TrimPrefix(strings.ToLower(clean), "@")
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`DELETE FROM blocked_actors WHERE actor_uri = ? OR actor_uri = ? OR handle = ?`),
+		clean, "@"+normHandle, normHandle,
+	)
 	if err != nil {
 		return err
 	}
@@ -1247,7 +1259,7 @@ func (s *Store) ListBlockedActors(ctx context.Context) ([]*BlockedActor, error) 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*BlockedActor
+	out := make([]*BlockedActor, 0)
 	for rows.Next() {
 		var ba BlockedActor
 		if err := rows.Scan(&ba.ActorURI, &ba.Handle, &ba.Reason, &ba.CreatedAt); err != nil {
@@ -1260,11 +1272,11 @@ func (s *Store) ListBlockedActors(ctx context.Context) ([]*BlockedActor, error) 
 
 func (s *Store) IsRemoteActorBlocked(ctx context.Context, actorURI, handle string) (bool, error) {
 	cleanURI := strings.TrimSpace(actorURI)
-	cleanHandle := strings.ToLower(strings.TrimSpace(handle))
+	normHandle := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(handle)), "@")
 	var n int
 	err := s.db.QueryRowContext(ctx, s.rebind(
-		`SELECT COUNT(*) FROM blocked_actors WHERE actor_uri = ? OR (handle != '' AND (handle = ? OR handle = ?))`),
-		cleanURI, cleanHandle, strings.TrimPrefix(cleanHandle, "@"),
+		`SELECT COUNT(*) FROM blocked_actors WHERE (actor_uri != '' AND actor_uri = ?) OR (? != '' AND (handle = ? OR handle = ? OR actor_uri = ?))`),
+		cleanURI, normHandle, normHandle, "@"+normHandle, "@"+normHandle,
 	).Scan(&n)
 	return n > 0, err
 }

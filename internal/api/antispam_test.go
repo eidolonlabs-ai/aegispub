@@ -62,6 +62,17 @@ func TestReplyToInboundDMFromNonFollowerAllowed(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected reply to inbound DM to succeed (201), got %d %s", resp.StatusCode, string(body))
 	}
+
+	// Regression: an agent must NOT be able to piggyback an unrelated stranger onto an inbound reply.
+	resp, body = doJSON(t, "POST", inst.srv.URL+"/api/v1/actors/helper_bot/notes", inst.admin, map[string]any{
+		"content":     "@stranger@remote.example @bystander@other.example hi!",
+		"visibility":  "direct",
+		"in_reply_to": inboundURI,
+		"mentions":    []string{"@stranger@remote.example", "@bystander@other.example"},
+	})
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "cold_dm_to_stranger") {
+		t.Fatalf("expected piggybacked cold DM to bystander to fail (403 cold_dm_to_stranger), got %d %s", resp.StatusCode, string(body))
+	}
 }
 
 func TestAdminDomainPoliciesAndBlockedActorsCRUD(t *testing.T) {
@@ -84,24 +95,34 @@ func TestAdminDomainPoliciesAndBlockedActorsCRUD(t *testing.T) {
 		t.Fatalf("delete domain: %d %s", resp.StatusCode, string(body))
 	}
 
-	// Blocked remote actor: upsert -> IsRemoteActorBlocked -> list -> delete
+	// Invalid domain policy action rejected with 400
+	resp, body = doJSON(t, "POST", inst.srv.URL+"/api/v1/admin/domains", inst.admin, map[string]any{
+		"domain": "bad.example", "action": "nuke",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid domain action, got %d %s", resp.StatusCode, string(body))
+	}
+
+	// Blocked remote actor: upsert -> IsRemoteActorBlocked (with and without leading @) -> list -> delete
 	resp, body = doJSON(t, "POST", inst.srv.URL+"/api/v1/admin/blocked-actors", inst.admin, map[string]any{
-		"actor_uri": "https://mastodon.social/users/troll",
+		"actor_uri": "",
 		"handle":    "@troll@mastodon.social",
 		"reason":    "mention spam",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("upsert blocked actor: %d %s", resp.StatusCode, string(body))
 	}
-	blocked, err := inst.store.IsRemoteActorBlocked(context.Background(), "https://mastodon.social/users/troll", "@troll@mastodon.social")
-	if err != nil || !blocked {
-		t.Fatalf("expected actor to be blocked, got blocked=%v err=%v", blocked, err)
+	for _, h := range []string{"@troll@mastodon.social", "troll@mastodon.social", "@TROLL@Mastodon.Social"} {
+		blocked, err := inst.store.IsRemoteActorBlocked(context.Background(), "https://mastodon.social/ap/users/999", h)
+		if err != nil || !blocked {
+			t.Fatalf("expected handle %q to match blocklist, got blocked=%v err=%v", h, blocked, err)
+		}
 	}
 	resp, body = doJSON(t, "GET", inst.srv.URL+"/api/v1/admin/blocked-actors", inst.admin, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "@troll@mastodon.social") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "troll@mastodon.social") {
 		t.Fatalf("list blocked actors: %d %s", resp.StatusCode, string(body))
 	}
-	resp, body = doJSON(t, "DELETE", inst.srv.URL+"/api/v1/admin/blocked-actors?actor_uri="+url.QueryEscape("https://mastodon.social/users/troll"), inst.admin, nil)
+	resp, body = doJSON(t, "DELETE", inst.srv.URL+"/api/v1/admin/blocked-actors?actor_uri="+url.QueryEscape("@troll@mastodon.social"), inst.admin, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("delete blocked actor: %d %s", resp.StatusCode, string(body))
 	}
