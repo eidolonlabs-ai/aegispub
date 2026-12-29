@@ -1498,7 +1498,8 @@ func ReadBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 	return httpclient.ReadBounded(r, maxBytes)
 }
 
-// fetchJSON GETs an ActivityPub JSON document and returns it with the final URL after redirects.
+// fetchJSON GETs an ActivityPub JSON document (signed with a local actor's RSA key when available,
+// required by Authorized-Fetch servers like mastodon.social) and returns it with the final URL after redirects.
 func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
@@ -1506,6 +1507,7 @@ func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, st
 	}
 	req.Header.Set("Accept", "application/activity+json, application/ld+json")
 	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
+	s.signOutboundGet(ctx, req)
 	resp, err := s.Client.Do(req)
 	if err != nil {
 		return nil, "", err
@@ -1523,6 +1525,28 @@ func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, st
 		return nil, "", err
 	}
 	return doc, resp.Request.URL.String(), nil
+}
+
+// signOutboundGet signs an outbound ActivityPub GET request using any active local actor's RSA key
+// so servers running Authorized Fetch (e.g. mastodon.social) accept the request.
+func (s *Service) signOutboundGet(ctx context.Context, req *http.Request) {
+	if s.Sealer == nil || s.Store == nil {
+		return
+	}
+	actors, err := s.Store.ListActors(ctx, "", "active", 1)
+	if err != nil || len(actors) == 0 {
+		return
+	}
+	actor := actors[0]
+	privPEM, err := s.Sealer.Open(actor.RSAPrivateKeyEnc, actor.ID)
+	if err != nil {
+		return
+	}
+	privKey, err := crypto.ParseRSAPrivateKey(string(privPEM))
+	if err != nil {
+		return
+	}
+	_ = crypto.SignRequest(req, nil, actor.PublicKeyURI, privKey, time.Now().UTC())
 }
 
 // sameHost returns an error unless both URIs parse and share the same host (including port).
