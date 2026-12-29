@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -124,5 +125,44 @@ func TestOTelHealthFilterTraceparentAndDomainSpans(t *testing.T) {
 	}
 	if !foundInbox {
 		t.Fatal("expected aegispub.inbox.process span with aegis.activity_type=Follow")
+	}
+
+	// 4. MCP list_my_followers & read_my_inbox enrich remote handles and attach mcp.tool.name on OTel spans.
+	aliceTok, _ := provision(t, instB, map[string]any{"handle": "bob", "kind": "human", "mint_token": true})
+	ariaHandle := "@aria@" + instA.cfg.AccountDomain
+	_, _ = doJSON(t, http.MethodPost, instB.srv.URL+"/api/v1/actors/bob/follow", aliceTok, map[string]any{"target_handle": ariaHandle})
+	drainAll(t, instA, instB)
+	_, _ = doJSON(t, http.MethodPost, instB.srv.URL+"/api/v1/actors/bob/notes", aliceTok, map[string]any{
+		"visibility": "direct",
+		"content":    ariaHandle + " ping via federation",
+	})
+	drainAll(t, instA, instB)
+
+	mresp, mdata := doJSON(t, http.MethodPost, instA.srv.URL+"/mcp", ariaTok, map[string]any{
+		"jsonrpc": "2.0", "id": 41, "method": "tools/call",
+		"params": map[string]any{"name": "list_my_followers", "arguments": map[string]any{}},
+	})
+	if mresp.StatusCode != http.StatusOK || !strings.Contains(string(mdata), "@bob@"+instB.cfg.AccountDomain) {
+		t.Fatalf("expected enriched remote_handle in MCP list_my_followers, got %d %s", mresp.StatusCode, mdata)
+	}
+
+	iresp, idata := doJSON(t, http.MethodPost, instA.srv.URL+"/mcp", ariaTok, map[string]any{
+		"jsonrpc": "2.0", "id": 42, "method": "tools/call",
+		"params": map[string]any{"name": "read_my_inbox", "arguments": map[string]any{"limit": 5}},
+	})
+	if iresp.StatusCode != http.StatusOK || !strings.Contains(string(idata), "sender_handle") || !strings.Contains(string(idata), "@bob@"+instB.cfg.AccountDomain) {
+		t.Fatalf("expected enriched sender_handle in MCP read_my_inbox, got %d %s", iresp.StatusCode, idata)
+	}
+
+	foundMCPToolSpan := false
+	for _, s := range sr.Ended() {
+		for _, kv := range s.Attributes() {
+			if string(kv.Key) == "mcp.tool.name" && kv.Value.AsString() == "read_my_inbox" {
+				foundMCPToolSpan = true
+			}
+		}
+	}
+	if !foundMCPToolSpan {
+		t.Fatal("expected mcp.tool.name=read_my_inbox attribute on MCP HTTP span")
 	}
 }

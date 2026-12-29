@@ -1529,6 +1529,25 @@ func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	handleCache := make(map[string]struct{ handle, name string })
+	for i := range follows {
+		uri := follows[i].RemoteActorURI
+		if uri == "" {
+			continue
+		}
+		if cached, ok := handleCache[uri]; ok {
+			follows[i].RemoteHandle = cached.handle
+			follows[i].RemoteDisplayName = cached.name
+			continue
+		}
+		if ra, err := s.Store.GetRemoteActorByURI(r.Context(), uri); err == nil && ra != nil {
+			handleCache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
+			follows[i].RemoteHandle = ra.Handle
+			follows[i].RemoteDisplayName = ra.DisplayName
+		} else {
+			handleCache[uri] = struct{ handle, name string }{}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"followers": follows})
 }
 

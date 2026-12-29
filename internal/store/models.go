@@ -131,14 +131,16 @@ type RemoteActor struct {
 
 // Follow represents an inbound or outbound ActivityPub follow relationship.
 type Follow struct {
-	ID             string    `json:"id"`
-	LocalActorID   string    `json:"local_actor_id"`
-	RemoteActorURI string    `json:"remote_actor_uri"`
-	Direction      string    `json:"direction"` // inbound | outbound
-	ActivityURI    string    `json:"activity_uri"`
-	State          string    `json:"state"` // pending | accepted
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID                string    `json:"id"`
+	LocalActorID      string    `json:"local_actor_id"`
+	RemoteActorURI    string    `json:"remote_actor_uri"`
+	RemoteHandle      string    `json:"remote_handle,omitempty"`
+	RemoteDisplayName string    `json:"remote_display_name,omitempty"`
+	Direction         string    `json:"direction"` // inbound | outbound
+	ActivityURI       string    `json:"activity_uri"`
+	State             string    `json:"state"` // pending | accepted
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // Note represents a local, outbound, or inbound ActivityPub Note.

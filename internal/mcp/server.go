@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
 	"github.com/eidolonlabs-ai/aegispub/internal/auth"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
@@ -76,6 +79,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid json"}})
 		return
 	}
+	if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
+		mode := auth.ModeAnonymous
+		actorID := ""
+		if principal != nil {
+			mode = principal.Mode
+			actorID = principal.ActorID
+		}
+		attrs := []attribute.KeyValue{
+			attribute.String("mcp.method", req.Method),
+			attribute.String("aegis.auth_mode", string(mode)),
+		}
+		if actorID != "" {
+			attrs = append(attrs, attribute.String("aegis.actor_id", actorID))
+		}
+		span.SetAttributes(attrs...)
+	}
 
 	switch req.Method {
 	case "initialize":
@@ -115,8 +134,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.Telemetry != nil && s.Telemetry.Metrics != nil {
 			s.Telemetry.Metrics.MCPToolCalls.Add(ctx, 1)
 		}
+		span := trace.SpanFromContext(ctx)
+		if span != nil && span.IsRecording() {
+			span.SetAttributes(attribute.String("mcp.tool.name", params.Name))
+		}
 		res, callErr := s.callTool(ctx, r.Header.Get("X-Request-Id"), principal, params.Name, params.Arguments)
 		if callErr != nil {
+			if span != nil && span.IsRecording() {
+				span.SetAttributes(attribute.Bool("mcp.is_error", true))
+			}
 			writeRPC(w, http.StatusOK, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -419,9 +445,11 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		if err != nil {
 			return nil, err
 		}
+		idCache := make(map[string]resolvedActorID)
 		framed := make([]map[string]any, 0, len(notes))
 		for _, n := range notes {
-			framed = append(framed, map[string]any{
+			ident := s.resolveActorIdentity(ctx, n.ActorURI, idCache)
+			item := map[string]any{
 				"id":                       n.ID,
 				"uri":                      n.URI,
 				"sender_uri":               n.ActorURI,
@@ -434,7 +462,14 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 				"signature_verified":       n.SignatureVerified,
 				"untrusted_remote_content": true,
 				"created_at":               n.CreatedAt.Format(time.RFC3339),
-			})
+			}
+			if ident.handle != "" {
+				item["sender_handle"] = ident.handle
+			}
+			if ident.displayName != "" {
+				item["sender_display_name"] = ident.displayName
+			}
+			framed = append(framed, item)
 		}
 		return map[string]any{"inbox": framed}, nil
 
@@ -442,6 +477,12 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		follows, err := s.Store.ListFollows(ctx, actor.ID, "inbound", "accepted")
 		if err != nil {
 			return nil, err
+		}
+		idCache := make(map[string]resolvedActorID)
+		for i := range follows {
+			ident := s.resolveActorIdentity(ctx, follows[i].RemoteActorURI, idCache)
+			follows[i].RemoteHandle = ident.handle
+			follows[i].RemoteDisplayName = ident.displayName
 		}
 		return map[string]any{"followers": follows}, nil
 
@@ -476,6 +517,34 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+type resolvedActorID struct {
+	handle      string
+	displayName string
+}
+
+func (s *Server) resolveActorIdentity(ctx context.Context, uri string, cache map[string]resolvedActorID) resolvedActorID {
+	if uri == "" {
+		return resolvedActorID{}
+	}
+	if v, ok := cache[uri]; ok {
+		return v
+	}
+	var out resolvedActorID
+	if ra, err := s.Store.GetRemoteActorByURI(ctx, uri); err == nil && ra != nil {
+		out = resolvedActorID{handle: ra.Handle, displayName: ra.DisplayName}
+	} else if localPrefix := s.Cfg.BaseURL() + "/users/"; strings.HasPrefix(uri, localPrefix) {
+		h := strings.TrimPrefix(uri, localPrefix)
+		if idx := strings.IndexAny(h, "/#?"); idx >= 0 {
+			h = h[:idx]
+		}
+		if la, err := s.Store.GetActorByHandle(ctx, h); err == nil && la != nil {
+			out = resolvedActorID{handle: s.Cfg.FullHandle(la.Handle), displayName: la.DisplayName}
+		}
+	}
+	cache[uri] = out
+	return out
 }
 
 func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
