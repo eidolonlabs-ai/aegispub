@@ -296,3 +296,115 @@ func (s *Store) ListFollowerInboxes(ctx context.Context, localActorID string) ([
 	}
 	return out, rows.Err()
 }
+
+// QueueCounts holds status counts for a single durable background queue.
+type QueueCounts struct {
+	Pending    int `json:"pending"`
+	Processing int `json:"processing"`
+	Completed  int `json:"completed"`
+	DeadLetter int `json:"dead_letter"`
+}
+
+// DeadLetterItem summarizes a dead-lettered outbound delivery or webhook job for operator triage.
+type DeadLetterItem struct {
+	Kind      string    `json:"kind"` // delivery | webhook
+	ID        string    `json:"id"`
+	Target    string    `json:"target"`
+	Attempt   int       `json:"attempt"`
+	LastError string    `json:"last_error"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// QueueSummary summarizes health across ActivityPub delivery, inbound inbox, and webhook queues.
+type QueueSummary struct {
+	Delivery    QueueCounts      `json:"delivery"`
+	Inbox       QueueCounts      `json:"inbox"`
+	Webhook     QueueCounts      `json:"webhook"`
+	DeadLetters []DeadLetterItem `json:"dead_letters"`
+}
+
+// GetQueueSummary returns status counts across all background queues plus up to 25 recent dead-letter items.
+func (s *Store) GetQueueSummary(ctx context.Context) (*QueueSummary, error) {
+	sum := &QueueSummary{DeadLetters: []DeadLetterItem{}}
+	countTable := func(table string, doneStatuses ...string) (QueueCounts, error) {
+		var qc QueueCounts
+		rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM `+table+` GROUP BY status`)
+		if err != nil {
+			return qc, err
+		}
+		defer rows.Close()
+		doneSet := map[string]bool{}
+		for _, ds := range doneStatuses {
+			doneSet[ds] = true
+		}
+		for rows.Next() {
+			var st string
+			var n int
+			if err := rows.Scan(&st, &n); err != nil {
+				return qc, err
+			}
+			switch {
+			case st == "pending":
+				qc.Pending += n
+			case st == "in_flight" || st == "processing":
+				qc.Processing += n
+			case st == "dead_letter":
+				qc.DeadLetter += n
+			case doneSet[st]:
+				qc.Completed += n
+			}
+		}
+		return qc, rows.Err()
+	}
+
+	var err error
+	if sum.Delivery, err = countTable("delivery_jobs", "delivered"); err != nil {
+		return nil, err
+	}
+	if sum.Inbox, err = countTable("inbox_queue", "done"); err != nil {
+		return nil, err
+	}
+	if sum.Webhook, err = countTable("webhook_deliveries", "delivered"); err != nil {
+		return nil, err
+	}
+
+	scanDL := func(kind, q string) {
+		rows, err := s.db.QueryContext(ctx, q)
+		if err != nil {
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var it DeadLetterItem
+			it.Kind = kind
+			if rows.Scan(&it.ID, &it.Target, &it.Attempt, &it.LastError, &it.UpdatedAt) == nil {
+				sum.DeadLetters = append(sum.DeadLetters, it)
+			}
+		}
+	}
+	scanDL("delivery", `SELECT id, target_inbox, attempt, last_error, updated_at FROM delivery_jobs WHERE status = 'dead_letter' ORDER BY updated_at DESC LIMIT 15`)
+	scanDL("webhook", `SELECT id, target_url, attempt, last_error, updated_at FROM webhook_deliveries WHERE status = 'dead_letter' ORDER BY updated_at DESC LIMIT 10`)
+	return sum, nil
+}
+
+// RetryDeadLetter resets a dead-lettered delivery or webhook job back to pending for immediate retry.
+func (s *Store) RetryDeadLetter(ctx context.Context, kind, id string) (bool, error) {
+	var table string
+	switch kind {
+	case "delivery":
+		table = "delivery_jobs"
+	case "webhook":
+		table = "webhook_deliveries"
+	default:
+		return false, fmt.Errorf("unsupported queue kind %q", kind)
+	}
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE `+table+` SET status = 'pending', attempt = 0, next_attempt_at = ?, last_error = '', updated_at = ? WHERE id = ? AND status = 'dead_letter'`),
+		now, now, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}

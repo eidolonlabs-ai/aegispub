@@ -1,0 +1,4 @@
+{$AEGIS_HOST_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy aegispub:8080
+}

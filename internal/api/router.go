@@ -136,7 +136,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/actors/{handle}/transfer-sponsor", s.handleTransferSponsor)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/move", s.handleMoveActor)
 	mux.HandleFunc("PATCH /api/v1/actors/{handle}/governance", s.handleUpdateGovernance)
+	mux.HandleFunc("GET /api/v1/actors/{handle}/tokens", s.handleListActorTokens)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/tokens", s.handleMintActorToken)
+	mux.HandleFunc("DELETE /api/v1/actors/{handle}/tokens/{tokenId}", s.handleRevokeActorToken)
 
 	mux.HandleFunc("POST /api/v1/actors/{handle}/notes", s.handlePublishNote)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
@@ -160,6 +162,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/admin/blocked-actors", s.handleDeleteBlockedActor)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleCreateInvite)
 	mux.HandleFunc("PATCH /api/v1/admin/theme", s.handleUpdateTheme)
+	mux.HandleFunc("GET /api/v1/admin/queues", s.handleAdminQueues)
+	mux.HandleFunc("POST /api/v1/admin/queues/{kind}/{id}/retry", s.handleRetryDeadLetter)
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
 	return otelhttp.NewHandler(
@@ -1472,6 +1476,59 @@ func (s *Server) handleMintActorToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"token_id": tok.ID, "access_token": plain, "scopes": tok.Scopes})
 }
 
+func (s *Server) handleListActorTokens(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	tokens, err := s.Store.ListActorTokens(r.Context(), actor.ID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if tokens == nil {
+		tokens = []*store.ActorToken{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
+}
+
+func (s *Server) handleRevokeActorToken(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	tokID := strings.TrimSpace(r.PathValue("tokenId"))
+	revoked, err := s.Store.RevokeActorTokenByID(r.Context(), actor.ID, tokID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !revoked {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "token_not_found_or_already_revoked"})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.revoke_token", "actor", actor.ID, "allowed", "", map[string]any{"token_id": tokID})
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "token_id": tokID})
+}
+
 func (s *Server) handlePublishNote(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireAuth(w, r)
 	if !ok {
@@ -2030,6 +2087,42 @@ func (s *Server) handleAdminAuditEvents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) handleAdminQueues(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	sum, err := s.Store.GetQueueSummary(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleRetryDeadLetter(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
+	id := strings.TrimSpace(r.PathValue("id"))
+	if (kind != "delivery" && kind != "webhook") || id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind must be delivery or webhook"})
+		return
+	}
+	retried, err := s.Store.RetryDeadLetter(r.Context(), kind, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !retried {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "dead_letter_not_found"})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "admin.retry_dead_letter", kind, id, "allowed", "", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"retried": true, "kind": kind, "id": id})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

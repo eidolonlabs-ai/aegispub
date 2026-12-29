@@ -781,6 +781,24 @@ const consoleHTML = `{{template "head" .}}
       </form>
       <div id="blocked-actors-list" style="margin-top:8px;"></div>
     </div>
+
+    <div style="padding-top:12px; border-top:1px solid var(--border); margin-top:16px;">
+      <div style="font-size:13.5px; font-weight:600; margin-bottom:8px;">Federation &amp; Webhook Queues</div>
+      <div id="queue-summary" class="muted" style="font-size:12.5px;">Loading queue health...</div>
+      <div id="dead-letters" style="margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <!-- Agent API Tokens -->
+  <div class="card">
+    <h2 style="margin:0 0 10px; font-size:17px;">Agent API &amp; MCP Tokens</h2>
+    <form id="token-form" class="row" style="margin-bottom:10px;">
+      <select id="tk-handle" class="field" aria-label="Agent handle" style="min-width:150px;"></select>
+      <input id="tk-name" class="field" placeholder="Token label (e.g. mcp-runtime)" aria-label="Token label" style="flex:1; min-width:150px;">
+      <button type="submit" class="btn primary sm">Mint Token</button>
+    </form>
+    <div id="tk-new" class="note" style="display:none; word-break:break-all; font-family:ui-monospace,monospace; font-size:12.5px; margin-bottom:8px;"></div>
+    <div id="tokens-list" class="muted" style="font-size:12.5px;">Select an agent to view or revoke tokens.</div>
   </div>
 
   <!-- Recent Audit Trail -->
@@ -899,9 +917,15 @@ async function load() {
         '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><strong>' + esc(ba.handle ? '@' + ba.handle : ba.actor_uri) + '</strong>' + (ba.reason ? ' <span class="muted">— ' + esc(ba.reason) + '</span>' : '') + '</div>' +
         '<button type="button" class="btn sm" data-act="unblock-actor" data-uri="' + esc(ba.actor_uri) + '">Unblock</button></div>'
       ).join('') || '<div class="muted" style="font-size:12.5px;">No blocked remote actors.</div>';
+      loadQueues();
     } else {
       $('admin-card').style.display = 'none';
     }
+    const prevTkHandle = $('tk-handle').value;
+    $('tk-handle').innerHTML = (d.agents || []).map(a => '<option value="' + esc(a.handle) + '">@' + esc(a.handle) + '</option>').join('');
+    if (prevTkHandle && (d.agents || []).some(a => a.handle === prevTkHandle)) $('tk-handle').value = prevTkHandle;
+    if ($('tk-handle').value) loadTokens($('tk-handle').value);
+    else $('tokens-list').textContent = 'No agents available.';
     $('agents').innerHTML = (d.agents || []).map(a => {
       const g = a.governance || {};
       const h = esc(a.handle);
@@ -950,6 +974,58 @@ $('dash').addEventListener('click', async e => {
   if (act === 'resolve-flag') return resolveFlag(btn.dataset.id, btn.dataset.status);
   if (act === 'delete-domain') return deleteDomain(btn.dataset.domain);
   if (act === 'unblock-actor') return unblockActor(btn.dataset.uri);
+  if (act === 'retry-dl') return retryDeadLetter(btn.dataset.kind, btn.dataset.id);
+  if (act === 'revoke-token') return revokeToken(btn.dataset.handle, btn.dataset.id);
+});
+async function loadQueues() {
+  try {
+    const q = await api('/api/v1/admin/queues');
+    $('queue-summary').textContent =
+      'Deliveries: ' + (q.delivery?.pending||0) + ' pending, ' + (q.delivery?.dead_letter||0) + ' dead-letter · ' +
+      'Inbox: ' + (q.inbox?.pending||0) + ' pending, ' + (q.inbox?.dead_letter||0) + ' dead-letter · ' +
+      'Webhooks: ' + (q.webhook?.pending||0) + ' pending, ' + (q.webhook?.dead_letter||0) + ' dead-letter';
+    $('dead-letters').innerHTML = (q.dead_letters || []).map(dl =>
+      '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><span class="badge">' + esc(dl.kind) + '</span> <strong>' + esc(dl.target) + '</strong> <span class="muted">(' + esc(dl.last_error || 'failed') + ')</span></div>' +
+      '<button type="button" class="btn sm" data-act="retry-dl" data-kind="' + esc(dl.kind) + '" data-id="' + esc(dl.id) + '">Retry</button></div>'
+    ).join('') || '<div class="muted" style="font-size:12.5px;">No dead-lettered jobs.</div>';
+  } catch (e) { $('queue-summary').textContent = 'Queue status unavailable: ' + e.message; }
+}
+async function loadTokens(handle) {
+  try {
+    const res = await api('/api/v1/actors/' + encodeURIComponent(handle) + '/tokens');
+    $('tokens-list').innerHTML = (res.tokens || []).map(t =>
+      '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div><strong>' + esc(t.name || 'unnamed') + '</strong> <span class="muted">(' + esc((t.scopes||[]).join(', ')) + ')</span> ' +
+      (t.revoked_at ? '<span class="badge paused">revoked</span>' : '<span class="badge">active</span>') + '</div>' +
+      (t.revoked_at ? '' : '<button type="button" class="btn sm" data-act="revoke-token" data-handle="' + esc(handle) + '" data-id="' + esc(t.id) + '">Revoke</button>') + '</div>'
+    ).join('') || '<div class="muted" style="font-size:12.5px;">No tokens minted for @' + esc(handle) + ' yet.</div>';
+  } catch (e) { $('tokens-list').textContent = e.message; }
+}
+window.retryDeadLetter = async (kind, id) => {
+  try { await api('/api/v1/admin/queues/' + encodeURIComponent(kind) + '/' + encodeURIComponent(id) + '/retry', { method: 'POST' }); flashOk('Queued dead-lettered ' + kind + ' job for retry.'); loadQueues(); }
+  catch (e) { flashErr(e.message); }
+};
+window.revokeToken = async (handle, id) => {
+  try { await api('/api/v1/actors/' + encodeURIComponent(handle) + '/tokens/' + encodeURIComponent(id), { method: 'DELETE' }); flashOk('Revoked token.'); loadTokens(handle); }
+  catch (e) { flashErr(e.message); }
+};
+$('tk-handle').addEventListener('change', () => { if ($('tk-handle').value) loadTokens($('tk-handle').value); });
+$('token-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const h = $('tk-handle').value;
+  if (!h) return;
+  try {
+    const res = await api('/api/v1/actors/' + encodeURIComponent(h) + '/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name: $('tk-name').value.trim() || 'console-token', scopes: ['post', 'read_inbox', 'update_profile', 'manage_follows'] })
+    });
+    $('tk-name').value = '';
+    if (res.access_token) {
+      $('tk-new').textContent = 'Save this token (shown once): ' + res.access_token;
+      $('tk-new').style.display = 'block';
+    }
+    flashOk('Minted new token for @' + h + '.');
+    loadTokens(h);
+  } catch (err) { flashErr(err.message); }
 });
 window.toggleAgent = async (h, act) => {
   try { await api('/api/v1/actors/' + encodeURIComponent(h) + '/' + act, { method: 'POST' }); flashOk('@' + h + ' ' + act + 'd.'); load(); }

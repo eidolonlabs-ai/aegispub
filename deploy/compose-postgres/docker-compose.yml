@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aegispub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-aegispub}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aegispub} -d ${POSTGRES_DB:-aegispub}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  aegispub:
+    image: ghcr.io/eidolonlabs-ai/aegispub:0.1.1
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      AEGIS_LISTEN_ADDR: ":8080"
+      AEGIS_DATABASE_URL: "postgres://${POSTGRES_USER:-aegispub}:${POSTGRES_PASSWORD:-change-me-strong-password}@postgres:5432/${POSTGRES_DB:-aegispub}?sslmode=disable"
+      AEGIS_TRUST_PROXY_HEADERS: "true"
+    ports:
+      - "${AEGIS_BIND_ADDR:-127.0.0.1}:8080:8080"
+
+volumes:
+  pg_data:

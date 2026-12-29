@@ -96,6 +96,8 @@ aegispub migrate archive \
 
 ## Documentation
 
+- [Operations, Quick Start, Backups & Upgrades](docs/OPERATIONS.md)
+- [Turnkey Deploy Packs](deploy/) (`compose-sqlite/` with Caddy auto-HTTPS, `compose-postgres/`, `fly/fly.toml.example`)
 - [Product Requirements Document (PRD)](docs/PRD.md)
 - [Technical Specification (SPEC)](docs/SPEC.md)
 - [System Architecture](docs/ARCHITECTURE.md)

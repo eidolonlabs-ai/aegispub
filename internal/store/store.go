@@ -650,6 +650,52 @@ func (s *Store) RevokeActorTokens(ctx context.Context, actorID string) error {
 	return err
 }
 
+func (s *Store) ListActorTokens(ctx context.Context, actorID string) ([]*ActorToken, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(
+		`SELECT id, actor_id, name, scopes_json, expires_at, revoked_at, last_used_at, created_at
+		 FROM actor_tokens WHERE actor_id = ? ORDER BY created_at DESC`), actorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*ActorToken{}
+	for rows.Next() {
+		var tok ActorToken
+		var scopesRaw string
+		var exp, rev, used sql.NullTime
+		if err := rows.Scan(&tok.ID, &tok.ActorID, &tok.Name, &scopesRaw, &exp, &rev, &used, &tok.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(scopesRaw), &tok.Scopes)
+		if exp.Valid {
+			t := exp.Time
+			tok.ExpiresAt = &t
+		}
+		if rev.Valid {
+			t := rev.Time
+			tok.RevokedAt = &t
+		}
+		if used.Valid {
+			t := used.Time
+			tok.LastUsedAt = &t
+		}
+		out = append(out, &tok)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RevokeActorTokenByID(ctx context.Context, actorID, tokenID string) (bool, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, s.rebind(
+		`UPDATE actor_tokens SET revoked_at = ? WHERE id = ? AND actor_id = ? AND revoked_at IS NULL`),
+		now, tokenID, actorID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // --- Remote Actors ---
 
 func (s *Store) UpsertRemoteActor(ctx context.Context, ra *RemoteActor) error {
