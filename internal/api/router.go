@@ -136,6 +136,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/unfreeze-agents", s.handleUnfreezeAgents)
 	mux.HandleFunc("POST /api/v1/admin/domains", s.handleUpsertDomainPolicy)
 	mux.HandleFunc("POST /api/v1/admin/invites", s.handleCreateInvite)
+	mux.HandleFunc("PATCH /api/v1/admin/theme", s.handleUpdateTheme)
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
 	return otelhttp.NewHandler(withRequestID(withAccessLog(s.withPublicRateLimit(mux))), "aegispub.http")
@@ -1476,6 +1477,46 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, ic)
+}
+
+func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Preset string `json:"preset"` // warm | slate | forest | high-contrast
+		Mode   string `json:"mode"`   // auto | light | dark
+		Accent string `json:"accent"` // optional #RRGGBB (or "" to reset to preset accent)
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.Preset != "" {
+		if !web.ValidThemePreset(req.Preset) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid preset (want warm|slate|forest|high-contrast)"})
+			return
+		}
+		_ = s.Store.SetInstanceState(r.Context(), "theme_preset", strings.ToLower(req.Preset))
+	}
+	if req.Mode != "" {
+		m := strings.ToLower(req.Mode)
+		if m != "auto" && m != "light" && m != "dark" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid mode (want auto|light|dark)"})
+			return
+		}
+		_ = s.Store.SetInstanceState(r.Context(), "theme_mode", m)
+	}
+	if req.Accent != "" {
+		if !web.ValidHexColor(req.Accent) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid accent (want #RRGGBB)"})
+			return
+		}
+		_ = s.Store.SetInstanceState(r.Context(), "theme_accent", req.Accent)
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "instance.update_theme", "instance", s.Cfg.HostDomain, "allowed", "", req)
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "preset": req.Preset, "mode": req.Mode, "accent": req.Accent})
 }
 
 func (s *Server) handleAdminAuditEvents(w http.ResponseWriter, r *http.Request) {

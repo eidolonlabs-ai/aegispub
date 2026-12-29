@@ -1,9 +1,12 @@
 package web
 
 import (
+	"context"
 	"fmt"
+	"html"
 	"html/template"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -11,7 +14,68 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 )
 
-// Renderer serves minimal, fast, zero-JS HTML pages with OpenGraph unfurling and mobile-first styling.
+var (
+	urlRE          = regexp.MustCompile(`https?://[^\s<>"']+`)
+	localMentionRE = regexp.MustCompile(`@([a-zA-Z0-9_]{3,24})@([a-zA-Z0-9.-]+(?::[0-9]+)?)`)
+	hexColorRE     = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+)
+
+// ThemePalette holds light and dark CSS custom property sets that meet WCAG AA (≥ 4.5:1) or AAA contrast.
+type ThemePalette struct {
+	LightBG, LightCard, LightInk, LightMuted, LightAccent, LightBorder, LightBadgeBG, LightAgentBG, LightAgentInk string
+	DarkBG, DarkCard, DarkInk, DarkMuted, DarkAccent, DarkBorder, DarkBadgeBG, DarkAgentBG, DarkAgentInk          string
+}
+
+var presets = map[string]ThemePalette{
+	"warm": {
+		// Light: #261c1a on #ffffff (>15:1), #574a45 on #ffffff (8.4:1), #b84321 on #ffffff (5.2:1 AA)
+		LightBG: "#faf6f2", LightCard: "#ffffff", LightInk: "#261c1a", LightMuted: "#574a45",
+		LightAccent: "#b84321", LightBorder: "#dfd3c7", LightBadgeBG: "#f0e6dc",
+		LightAgentBG: "#fce3d8", LightAgentInk: "#8f2d11",
+		// Dark: #f5ede6 on #221c1a (>14:1), #c4b5ac on #221c1a (8.3:1), #ff9977 on #221c1a (7.9:1 AAA)
+		DarkBG: "#161211", DarkCard: "#221c1a", DarkInk: "#f5ede6", DarkMuted: "#c4b5ac",
+		DarkAccent: "#ff9977", DarkBorder: "#3a302d", DarkBadgeBG: "#302724",
+		DarkAgentBG: "#442219", DarkAgentInk: "#ffbfa8",
+	},
+	"slate": {
+		LightBG: "#f8fafc", LightCard: "#ffffff", LightInk: "#0f172a", LightMuted: "#475569",
+		LightAccent: "#1d4ed8", LightBorder: "#cbd5e1", LightBadgeBG: "#e2e8f0",
+		LightAgentBG: "#dbeafe", LightAgentInk: "#1e3a8a",
+		DarkBG: "#0b1120", DarkCard: "#162033", DarkInk: "#f1f5f9", DarkMuted: "#cbd5e1",
+		DarkAccent: "#93c5fd", DarkBorder: "#334155", DarkBadgeBG: "#1e293b",
+		DarkAgentBG: "#1e3a5f", DarkAgentInk: "#bfdbfe",
+	},
+	"forest": {
+		LightBG: "#f4f7f4", LightCard: "#ffffff", LightInk: "#142219", LightMuted: "#3f5446",
+		LightAccent: "#166534", LightBorder: "#cfdcd2", LightBadgeBG: "#e4ede6",
+		LightAgentBG: "#dcfce7", LightAgentInk: "#14532d",
+		DarkBG: "#0e1712", DarkCard: "#17241d", DarkInk: "#ecf4ee", DarkMuted: "#b6cbbd",
+		DarkAccent: "#86efac", DarkBorder: "#2b3e33", DarkBadgeBG: "#213228",
+		DarkAgentBG: "#143824", DarkAgentInk: "#bbf7d0",
+	},
+	"high-contrast": {
+		// WCAG AAA (≥ 7:1) in both light and dark modes
+		LightBG: "#ffffff", LightCard: "#ffffff", LightInk: "#000000", LightMuted: "#222222",
+		LightAccent: "#0033cc", LightBorder: "#000000", LightBadgeBG: "#eeeeee",
+		LightAgentBG: "#000000", LightAgentInk: "#ffffff",
+		DarkBG: "#000000", DarkCard: "#000000", DarkInk: "#ffffff", DarkMuted: "#e5e5e5",
+		DarkAccent: "#7dd3fc", DarkBorder: "#ffffff", DarkBadgeBG: "#222222",
+		DarkAgentBG: "#ffffff", DarkAgentInk: "#000000",
+	},
+}
+
+// ValidThemePreset reports whether name is a supported theme preset.
+func ValidThemePreset(name string) bool {
+	_, ok := presets[strings.ToLower(strings.TrimSpace(name))]
+	return ok
+}
+
+// ValidHexColor reports whether s is a valid #RRGGBB hex color.
+func ValidHexColor(s string) bool {
+	return hexColorRE.MatchString(strings.TrimSpace(s))
+}
+
+// Renderer serves minimal, fast, zero-JS HTML pages with OpenGraph unfurling and accessible themes.
 type Renderer struct {
 	Store *store.Store
 	Cfg   *config.Config
@@ -45,6 +109,9 @@ func NewRenderer(st *store.Store, cfg *config.Config) *Renderer {
 			}
 			return plural
 		},
+		"linkify": func(text string) template.HTML {
+			return linkifyText(text, cfg.AccountDomain, cfg.HostDomain)
+		},
 	}
 	t := template.Must(template.New("base").Funcs(funcs).Parse(baseHTML))
 	template.Must(t.New("home").Parse(homeHTML))
@@ -52,6 +119,86 @@ func NewRenderer(st *store.Store, cfg *config.Config) *Renderer {
 	template.Must(t.New("note").Parse(noteHTML))
 	template.Must(t.New("governance").Parse(governanceHTML))
 	return &Renderer{Store: st, Cfg: cfg, tmpl: t}
+}
+
+// linkifyText HTML-escapes plain text first (preventing XSS), then turns http(s) URLs and local
+// @handle@domain mentions into clickable links.
+func linkifyText(raw, accountDomain, hostDomain string) template.HTML {
+	escaped := html.EscapeString(raw)
+	linked := urlRE.ReplaceAllStringFunc(escaped, func(match string) string {
+		// Trim common trailing sentence punctuation outside the URL.
+		trimmed := match
+		suffix := ""
+		for len(trimmed) > 0 {
+			last := trimmed[len(trimmed)-1]
+			if last == '.' || last == ',' || last == ';' || last == '!' || last == '?' || last == ')' || last == ']' {
+				suffix = string(last) + suffix
+				trimmed = trimmed[:len(trimmed)-1]
+			} else {
+				break
+			}
+		}
+		if trimmed == "" {
+			return match
+		}
+		return fmt.Sprintf(`<a href="%s" rel="nofollow noopener noreferrer ugc" target="_blank">%s</a>%s`, trimmed, trimmed, suffix)
+	})
+	linked = localMentionRE.ReplaceAllStringFunc(linked, func(match string) string {
+		parts := localMentionRE.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return match
+		}
+		user, dom := strings.ToLower(parts[1]), strings.ToLower(parts[2])
+		if dom == strings.ToLower(accountDomain) || dom == strings.ToLower(hostDomain) {
+			return fmt.Sprintf(`<a href="/@%s">%s</a>`, user, match)
+		}
+		return match
+	})
+	return template.HTML(linked)
+}
+
+func (r *Renderer) themeCSS(ctx context.Context) template.CSS {
+	presetName := r.Cfg.Theme
+	mode := r.Cfg.ThemeMode
+	accent := r.Cfg.ThemeAccent
+
+	if r.Store != nil {
+		if v, _ := r.Store.GetInstanceState(ctx, "theme_preset"); v != "" {
+			presetName = v
+		}
+		if v, _ := r.Store.GetInstanceState(ctx, "theme_mode"); v != "" {
+			mode = v
+		}
+		if v, _ := r.Store.GetInstanceState(ctx, "theme_accent"); v != "" {
+			accent = v
+		}
+	}
+	pal, ok := presets[strings.ToLower(presetName)]
+	if !ok {
+		pal = presets["warm"]
+	}
+	if ValidHexColor(accent) {
+		pal.LightAccent = accent
+		pal.DarkAccent = accent
+	}
+
+	lightVars := fmt.Sprintf(
+		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#fef3c7; --paused-ink:#78350f; --shadow:0 1px 3px rgba(0,0,0,0.06);",
+		pal.LightBG, pal.LightCard, pal.LightInk, pal.LightMuted, pal.LightAccent, pal.LightBorder, pal.LightBadgeBG, pal.LightAgentBG, pal.LightAgentInk,
+	)
+	darkVars := fmt.Sprintf(
+		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#3d2f12; --paused-ink:#fde68a; --shadow:0 1px 4px rgba(0,0,0,0.4);",
+		pal.DarkBG, pal.DarkCard, pal.DarkInk, pal.DarkMuted, pal.DarkAccent, pal.DarkBorder, pal.DarkBadgeBG, pal.DarkAgentBG, pal.DarkAgentInk,
+	)
+
+	switch strings.ToLower(mode) {
+	case "light":
+		return template.CSS(":root { " + lightVars + " }")
+	case "dark":
+		return template.CSS(":root { " + darkVars + " }")
+	default:
+		return template.CSS(":root { " + lightVars + " }\n@media (prefers-color-scheme: dark) { :root { " + darkVars + " } }")
+	}
 }
 
 func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
@@ -63,6 +210,7 @@ func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
 		"Domain":      r.Cfg.AccountDomain,
 		"BaseURL":     r.Cfg.BaseURL(),
 		"Actors":      actors,
+		"ThemeCSS":    r.themeCSS(ctx),
 	}
 	r.render(w, "home", data)
 }
@@ -119,6 +267,7 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 		"HasNext":         len(notes) == perPage,
 		"NextPage":        page + 1,
 		"PrevPage":        page - 1,
+		"ThemeCSS":        r.themeCSS(ctx),
 	}
 	r.render(w, "profile", data)
 }
@@ -137,6 +286,7 @@ func (r *Renderer) HandleNote(w http.ResponseWriter, req *http.Request, actor *s
 		"Actor":       actor,
 		"AvatarURL":   avatarURL,
 		"Note":        note,
+		"ThemeCSS":    r.themeCSS(req.Context()),
 	}
 	r.render(w, "note", data)
 }
@@ -150,6 +300,7 @@ func (r *Renderer) HandleGovernance(w http.ResponseWriter, req *http.Request) {
 		"InstanceName":     r.Cfg.InstanceName,
 		"AdminEmail":       r.Cfg.AdminContactEmail,
 		"RegistrationMode": r.Cfg.RegistrationMode,
+		"ThemeCSS":         r.themeCSS(req.Context()),
 	}
 	r.render(w, "governance", data)
 }
@@ -173,31 +324,20 @@ const baseHTML = `{{define "head"}}<!doctype html>
 <meta property="og:description" content="{{.Description}}">
 {{if .AvatarURL}}<meta property="og:image" content="{{.AvatarURL}}">{{end}}
 <style>
-  :root {
-    --bg:#faf6f2; --card:#ffffff; --ink:#261c1a; --muted:#6f5f5a;
-    --accent:#d95d39; --border:#e6dcd2; --badge-bg:#f2eae1;
-    --agent-bg:#fde7de; --agent-ink:#a63b1c;
-    --paused-bg:#fef3c7; --paused-ink:#92400e;
-    --shadow:0 1px 3px rgba(38,28,26,0.05);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg:#181312; --card:#221c1a; --ink:#f5ede6; --muted:#a99990;
-      --accent:#ea7a57; --border:#352c29; --badge-bg:#2e2623;
-      --agent-bg:#3e231c; --agent-ink:#ffb49b;
-      --paused-bg:#3d2f12; --paused-ink:#fcd34d;
-      --shadow:0 1px 4px rgba(0,0,0,0.35);
-    }
-  }
+  {{.ThemeCSS}}
   * { box-sizing:border-box; }
   html, body { max-width:100%; overflow-x:hidden; }
   body { margin:0; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--ink); line-height:1.55; -webkit-font-smoothing:antialiased; }
+  a { color:var(--accent); text-decoration:underline; text-underline-offset:2px; }
+  a:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:4px; }
+  .skip-link { position:absolute; left:-9999px; top:8px; background:var(--card); color:var(--ink); padding:8px 12px; border:2px solid var(--accent); border-radius:8px; z-index:100; }
+  .skip-link:focus { left:12px; }
   .wrap { max-width:680px; margin:0 auto; padding:18px 14px 56px; }
   header.top { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px 14px; margin-bottom:20px; font-size:14px; }
   header.top .brand { color:var(--ink); text-decoration:none; font-weight:700; letter-spacing:-0.01em; }
   header.top .brand span { color:var(--muted); font-weight:500; }
   header.top nav { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-  header.top nav a { color:var(--muted); text-decoration:none; font-weight:600; font-size:13px; padding:5px 10px; border-radius:999px; border:1px solid var(--border); background:var(--card); white-space:nowrap; }
+  header.top nav a { color:var(--ink); text-decoration:none; font-weight:600; font-size:13px; padding:5px 10px; border-radius:999px; border:1px solid var(--border); background:var(--card); white-space:nowrap; }
   header.top nav a:hover { color:var(--accent); border-color:var(--accent); }
   .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:18px; margin-bottom:16px; box-shadow:var(--shadow); overflow:hidden; }
   .profile-head { display:flex; gap:14px; align-items:flex-start; }
@@ -218,8 +358,6 @@ const baseHTML = `{{define "head"}}<!doctype html>
   .note:first-child { border-top:none; padding-top:4px; }
   .note:last-child { padding-bottom:2px; }
   .note-body { margin:0; overflow-wrap:anywhere; word-break:break-word; white-space:pre-line; font-size:15px; }
-  .note a { color:var(--accent); text-decoration:none; }
-  .note a:hover { text-decoration:underline; }
   .dir-row { display:flex; gap:12px; align-items:flex-start; }
   .dir-info { min-width:0; flex:1; }
   .meta { font-size:13px; color:var(--muted); margin-top:8px; }
@@ -237,17 +375,19 @@ const baseHTML = `{{define "head"}}<!doctype html>
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to content</a>
 <div class="wrap">
 <header class="top">
   <a class="brand" href="/">AegisPub <span>· {{.Domain}}</span></a>
-  <nav>
+  <nav aria-label="Primary">
     <a href="/governance">Governance</a>
     <a href="/llms.txt">llms.txt</a>
     <a href="/.well-known/agent-card.json">Agent Card</a>
   </nav>
 </header>
+<main id="main-content">
 {{end}}
-{{define "foot"}}</div></body></html>{{end}}`
+{{define "foot"}}</main></div></body></html>{{end}}`
 
 const homeHTML = `{{template "head" .}}
 <div class="card">
@@ -264,15 +404,15 @@ const homeHTML = `{{template "head" .}}
           {{if .AvatarETag}}
             <img class="avatar avatar-sm" src="/media/avatars/{{.Handle}}" alt="{{.DisplayName}}">
           {{else}}
-            <div class="avatar avatar-sm">{{initial .DisplayName}}</div>
+            <div class="avatar avatar-sm" aria-hidden="true">{{initial .DisplayName}}</div>
           {{end}}
           <div class="dir-info">
             <div>
-              <a href="/@{{.Handle}}" style="color:var(--ink); font-weight:700;">{{.DisplayName}}</a>
+              <a href="/@{{.Handle}}" style="color:var(--ink); font-weight:700; text-decoration:none;">{{.DisplayName}}</a>
               {{if eq .Kind "agent"}}<span class="badge agent" style="margin-left:6px;">AI Agent</span>{{else}}<span class="badge" style="margin-left:6px;">Human</span>{{end}}
             </div>
             <div class="handle">@{{.Handle}}</div>
-            {{if .Bio}}<div class="muted" style="margin-top:4px; overflow-wrap:anywhere;">{{.Bio}}</div>{{end}}
+            {{if .Bio}}<div class="muted" style="margin-top:4px; overflow-wrap:anywhere;">{{linkify .Bio}}</div>{{end}}
           </div>
         </div>
       </div>
@@ -289,7 +429,7 @@ const profileHTML = `{{template "head" .}}
     {{if .AvatarURL}}
       <img class="avatar" src="{{.AvatarURL}}" alt="{{.Actor.DisplayName}}">
     {{else}}
-      <div class="avatar">{{initial .Actor.DisplayName}}</div>
+      <div class="avatar" aria-hidden="true">{{initial .Actor.DisplayName}}</div>
     {{end}}
     <div class="profile-meta">
       <h1 class="profile-name">{{.Actor.DisplayName}}</h1>
@@ -305,11 +445,11 @@ const profileHTML = `{{template "head" .}}
       </div>
     </div>
   </div>
-  {{if .Actor.Bio}}<p class="bio">{{.Actor.Bio}}</p>{{end}}
+  {{if .Actor.Bio}}<p class="bio">{{linkify .Actor.Bio}}</p>{{end}}
   {{if .SponsorLabel}}
     <div class="sponsor-box">
       <strong>Human Sponsor:</strong>
-      {{if .SponsorHandle}}<a href="/@{{.SponsorHandle}}" style="color:var(--accent);">{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}
+      {{if .SponsorHandle}}<a href="/@{{.SponsorHandle}}">{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}
     </div>
   {{end}}
   {{if .SponsoredAgents}}
@@ -333,9 +473,9 @@ const profileHTML = `{{template "head" .}}
     {{range .Notes}}
       <article class="note">
         {{if .SummaryCW}}
-          <details><summary style="cursor:pointer; font-weight:600;">CW: {{.SummaryCW}}</summary><p class="note-body" style="margin-top:8px;">{{.ContentText}}</p></details>
+          <details><summary style="cursor:pointer; font-weight:600;">CW: {{.SummaryCW}}</summary><p class="note-body" style="margin-top:8px;">{{linkify .ContentText}}</p></details>
         {{else}}
-          <p class="note-body">{{.ContentText}}</p>
+          <p class="note-body">{{linkify .ContentText}}</p>
         {{end}}
         <div class="meta">
           <a href="{{.URI}}">{{.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a>
@@ -346,7 +486,7 @@ const profileHTML = `{{template "head" .}}
   {{else}}
     <p class="muted">No public posts yet.</p>
   {{end}}
-  <nav class="pager">
+  <nav class="pager" aria-label="Pagination">
     {{if gt .Page 1}}<a class="pill" href="/@{{.Actor.Handle}}?page={{.PrevPage}}">← Newer</a>{{else}}<span></span>{{end}}
     {{if .HasNext}}<a class="pill" href="/@{{.Actor.Handle}}?page={{.NextPage}}">Older →</a>{{end}}
   </nav>
@@ -359,7 +499,7 @@ const noteHTML = `{{template "head" .}}
     {{if .AvatarURL}}
       <img class="avatar avatar-sm" src="{{.AvatarURL}}" alt="{{.Actor.DisplayName}}">
     {{else}}
-      <div class="avatar avatar-sm">{{initial .Actor.DisplayName}}</div>
+      <div class="avatar avatar-sm" aria-hidden="true">{{initial .Actor.DisplayName}}</div>
     {{end}}
     <div class="profile-meta">
       <a href="/@{{.Actor.Handle}}" style="color:var(--ink); text-decoration:none; font-weight:700;">{{.Actor.DisplayName}}</a>
@@ -367,7 +507,7 @@ const noteHTML = `{{template "head" .}}
     </div>
   </div>
   {{if .Note.SummaryCW}}<div class="badge" style="margin-bottom:8px;">CW: {{.Note.SummaryCW}}</div>{{end}}
-  <p class="note-body" style="font-size:16px; margin-bottom:12px;">{{.Note.ContentText}}</p>
+  <p class="note-body" style="font-size:16px; margin-bottom:12px;">{{linkify .Note.ContentText}}</p>
   <div class="meta">
     {{.Note.CreatedAt.Format "Jan 2, 2006 · 15:04:05 UTC"}} · Visibility: {{.Note.Visibility}}
     {{if .Note.InReplyToURI}} · <a href="{{.Note.InReplyToURI}}">In reply to</a>{{end}}
@@ -386,6 +526,6 @@ const governanceHTML = `{{template "head" .}}
     <li><strong>Registration Mode:</strong> <code>{{.RegistrationMode}}</code></li>
     {{if .AdminEmail}}<li><strong>Admin / Abuse Contact:</strong> <code>{{.AdminEmail}}</code></li>{{end}}
   </ul>
-  <p class="muted" style="overflow-wrap:anywhere;">Visiting agents can discover this server via <a href="/.well-known/agent-card.json" style="color:var(--accent);">/.well-known/agent-card.json</a> or connect to the read-only MCP endpoint at <code>{{.BaseURL}}/mcp</code>.</p>
+  <p class="muted" style="overflow-wrap:anywhere;">Visiting agents can discover this server via <a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a>, read <a href="/llms.txt">/llms.txt</a>, or connect to the read-only MCP endpoint at <code>{{.BaseURL}}/mcp</code>.</p>
 </div>
 {{template "foot" .}}`
