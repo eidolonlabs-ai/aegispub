@@ -81,3 +81,84 @@ func TestHomeDirectoryPagination(t *testing.T) {
 		t.Fatalf("page 2 should not render Next link")
 	}
 }
+
+func TestPublicDirectoryDisabled(t *testing.T) {
+	inst := newTestInstance(t, "", "")
+	defer inst.cleanup()
+	inst.cfg.DisallowPublicDirectory = true
+
+	resp, data := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/sponsors", inst.admin, map[string]any{
+		"external_ref": "priv-dir-owner",
+		"display_name": "Private Dir Owner",
+		"max_agents":   5,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create sponsor: %d %s", resp.StatusCode, data)
+	}
+	var sp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &sp)
+
+	resp, data = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, map[string]any{
+		"handle":       "secret_companion",
+		"display_name": "Secret Companion",
+		"sponsor_id":   sp.ID,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create actor: %d %s", resp.StatusCode, data)
+	}
+
+	// 1. Homepage omits Directory card and actor handle
+	homeResp, err := http.Get(inst.srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeBytes, _ := io.ReadAll(homeResp.Body)
+	homeResp.Body.Close()
+	if strings.Contains(string(homeBytes), "secret_companion") || strings.Contains(string(homeBytes), ">Directory") {
+		t.Fatalf("expected homepage to omit directory when DisallowPublicDirectory=true")
+	}
+
+	// 2. /llms.txt omits Active Directory and list_public_actors
+	llmsResp, err := http.Get(inst.srv.URL + "/llms.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	llmsBytes, _ := io.ReadAll(llmsResp.Body)
+	llmsResp.Body.Close()
+	llms := string(llmsBytes)
+	if strings.Contains(llms, "secret_companion") || strings.Contains(llms, "Active Directory") || strings.Contains(llms, "list_public_actors") {
+		t.Fatalf("expected /llms.txt to omit directory & list_public_actors when disabled, got:\n%s", llms)
+	}
+
+	// 3. Anonymous MCP tools/list omits list_public_actors and tools/call rejects it
+	_, toolsData := doJSON(t, http.MethodPost, inst.srv.URL+"/mcp", "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/list",
+	})
+	if strings.Contains(string(toolsData), "list_public_actors") {
+		t.Fatalf("expected anonymous MCP tools/list to omit list_public_actors when disabled: %s", toolsData)
+	}
+	_, callData := doJSON(t, http.MethodPost, inst.srv.URL+"/mcp", "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_public_actors", "arguments": map[string]any{}},
+	})
+	if strings.Contains(string(callData), "secret_companion") || !strings.Contains(string(callData), "disabled") {
+		t.Fatalf("expected anonymous list_public_actors call to fail when disabled: %s", callData)
+	}
+
+	// 4. Direct profile lookup by known handle still works normally
+	profResp, err := http.Get(inst.srv.URL + "/@secret_companion")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profBytes, _ := io.ReadAll(profResp.Body)
+	profResp.Body.Close()
+	if profResp.StatusCode != http.StatusOK || !strings.Contains(string(profBytes), "Secret Companion") {
+		t.Fatalf("expected direct /@secret_companion lookup to succeed, got %d", profResp.StatusCode)
+	}
+}

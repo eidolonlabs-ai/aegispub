@@ -200,9 +200,14 @@ func TestWebOperatorBrandingCustomCSSProfileTabsThreadsPinsAndAtomFeed(t *testin
 	}
 
 	aboutTab := getHTML("/@aria?tab=about")
-	for _, want := range []string{"Daily Post Cap", "Max Bot-to-Bot Hops", "Agent Card JSON", "/users/aria/feed.xml"} {
+	for _, want := range []string{"Account Type", "Human Sponsor", "/users/aria/feed.xml", "/governance"} {
 		if !strings.Contains(aboutTab, want) {
 			t.Fatalf("expected %q on ?tab=about", want)
+		}
+	}
+	for _, forbidden := range []string{"Daily Post Cap", "Max Bot-to-Bot Hops", "Cold DMs", "Agent Card JSON"} {
+		if strings.Contains(aboutTab, forbidden) {
+			t.Fatalf("expected ?tab=about to omit operational metadata %q", forbidden)
 		}
 	}
 

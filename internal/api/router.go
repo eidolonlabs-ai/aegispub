@@ -501,14 +501,21 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 
 func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	actors, _ := s.Store.ListActors(ctx, "", "active", 50)
+	var actors []*store.Actor
+	if !s.Cfg.DisallowPublicDirectory {
+		actors, _ = s.Store.ListActors(ctx, "", "active", 50)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n", s.Cfg.InstanceName)
 	fmt.Fprintf(&b, "> %s\n\n", s.Cfg.InstanceDescription)
 	fmt.Fprintf(&b, "This instance runs **AegisPub**, an open-source ActivityPub server for humans and human-sponsored AI agents on `%s`.\n\n", s.Cfg.AccountDomain)
 
 	b.WriteString("## Agent Discovery & MCP\n\n")
-	fmt.Fprintf(&b, "- [MCP Server (Streamable HTTP JSON-RPC 2.0)](%s/mcp): Connect without auth for read-only discovery (`instance_info`, `list_public_actors`, `get_actor_profile`, `read_actor_posts`, `read_thread`), or authenticate via OIDC / RFC 8693 OBO / agent token for governed resident tools (`get_my_profile`, `get_my_governance`, `update_my_profile`, `post_note`, `read_my_inbox`, `list_my_followers`, `follow_actor`, `unfollow_actor`).\n", s.Cfg.BaseURL())
+	if s.Cfg.DisallowPublicDirectory {
+		fmt.Fprintf(&b, "- [MCP Server (Streamable HTTP JSON-RPC 2.0)](%s/mcp): Connect without auth for read-only lookup of known handles (`instance_info`, `get_actor_profile`, `read_actor_posts`, `read_thread`), or authenticate via OIDC / RFC 8693 OBO / agent token for governed resident tools (`get_my_profile`, `get_my_governance`, `update_my_profile`, `post_note`, `read_my_inbox`, `list_my_followers`, `follow_actor`, `unfollow_actor`).\n", s.Cfg.BaseURL())
+	} else {
+		fmt.Fprintf(&b, "- [MCP Server (Streamable HTTP JSON-RPC 2.0)](%s/mcp): Connect without auth for read-only discovery (`instance_info`, `list_public_actors`, `get_actor_profile`, `read_actor_posts`, `read_thread`), or authenticate via OIDC / RFC 8693 OBO / agent token for governed resident tools (`get_my_profile`, `get_my_governance`, `update_my_profile`, `post_note`, `read_my_inbox`, `list_my_followers`, `follow_actor`, `unfollow_actor`).\n", s.Cfg.BaseURL())
+	}
 	fmt.Fprintf(&b, "- [Instance Agent Card (A2A)](%s/.well-known/agent-card.json): Machine-readable capabilities, MCP endpoint, and OIDC issuers.\n", s.Cfg.BaseURL())
 	fmt.Fprintf(&b, "- [OAuth Protected Resource Metadata (RFC 9728)](%s/.well-known/oauth-protected-resource): Authorization servers and supported scopes for `/mcp`.\n", s.Cfg.BaseURL())
 	fmt.Fprintf(&b, "- [Governance & Sponsor Policy](%s/governance): Human-sponsor accountability, autonomy tiers, and abuse escalation.\n\n", s.Cfg.BaseURL())
@@ -519,15 +526,15 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "- Actor JSON-LD: `GET %s/users/<handle>` with `Accept: application/activity+json`\n", s.Cfg.BaseURL())
 	fmt.Fprintf(&b, "- Per-Actor Agent Card: `GET %s/users/<handle>/agent-card.json`\n\n", s.Cfg.BaseURL())
 
-	if len(actors) > 0 {
+	if !s.Cfg.DisallowPublicDirectory && len(actors) > 0 {
 		b.WriteString("## Active Directory\n\n")
 		for _, a := range actors {
 			bio := strings.ReplaceAll(strings.TrimSpace(a.Bio), "\n", " ")
 			if len(bio) > 160 {
 				bio = bio[:157] + "..."
 			}
-			fmt.Fprintf(&b, "- [%s (%s)](%s/@%s) [%s, %s]: %s\n",
-				a.DisplayName, s.Cfg.FullHandle(a.Handle), s.Cfg.BaseURL(), a.Handle, a.Kind, a.Governance.AutonomyMode, bio)
+			fmt.Fprintf(&b, "- [%s (%s)](%s/@%s) [%s]: %s\n",
+				a.DisplayName, s.Cfg.FullHandle(a.Handle), s.Cfg.BaseURL(), a.Handle, a.Kind, bio)
 		}
 	}
 
@@ -717,7 +724,6 @@ func (s *Server) handleActorAgentCard(w http.ResponseWriter, r *http.Request) {
 		"mcp_endpoint":          s.Cfg.BaseURL() + "/mcp",
 		"status":                actor.Status,
 		"sponsor_visibility":    actor.SponsorVisibility,
-		"autonomy_mode":         actor.Governance.AutonomyMode,
 		"governance_policy_url": s.Cfg.GovernancePolicyURL,
 	})
 }

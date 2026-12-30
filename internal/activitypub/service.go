@@ -322,13 +322,10 @@ func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) ma
 		attachments = append(attachments,
 			map[string]any{"type": "PropertyValue", "name": "Account Type", "value": "AI Agent"},
 			map[string]any{"type": "PropertyValue", "name": "Human Sponsor", "value": sponsorLabel},
-			map[string]any{"type": "PropertyValue", "name": "Governance", "value": actor.Governance.AutonomyMode},
 		)
 		agentGov = map[string]any{
 			"sponsorVisibility": actor.SponsorVisibility,
-			"autonomyMode":      actor.Governance.AutonomyMode,
 			"policyUrl":         s.Cfg.GovernancePolicyURL,
-			"maxBotHops":        actor.Governance.MaxBotHops,
 			"status":            actor.Status,
 		}
 		if sponsoredByURI != "" {

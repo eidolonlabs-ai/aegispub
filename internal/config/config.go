@@ -58,10 +58,11 @@ type Config struct {
 	AuthorizedFetch        bool
 	AllowPrivateFederation bool // test-only: allows loopback/private federation targets
 
-	// Instance-wide agent posting ceilings (zero values keep permissive defaults for unit tests;
-	// set AEGIS_AGENT_ALLOW_PUBLIC_POSTS=false to disallow public/unlisted agent posts instance-wide).
+	// Instance-wide agent posting ceilings and public directory toggle (zero values keep permissive
+	// defaults for unit tests; set AEGIS_AGENT_ALLOW_PUBLIC_POSTS=false or AEGIS_PUBLIC_DIRECTORY_ENABLED=false).
 	DisallowAgentPublicPosts    bool
 	DisallowAgentFollowersPosts bool
+	DisallowPublicDirectory     bool
 
 	// Scaling and abuse controls (SPEC §7). Zero values mean "use the default" for concurrency
 	// and "disabled" for rate limits.
@@ -213,6 +214,7 @@ func LoadFromEnv() (*Config, error) {
 		AllowPrivateFederation:      envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
 		DisallowAgentPublicPosts:    !envBool("AEGIS_AGENT_ALLOW_PUBLIC_POSTS", true),
 		DisallowAgentFollowersPosts: !envBool("AEGIS_AGENT_ALLOW_FOLLOWERS_POSTS", true),
+		DisallowPublicDirectory:     !envBool("AEGIS_PUBLIC_DIRECTORY_ENABLED", true),
 		DBMaxConns:                  envInt("AEGIS_DB_MAX_CONNS", 20),
 		DeliveryConcurrency:         envInt("AEGIS_DELIVERY_CONCURRENCY", 32),
 		DeliveryPerHost:             envInt("AEGIS_DELIVERY_PER_HOST", 4),

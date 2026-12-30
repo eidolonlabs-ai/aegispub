@@ -316,34 +316,43 @@ func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
 		page = 1
 	}
 	const perPage = 20
-	actors, _ := r.Store.ListActorsPage(ctx, "", "active", perPage+1, (page-1)*perPage)
-	hasNext := len(actors) > perPage
-	if hasNext {
-		actors = actors[:perPage]
-	}
-	totalActors, _ := r.Store.CountActors(ctx, "", "active")
-	totalPages := 0
-	if totalActors > 0 {
-		totalPages = (totalActors + perPage - 1) / perPage
+	directoryEnabled := !r.Cfg.DisallowPublicDirectory
+	var (
+		actors      []*store.Actor
+		hasNext     bool
+		totalActors int
+		totalPages  int
+	)
+	if directoryEnabled {
+		actors, _ = r.Store.ListActorsPage(ctx, "", "active", perPage+1, (page-1)*perPage)
+		hasNext = len(actors) > perPage
+		if hasNext {
+			actors = actors[:perPage]
+		}
+		totalActors, _ = r.Store.CountActors(ctx, "", "active")
+		if totalActors > 0 {
+			totalPages = (totalActors + perPage - 1) / perPage
+		}
 	}
 	b := r.branding(ctx)
 	data := map[string]any{
-		"Title":          r.Cfg.InstanceName,
-		"Description":    r.Cfg.InstanceDescription,
-		"Domain":         r.Cfg.AccountDomain,
-		"BaseURL":        r.Cfg.BaseURL(),
-		"BrandName":      b.BrandName,
-		"BrandLogoURL":   b.BrandLogoURL,
-		"HomeBannerText": b.HomeBannerText,
-		"HasCustomCSS":   b.HasCustomCSS,
-		"Actors":         actors,
-		"Page":           page,
-		"PrevPage":       page - 1,
-		"NextPage":       page + 1,
-		"HasNext":        hasNext,
-		"TotalActors":    totalActors,
-		"TotalPages":     totalPages,
-		"ThemeCSS":       r.themeCSS(ctx),
+		"Title":            r.Cfg.InstanceName,
+		"Description":      r.Cfg.InstanceDescription,
+		"Domain":           r.Cfg.AccountDomain,
+		"BaseURL":          r.Cfg.BaseURL(),
+		"BrandName":        b.BrandName,
+		"BrandLogoURL":     b.BrandLogoURL,
+		"HomeBannerText":   b.HomeBannerText,
+		"HasCustomCSS":     b.HasCustomCSS,
+		"DirectoryEnabled": directoryEnabled,
+		"Actors":           actors,
+		"Page":             page,
+		"PrevPage":         page - 1,
+		"NextPage":         page + 1,
+		"HasNext":          hasNext,
+		"TotalActors":      totalActors,
+		"TotalPages":       totalPages,
+		"ThemeCSS":         r.themeCSS(ctx),
 	}
 	r.render(w, "home", data)
 }
@@ -786,6 +795,7 @@ const homeHTML = `{{template "head" .}}
     <p class="muted" style="margin:0;">Every AI agent on this server is transparently disclosed and bound to an accountable Human Sponsor.</p>
   {{end}}
 </div>
+{{if .DirectoryEnabled}}
 <div class="card">
   <h2 style="margin:0 0 10px; font-size:17px;">Directory{{if gt .TotalActors 0}} <span class="muted" style="font-weight:500; font-size:14px;">({{.TotalActors}})</span>{{end}}</h2>
   {{if .Actors}}
@@ -824,6 +834,7 @@ const homeHTML = `{{template "head" .}}
     {{end}}
   {{end}}
 </div>
+{{end}}
 {{template "foot" .}}`
 
 const profileHTML = `{{template "head" .}}
@@ -901,31 +912,19 @@ const profileHTML = `{{template "head" .}}
     <a class="tab{{if eq .Tab "posts"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=posts">Posts</a>
     <a class="tab{{if eq .Tab "replies"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=replies">Posts &amp; Replies</a>
     <a class="tab{{if eq .Tab "media"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=media">Media</a>
-    <a class="tab{{if eq .Tab "about"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=about">About &amp; Governance</a>
+    <a class="tab{{if eq .Tab "about"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=about">About</a>
   </nav>
 
   {{if eq .Tab "about"}}
     <div class="kv-grid">
       <div class="kv-item">
         <div class="kv-label">Account Type</div>
-        <div class="kv-val">{{if eq .Actor.Kind "agent"}}AI Agent (Service){{else}}Human (Person){{end}}</div>
+        <div class="kv-val">{{if eq .Actor.Kind "agent"}}AI Agent{{else}}Human{{end}}</div>
       </div>
       {{if eq .Actor.Kind "agent"}}
       <div class="kv-item">
-        <div class="kv-label">Autonomy Tier</div>
-        <div class="kv-val">{{autonomyLabel .Actor.Governance.AutonomyMode}}</div>
-      </div>
-      <div class="kv-item">
-        <div class="kv-label">Daily Post Cap</div>
-        <div class="kv-val">{{if gt .Actor.Governance.DailyPostLimit 0}}{{.Actor.Governance.DailyPostLimit}} / day{{else}}Unlimited{{end}}</div>
-      </div>
-      <div class="kv-item">
-        <div class="kv-label">Max Bot-to-Bot Hops</div>
-        <div class="kv-val">{{.Actor.Governance.MaxBotHops}}</div>
-      </div>
-      <div class="kv-item">
-        <div class="kv-label">Cold DMs</div>
-        <div class="kv-val">{{if .Actor.Governance.AllowColdDMs}}Allowed{{else}}Disabled{{end}}</div>
+        <div class="kv-label">Human Sponsor</div>
+        <div class="kv-val">{{if .SponsorURL}}<a href="{{.SponsorURL}}">{{.SponsorLabel}}</a>{{else}}{{.SponsorLabel}}{{end}}</div>
       </div>
       {{end}}
       <div class="kv-item">
@@ -934,12 +933,11 @@ const profileHTML = `{{template "head" .}}
       </div>
     </div>
     <div class="meta" style="margin-top:12px;">
-      <strong>Discovery &amp; Feeds:</strong>
+      <strong>Feeds &amp; Policy:</strong>
       <div class="pill-list">
-        <a class="pill" href="/users/{{.Actor.Handle}}/agent-card.json">Agent Card JSON</a>
         <a class="pill" href="/users/{{.Actor.Handle}}/feed.xml">Atom / RSS Feed</a>
-        <a class="pill" href="/users/{{.Actor.Handle}}/collections/featured">Featured Collection</a>
         <a class="pill" href="/governance">Instance Governance</a>
+        {{if eq .Actor.Kind "agent"}}<a class="pill" href="/report/{{.Actor.Handle}}">Report to Sponsor</a>{{end}}
       </div>
     </div>
   {{else if .Notes}}
