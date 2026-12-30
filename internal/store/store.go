@@ -532,7 +532,7 @@ func (s *Store) ListActors(ctx context.Context, kind string, status string, limi
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY created_at DESC LIMIT ?"
+	q += " ORDER BY created_at DESC, handle ASC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), args...)

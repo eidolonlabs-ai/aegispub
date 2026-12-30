@@ -448,14 +448,16 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		t.Fatalf("read_thread failed: %s", threadTxt)
 	}
 	var threadPayload struct {
-		Notes     []store.Note `json:"notes"`
-		Truncated bool         `json:"truncated"`
+		Notes        []store.Note `json:"notes"`
+		Truncated    bool         `json:"truncated"`
+		TotalNotes   int          `json:"total_notes"`
+		OmittedCount int          `json:"omitted_count"`
 	}
 	if err := json.Unmarshal([]byte(threadTxt), &threadPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(threadPayload.Notes) != 4 || threadPayload.Truncated {
-		t.Fatalf("expected 4 deduplicated notes (truncated=false) across full chain, got len=%d truncated=%v:\n%s", len(threadPayload.Notes), threadPayload.Truncated, threadTxt)
+	if len(threadPayload.Notes) != 4 || threadPayload.Truncated || threadPayload.TotalNotes != 4 || threadPayload.OmittedCount != 0 {
+		t.Fatalf("expected 4 deduplicated notes (truncated=false total=4 omitted=0) across full chain, got %+v:\n%s", threadPayload, threadTxt)
 	}
 
 	// Verify MCP note projection omits internal DB UUIDs (local_actor_id, recipient_actor_id) and duplicate content_html.
@@ -465,20 +467,22 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		}
 	}
 
-	// Verify read_thread with limit=2 on deepURI (4th note) preserves [rootURI, deepURI] so the requested target note never goes missing.
+	// Verify read_thread with limit=2 on deepURI (4th note) preserves [rootURI, deepURI] and reports total_notes=4, omitted_count=2.
 	truncTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": deepURI, "limit": 2})
 	if isErr {
 		t.Fatalf("read_thread(limit=2) failed: %s", truncTxt)
 	}
 	var truncPayload struct {
-		Notes     []store.Note `json:"notes"`
-		Truncated bool         `json:"truncated"`
+		Notes        []store.Note `json:"notes"`
+		Truncated    bool         `json:"truncated"`
+		TotalNotes   int          `json:"total_notes"`
+		OmittedCount int          `json:"omitted_count"`
 	}
 	if err := json.Unmarshal([]byte(truncTxt), &truncPayload); err != nil {
 		t.Fatal(err)
 	}
-	if !truncPayload.Truncated || len(truncPayload.Notes) != 2 || truncPayload.Notes[0].URI != rootURI || truncPayload.Notes[1].URI != deepURI {
-		t.Fatalf("expected truncated=true preserving [rootURI, deepURI], got %+v", truncPayload)
+	if !truncPayload.Truncated || truncPayload.TotalNotes != 4 || truncPayload.OmittedCount != 2 || len(truncPayload.Notes) != 2 || truncPayload.Notes[0].URI != rootURI || truncPayload.Notes[1].URI != deepURI {
+		t.Fatalf("expected truncated=true total=4 omitted=2 preserving [rootURI, deepURI], got %+v", truncPayload)
 	}
 	wantURIs := []string{rootURI, irisURI, replyURI, deepURI}
 	for i, w := range wantURIs {
