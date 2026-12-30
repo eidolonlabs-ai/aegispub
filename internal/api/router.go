@@ -173,12 +173,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
 	return otelhttp.NewHandler(
-		withRequestID(s.withAccessLog(withRecover(s.withPublicRateLimit(mux)))),
+		withRequestID(s.withAccessLog(withRecover(s.withSecurityHeaders(s.withPublicRateLimit(mux))))),
 		"aegispub.http",
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return r.URL.Path != "/healthz" && r.URL.Path != "/readyz"
 		}),
 	)
+}
+
+// withSecurityHeaders applies baseline HTTP security and cache-control headers across all routes.
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		if s.Cfg != nil && s.Cfg.Scheme == "https" {
+			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
+			h.Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (*auth.Principal, error) {
@@ -2108,10 +2123,21 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	const draftClaimLease = 2 * time.Minute
+	runScoped := func(fn func(ctx context.Context) error) error {
+		if !p.IsAdmin && p.SponsorID != "" {
+			return s.Store.WithSponsorScope(r.Context(), p.SponsorID, fn)
+		}
+		return fn(r.Context())
+	}
 
 	switch decision {
 	case "reject":
-		rejected, err := s.Store.RejectDraftNote(r.Context(), draft.ID, p.Subject, req.Note, now, draftClaimLease)
+		var rejected bool
+		err := runScoped(func(ctx context.Context) error {
+			var innerErr error
+			rejected, innerErr = s.Store.RejectDraftNote(ctx, draft.ID, p.Subject, req.Note, now, draftClaimLease)
+			return innerErr
+		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -2128,7 +2154,12 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "rejected", "draft": draft})
 	case "approve":
 		claimToken := "claiming:" + uuid.NewString()
-		claimed, err := s.Store.ClaimDraftForApproval(r.Context(), draft.ID, claimToken, draftClaimLease)
+		var claimed bool
+		err := runScoped(func(ctx context.Context) error {
+			var innerErr error
+			claimed, innerErr = s.Store.ClaimDraftForApproval(ctx, draft.ID, claimToken, draftClaimLease)
+			return innerErr
+		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -2142,9 +2173,16 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 			content = strings.TrimSpace(req.EditedContent)
 			draft.ContentText = content
 		}
-		actor, err := s.Store.GetActorByID(r.Context(), draft.ActorID)
+		var actor *store.Actor
+		err = runScoped(func(ctx context.Context) error {
+			var innerErr error
+			actor, innerErr = s.Store.GetActorByID(ctx, draft.ActorID)
+			return innerErr
+		})
 		if err != nil {
-			_ = s.Store.ReleaseDraftClaim(r.Context(), draft.ID, claimToken)
+			_ = runScoped(func(ctx context.Context) error {
+				return s.Store.ReleaseDraftClaim(ctx, draft.ID, claimToken)
+			})
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "actor_not_found"})
 			return
 		}
@@ -2158,7 +2196,9 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 			SkipApproval: true,
 		})
 		if err != nil {
-			_ = s.Store.ReleaseDraftClaim(r.Context(), draft.ID, claimToken)
+			_ = runScoped(func(ctx context.Context) error {
+				return s.Store.ReleaseDraftClaim(ctx, draft.ID, claimToken)
+			})
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 			return
 		}
@@ -2169,7 +2209,9 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		if res.Note != nil {
 			draft.PublishedNoteID = res.Note.ID
 		}
-		_ = s.Store.UpdateDraftNote(r.Context(), draft)
+		_ = runScoped(func(ctx context.Context) error {
+			return s.Store.UpdateDraftNote(ctx, draft)
+		})
 		writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "draft": draft, "note": res.Note})
 	}
 }

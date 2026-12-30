@@ -85,6 +85,16 @@ func runServe() {
 	}
 	defer st.Close()
 	st.SetMaxConns(cfg.DBMaxConns)
+	if st.IsPostgres() {
+		if enforced, detail, rlsErr := st.CheckRLSEnforcement(ctx); rlsErr != nil {
+			tel.Logger.Warn("unable to verify postgres row-level security role flags", slog.Any("error", rlsErr))
+		} else if !enforced {
+			tel.Logger.Warn("postgres row-level security is bypassed by current db role", slog.String("detail", detail))
+		}
+	}
+	if cfg.Scheme == "https" && cfg.AdminAPIKey == "" && len(cfg.OIDCIssuers) == 0 {
+		tel.Logger.Warn("no AEGIS_ADMIN_API_KEY or AEGIS_OIDC_ISSUERS configured; instance administration endpoints are unreachable")
+	}
 
 	sealer, err := crypto.NewSealer(cfg.MasterKey)
 	if err != nil {
@@ -319,12 +329,18 @@ func runDoctor() {
 	}
 	ok("config", fmt.Sprintf("version=%s base_url=%s registration=%s", config.Version, cfg.BaseURL(), cfg.RegistrationMode))
 
-	if cfg.AdminAPIKey == "" {
-		warn("admin_api_key", "AEGIS_ADMIN_API_KEY is empty (REST admin key auth disabled)")
+	if cfg.AdminAPIKey == "" && len(cfg.OIDCIssuers) == 0 {
+		warn("admin_auth", "neither AEGIS_ADMIN_API_KEY nor AEGIS_OIDC_ISSUERS is configured (admin API unreachable)")
+	} else if cfg.AdminAPIKey == "" {
+		ok("admin_api_key", "disabled (using OIDC admin role/claim)")
 	} else if len(cfg.AdminAPIKey) < 24 {
 		warn("admin_api_key", "AEGIS_ADMIN_API_KEY is shorter than 24 chars; consider rotating")
 	} else {
 		ok("admin_api_key", "configured")
+	}
+
+	if cfg.AuthorizedFetch {
+		warn("authorized_fetch", "AEGIS_AUTHORIZED_FETCH=true is set, but inbound GET HTTP Signature enforcement is a post-v1 roadmap item")
 	}
 
 	sealer, err := crypto.NewSealer(cfg.MasterKey)
@@ -349,6 +365,15 @@ func runDoctor() {
 			actors, _ := st.CountActiveLocalActors(ctx)
 			notes, _ := st.CountAllLocalNotes(ctx)
 			ok("database", fmt.Sprintf("connected & migrated (active_actors=%d notes=%d)", actors, notes))
+			if st.IsPostgres() {
+				if enforced, detail, rlsErr := st.CheckRLSEnforcement(ctx); rlsErr != nil {
+					warn("rls_enforcement", rlsErr.Error())
+				} else if !enforced {
+					warn("rls_enforcement", detail)
+				} else {
+					ok("rls_enforcement", detail)
+				}
+			}
 		}
 	}
 
@@ -391,7 +416,7 @@ func runHealthcheck() {
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
-	target := fmt.Sprintf("http://%s/healthz", net.JoinHostPort(host, port))
+	target := fmt.Sprintf("http://%s/readyz", net.JoinHostPort(host, port))
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get(target)
 	if err != nil {

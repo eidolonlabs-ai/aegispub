@@ -103,17 +103,21 @@ func NewService(
 		AllowPrivate: cfg.AllowPrivateFederation,
 		RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
 	})
+	var senderLim *ratelimit.Keyed
+	if cfg.InboxRatePerMin > 0 {
+		senderLim = ratelimit.NewPerMinute(12, 6)
+	}
 	s := &Service{
-		Store:        st,
-		Cfg:          cfg,
-		Sealer:       sealer,
-		Governance:   gov,
-		Webhooks:     wh,
-		Telemetry:    tel,
-		Client:       client,
-		Sanitizer:    bluemonday.UGCPolicy(),
+		Store:         st,
+		Cfg:           cfg,
+		Sealer:        sealer,
+		Governance:    gov,
+		Webhooks:      wh,
+		Telemetry:     tel,
+		Client:        client,
+		Sanitizer:     bluemonday.UGCPolicy(),
 		inboxLimiter:  ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
-		senderLimiter: ratelimit.NewPerMinute(12, 6),
+		senderLimiter: senderLim,
 	}
 	s.inboxPool = &jobs.Pool[*store.InboxItem]{
 		Concurrency: cfg.InboxConcurrency,

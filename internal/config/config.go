@@ -101,6 +101,28 @@ func (c *Config) FullHandle(handle string) string {
 	return fmt.Sprintf("@%s@%s", strings.ToLower(strings.TrimSpace(handle)), c.AccountDomain)
 }
 
+// isPlaceholderSecret detects unedited example or legacy placeholder credentials so production
+// deployments fail closed if an operator forgets to replace template values in .env.
+func isPlaceholderSecret(raw string) bool {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return false
+	}
+	if s == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+		return true
+	}
+	for _, prefix := range []string{"replace_with_", "change-me", "changeme", "<replace", "your-secret"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPlaceholderSecret reports whether raw matches a known template placeholder value.
+func IsPlaceholderSecret(raw string) bool {
+	return isPlaceholderSecret(raw)
+}
 // EffectiveMaxMediaBytes returns the configured max media upload size (default 2 MiB, max 10 MiB).
 func (c *Config) EffectiveMaxMediaBytes() int64 {
 	const (
@@ -173,7 +195,14 @@ func LoadFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("invalid AEGIS_SCHEME %q (want http|https)", cfg.Scheme)
 	}
 
+	if isPlaceholderSecret(cfg.AdminAPIKey) {
+		return nil, errors.New("AEGIS_ADMIN_API_KEY contains an unedited placeholder value; generate a fresh key with 'aegispub init-env' or 'openssl rand -hex 24'")
+	}
+
 	masterRaw := strings.TrimSpace(os.Getenv("AEGIS_MASTER_KEY"))
+	if isPlaceholderSecret(masterRaw) {
+		return nil, errors.New("AEGIS_MASTER_KEY contains an unedited placeholder value; generate a fresh 32-byte key with 'aegispub init-env' or 'openssl rand -hex 32'")
+	}
 	if masterRaw == "" {
 		// An ephemeral key is only safe with an in-memory database: with a persistent database every
 		// sealed RSA key would become unreadable on the next restart.

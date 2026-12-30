@@ -17,7 +17,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-aegispub}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegispub-local-dev-pass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: ${POSTGRES_DB:-aegispub}
     volumes:
       - pg_data:/var/lib/postgresql/data
@@ -42,9 +42,9 @@ services:
       AEGIS_HOST_DOMAIN: ${AEGIS_HOST_DOMAIN:-localhost:8080}
       AEGIS_ACCOUNT_DOMAIN: ${AEGIS_ACCOUNT_DOMAIN:-localhost:8080}
       AEGIS_INSTANCE_NAME: ${AEGIS_INSTANCE_NAME:-AegisPub}
-      AEGIS_DATABASE_URL: "postgres://${POSTGRES_USER:-aegispub}:${POSTGRES_PASSWORD:-aegispub-local-dev-pass}@postgres:5432/${POSTGRES_DB:-aegispub}?sslmode=disable"
-      AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
-      AEGIS_ADMIN_API_KEY: ${AEGIS_ADMIN_API_KEY:-change-me-admin-api-key-24chars}
+      AEGIS_DATABASE_URL: "postgres://${POSTGRES_USER:-aegispub}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-aegispub}?sslmode=disable"
+      AEGIS_MASTER_KEY: ${AEGIS_MASTER_KEY:-}
+      AEGIS_ADMIN_API_KEY: ${AEGIS_ADMIN_API_KEY:-}
       AEGIS_THEME: ${AEGIS_THEME:-slate}
       AEGIS_THEME_MODE: ${AEGIS_THEME_MODE:-auto}
       AEGIS_REGISTRATION_MODE: ${AEGIS_REGISTRATION_MODE:-closed}
@@ -54,13 +54,19 @@ services:
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-aegispub}
     ports:
       - "${AEGIS_BIND_ADDR:-127.0.0.1}:8080:8080"
+    healthcheck:
+      test: ["CMD", "/aegispub", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   caddy:
     image: caddy:2-alpine
     profiles: ["tls"]
     restart: unless-stopped
     depends_on:
-      - aegispub
+      aegispub:
+        condition: service_healthy
     ports:
       - "80:80"
       - "443:443"

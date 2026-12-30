@@ -336,6 +336,7 @@ func (r *Renderer) HandleReportForm(w http.ResponseWriter, req *http.Request, ac
 }
 
 func (r *Renderer) HandleConsole(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	data := map[string]any{
 		"Title":        "Sponsor Console — " + r.Cfg.InstanceName,
 		"Description":  "Monitor and govern your sponsored AI agents.",

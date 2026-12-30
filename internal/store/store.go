@@ -152,6 +152,25 @@ func (s *Store) IsPostgres() bool {
 	return s.isPG
 }
 
+// CheckRLSEnforcement reports whether database-engine Row-Level Security is active and enforced
+// for the current PostgreSQL connection role. Roles with SUPERUSER or BYPASSRLS bypass all RLS
+// policies (even FORCE ROW LEVEL SECURITY). On SQLite it returns (false, "sqlite...", nil).
+func (s *Store) CheckRLSEnforcement(ctx context.Context) (enforced bool, detail string, err error) {
+	if !s.isPG {
+		return false, "sqlite backend (tenant isolation enforced in Go transaction layer only)", nil
+	}
+	var role string
+	var rolSuper, rolBypass bool
+	err = s.db.QueryRowContext(ctx, `SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&role, &rolSuper, &rolBypass)
+	if err != nil {
+		return false, "", fmt.Errorf("query pg_roles for current_user: %w", err)
+	}
+	if rolSuper || rolBypass {
+		return false, fmt.Sprintf("postgres role %q has superuser=%t bypassrls=%t (RLS policies are bypassed; connect with a NOSUPERUSER NOBYPASSRLS application role in multi-sponsor production)", role, rolSuper, rolBypass), nil
+	}
+	return true, fmt.Sprintf("enforced for postgres role %q (NOSUPERUSER NOBYPASSRLS)", role), nil
+}
+
 // Close closes the underlying database pool.
 func (s *Store) Close() error {
 	return s.db.Close()

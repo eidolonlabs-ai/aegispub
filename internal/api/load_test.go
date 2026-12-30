@@ -173,7 +173,7 @@ func TestLoad(t *testing.T) {
 	reqs := make([]preparedReq, loadInboundRequests)
 	for i := range reqs {
 		fr := remotes[i%loadRemoteHosts]
-		sender := fmt.Sprintf("%s/users/u%d", fr.srv.URL, i%loadUsersPerHost)
+		sender := fmt.Sprintf("%s/users/u%d", fr.srv.URL, (i/loadRemoteHosts)%loadUsersPerHost)
 		target := inst.cfg.ActorURI(localHandles[mrand.Intn(loadLocalActors)])
 		body, _ := json.Marshal(map[string]any{
 			"id": fmt.Sprintf("%s/act/%d", sender, i), "type": "Create", "actor": sender,

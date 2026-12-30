@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -106,9 +107,36 @@ func TestPruneAndMigrationsIdempotent(t *testing.T) {
 	if _, err := s.MarkActivitySeen(ctx, "new"); err != nil {
 		t.Fatal(err)
 	}
+
+	// Verify Prune deletes >24h unattached orphan media, while preserving >24h media referenced by a pending supervised draft.
+	seedActor(t, s, "draft_actor")
+	if err := s.CreateSponsor(ctx, &Sponsor{ID: "sp_prune", DisplayName: "Prune Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().UTC().Add(-36 * time.Hour)
+	if err := s.CreateMediaAttachment(ctx, &MediaAttachment{ID: "med-orphan", ActorID: "draft_actor", ContentType: "image/png", ETag: `"o"`, Data: []byte{1}, CreatedAt: oldTime}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateMediaAttachment(ctx, &MediaAttachment{ID: "med-pending-draft", ActorID: "draft_actor", ContentType: "image/png", ETag: `"d"`, Data: []byte{2}, CreatedAt: oldTime}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateDraftNote(ctx, &DraftNote{
+		ID: "draft-keep", ActorID: "draft_actor", SponsorID: "sp_prune",
+		Visibility: "public", ContentText: "weekend draft", MediaIDs: []string{"med-pending-draft"},
+		Status: "pending_approval", CreatedAt: oldTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	n, err := s.Prune(ctx)
-	if err != nil || n != 1 {
-		t.Fatalf("prune removed %d rows (err %v), want 1", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("prune removed %d rows (err %v), want 2 (1 old dedup + 1 orphan media)", n, err)
+	}
+	if _, err := s.GetMediaAttachment(ctx, "med-orphan"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected orphan media to be pruned, got err=%v", err)
+	}
+	if _, err := s.GetMediaAttachment(ctx, "med-pending-draft"); err != nil {
+		t.Fatalf("expected pending-draft media to survive Prune, got err=%v", err)
 	}
 }
 

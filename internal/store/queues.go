@@ -203,7 +203,8 @@ func (s *Store) GetAvatar(ctx context.Context, actorID string) (contentType, eta
 
 // --- Pruning (keeps queue, dedup, and unattached orphan media tables bounded) ---
 
-// Prune deletes old dedup records, unattached orphan media uploads, and finished jobs. Audit events are never pruned here.
+// Prune deletes old dedup records, unattached orphan media uploads (excluding media referenced
+// by supervised drafts still awaiting sponsor decision), and finished jobs. Audit events are never pruned here.
 func (s *Store) Prune(ctx context.Context) (int64, error) {
 	now := time.Now().UTC()
 	stmts := []struct {
@@ -211,7 +212,14 @@ func (s *Store) Prune(ctx context.Context) (int64, error) {
 		args []any
 	}{
 		{`DELETE FROM inbox_dedup WHERE received_at < ?`, []any{now.Add(-7 * 24 * time.Hour)}},
-		{`DELETE FROM media_attachments WHERE note_id = '' AND created_at < ?`, []any{now.Add(-24 * time.Hour)}},
+		{`DELETE FROM media_attachments
+			WHERE note_id = ''
+			  AND created_at < ?
+			  AND NOT EXISTS (
+				SELECT 1 FROM draft_notes dn
+				WHERE (dn.status = 'pending_approval' OR dn.status LIKE 'claiming:%')
+				  AND dn.media_ids_json LIKE '%' || '"' || media_attachments.id || '"' || '%'
+			  )`, []any{now.Add(-24 * time.Hour)}},
 	}
 	for _, table := range []string{"delivery_jobs", "webhook_deliveries", "inbox_queue"} {
 		stmts = append(stmts,

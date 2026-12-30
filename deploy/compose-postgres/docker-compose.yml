@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-aegispub}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: ${POSTGRES_DB:-aegispub}
     volumes:
       - pg_data:/var/lib/postgresql/data
@@ -25,10 +25,15 @@ services:
         required: false
     environment:
       AEGIS_LISTEN_ADDR: ":8080"
-      AEGIS_DATABASE_URL: "postgres://${POSTGRES_USER:-aegispub}:${POSTGRES_PASSWORD:-change-me-strong-password}@postgres:5432/${POSTGRES_DB:-aegispub}?sslmode=disable"
+      AEGIS_DATABASE_URL: "postgres://${POSTGRES_USER:-aegispub}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-aegispub}?sslmode=disable"
       AEGIS_TRUST_PROXY_HEADERS: "true"
     ports:
       - "${AEGIS_BIND_ADDR:-127.0.0.1}:8080:8080"
+    healthcheck:
+      test: ["CMD", "/aegispub", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
 volumes:
   pg_data:
