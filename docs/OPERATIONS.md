@@ -117,8 +117,34 @@ Schema migrations in `internal/store/migrations/` are **idempotent, advisory-loc
 ### Upgrading from `v0.1.x` to `v0.2.0` (Breaking Storage Change: PostgreSQL 16+ Required)
 
 - **SQLite removed in `v0.2.0`:** `v0.2.0` standardizes exclusively on **PostgreSQL 16+** so every deployment gets consistent `FORCE ROW LEVEL SECURITY`, concurrent `FOR UPDATE SKIP LOCKED` queues, and non-blocking transactions. There is no automated SQLite-to-PostgreSQL database migrator; operators who tested `v0.1.x` on standalone SQLite should provision a fresh PostgreSQL 16+ database (or export/import actor archives via `aegispub migrate archive`).
-- **Non-superuser Compose role (`aegispub_app`):** The turnkey `docker-compose.yml` now initializes PostgreSQL with superuser `postgres` (`POSTGRES_SUPERUSER`) and connects AegisPub as a `NOSUPERUSER NOBYPASSRLS` application role (`POSTGRES_APP_USER=aegispub_app`) so database Row-Level Security is active out of the box. Existing PostgreSQL `v0.1.x` installations upgrading in place can either keep their existing `AEGIS_DATABASE_URL` or create an `aegispub_app` (`NOSUPERUSER NOBYPASSRLS`) role and transfer table ownership (`REASSIGN OWNED BY aegispub TO aegispub_app`).
-- **Multi-issuer OIDC scoping:** `sponsors` and `actors` now scope external OIDC identities by `(oidc_issuer, external_ref)` and `(oidc_issuer, oidc_client_id)`. Single-issuer deployments continue matching pre-`0.2.0` rows automatically; multi-issuer deployments require explicit `oidc_issuer` binding when provisioning via static admin API key.
+- **Non-superuser Compose role (`aegispub_app`):** The turnkey `docker-compose.yml` now initializes PostgreSQL with superuser `postgres` (`POSTGRES_SUPERUSER`) and connects AegisPub as a `NOSUPERUSER NOBYPASSRLS` application role (`POSTGRES_APP_USER=aegispub_app`) so database Row-Level Security is active out of the box. Note that Docker's `initdb` script only runs on an empty volume. For existing `v0.1.x` Compose databases where `aegispub` was the bootstrap superuser, PostgreSQL rejects `REASSIGN OWNED BY aegispub` (`cannot reassign ownership of objects owned by role ... because they are required by the database system`). Instead, choose one of:
+  1. **Transfer ownership of `public` schema objects in place** (as the `aegispub` superuser):
+     ```sql
+     CREATE ROLE aegispub_app LOGIN PASSWORD '<strong-password>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+     GRANT CONNECT ON DATABASE aegispub TO aegispub_app;
+     GRANT USAGE, CREATE ON SCHEMA public TO aegispub_app;
+     DO $$
+     DECLARE r RECORD;
+     BEGIN
+       FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+         EXECUTE format('ALTER TABLE public.%I OWNER TO aegispub_app', r.tablename);
+       END LOOP;
+       FOR r IN SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LOOP
+         EXECUTE format('ALTER SEQUENCE public.%I OWNER TO aegispub_app', r.sequencename);
+       END LOOP;
+       FOR r IN SELECT viewname FROM pg_views WHERE schemaname = 'public' LOOP
+         EXECUTE format('ALTER VIEW public.%I OWNER TO aegispub_app', r.viewname);
+       END LOOP;
+     END $$;
+     ```
+  2. **Dump and restore** into a fresh empty database owned by `aegispub_app` using `pg_dump` / `pg_restore --no-owner --role=aegispub_app` (see Section 4).
+  3. **Temporary compatibility (without RLS):** set `POSTGRES_APP_USER=aegispub` in `.env` to keep the legacy login until you migrate ownership.
+- **Multi-issuer OIDC scoping:** `sponsors` and `actors` now scope external OIDC identities by `(oidc_issuer, external_ref)` and `(oidc_issuer, oidc_client_id)`. Single-issuer deployments continue matching pre-`0.2.0` rows automatically; when adding a second OIDC issuer, admins can bind existing rows via `PATCH /api/v1/sponsors/{id}` (`{"oidc_issuer":"..."}`) and `PATCH /api/v1/actors/{handle}` (`{"oidc_issuer":"..."}`).
+
+### Upgrading from `v0.2.0` to `v0.2.1` (Privacy-First Defaults & Proxy Hardening)
+
+- **Public directory and Atom feeds default off:** `AEGIS_PUBLIC_DIRECTORY_ENABLED` and `AEGIS_ATOM_FEEDS_ENABLED` now default to `false` to deter bulk scraping (`GET /robots.txt` serves `Disallow: /` when the public directory is disabled). Set `AEGIS_PUBLIC_DIRECTORY_ENABLED=true` or `AEGIS_ATOM_FEEDS_ENABLED=true` in `.env` to restore the `v0.2.0` public directory or `/users/{handle}/feed.xml` behavior.
+- **Explicit `Fly-Client-IP` trust (`AEGIS_TRUST_FLY_CLIENT_IP`):** `Fly-Client-IP` is no longer trusted automatically under `AEGIS_TRUST_PROXY_HEADERS=true` so non-Fly proxies (Caddy, nginx, Cloudflare Tunnel) cannot have per-IP rate limits bypassed via spoofed `Fly-Client-IP` headers. Fly.io deployments should set `AEGIS_TRUST_FLY_CLIENT_IP=true` (included in `fly.toml.example`).
 
 ### Standard Rolling Upgrade (`PostgreSQL`)
 

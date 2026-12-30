@@ -177,6 +177,33 @@ func (s *Store) FailDeliveryJob(ctx context.Context, id string, attempt int, nex
 func (s *Store) DeferDeliveryJob(ctx context.Context, id string, until time.Time) error {
 	return s.deferJob(ctx, "delivery_jobs", id, until)
 }
+
+// ReleaseDeferredDeliveries resets next_attempt_at to now for pending delivery jobs that were
+// deferred while an actor was paused or agents were globally frozen (attempt = 0, last_error = '').
+func (s *Store) ReleaseDeferredDeliveries(ctx context.Context, localActorID string) error {
+	now := time.Now().UTC()
+	if strings.TrimSpace(localActorID) != "" {
+		_, err := s.q(ctx).ExecContext(ctx, s.rebind(
+			`UPDATE delivery_jobs SET next_attempt_at = ?, updated_at = ?
+			 WHERE local_actor_id = ? AND status = 'pending' AND attempt = 0 AND last_error = ''`),
+			now, now, localActorID)
+		return err
+	}
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE delivery_jobs SET next_attempt_at = ?, updated_at = ?
+		 WHERE status = 'pending' AND attempt = 0 AND last_error = ''`),
+		now, now)
+	return err
+}
+
+// SupersedePendingActorUpdateDeliveries removes queued Update(Actor) deliveries for an actor
+// before enqueuing the newest snapshot so rapid profile edits coalesce per follower inbox.
+func (s *Store) SupersedePendingActorUpdateDeliveries(ctx context.Context, localActorID, activityPrefix string) error {
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`DELETE FROM delivery_jobs WHERE local_actor_id = ? AND status = 'pending' AND activity_id LIKE ?`),
+		localActorID, activityPrefix+"%")
+	return err
+}
 func (s *Store) CompleteWebhookDelivery(ctx context.Context, id string) error {
 	return s.completeJob(ctx, "webhook_deliveries", id)
 }

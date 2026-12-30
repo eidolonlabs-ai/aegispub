@@ -15,7 +15,7 @@ import (
 )
 
 // Version is the semantic release version of AegisPub (overridable via -ldflags -X).
-var Version = "0.2.0"
+var Version = "0.2.1"
 
 // OIDCIssuerConfig configures a trusted OIDC issuer (Keycloak, Firebase, Authentik, Auth0, etc.).
 type OIDCIssuerConfig struct {
@@ -76,6 +76,7 @@ type Config struct {
 	PublicRatePerMin    int // per client IP, unauthenticated requests
 	MaxMediaBytes       int // max image attachment upload size in bytes (default 2 MiB)
 	TrustProxyHeaders   bool
+	TrustFlyClientIP    bool // only set true when deployed directly behind Fly.io's edge proxy
 
 	OIDCIssuers []OIDCIssuerConfig
 
@@ -226,6 +227,7 @@ func LoadFromEnv() (*Config, error) {
 		PublicRatePerMin:            envInt("AEGIS_PUBLIC_RATE_PER_MIN", 300),
 		MaxMediaBytes:               envInt("AEGIS_MAX_MEDIA_BYTES", 2<<20),
 		TrustProxyHeaders:           envBool("AEGIS_TRUST_PROXY_HEADERS", false),
+		TrustFlyClientIP:            envBool("AEGIS_TRUST_FLY_CLIENT_IP", false),
 		WebhookURL:                  strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
 		WebhookSecret:               strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
 		LogFormat:                   strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),

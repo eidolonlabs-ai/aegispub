@@ -190,7 +190,11 @@ func isLifecycleTombstoneActivity(activityJSON string) bool {
 
 func (w *Worker) checkOutboundPermitted(ctx context.Context, job *store.DeliveryJob) error {
 	if targetHost := hostOf(job.TargetInbox); targetHost != "" {
-		if dp, err := w.Store.GetDomainPolicy(ctx, targetHost); err == nil && dp.Action == "block" {
+		dp, err := w.Store.GetDomainPolicy(ctx, targetHost)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return errDeferDelivery
+		}
+		if err == nil && dp.Action == "block" {
 			return jobs.Permanent(fmt.Errorf("target domain %s blocked by instance policy", targetHost))
 		}
 	}
@@ -206,6 +210,9 @@ func (w *Worker) checkOutboundPermitted(ctx context.Context, job *store.Delivery
 	if isLifecycleTombstoneActivity(job.ActivityJSON) {
 		return nil
 	}
+	if actor.Status == "paused" {
+		return errDeferDelivery
+	}
 	if actor.Status != "active" {
 		return jobs.Permanent(fmt.Errorf("outbound delivery cancelled: actor %s is %s", actor.Handle, actor.Status))
 	}
@@ -216,7 +223,7 @@ func (w *Worker) checkOutboundPermitted(ctx context.Context, job *store.Delivery
 			return errDeferDelivery
 		}
 		if frozenVal == "true" {
-			return jobs.Permanent(errors.New("outbound delivery cancelled: global agent freeze active"))
+			return errDeferDelivery
 		}
 		if actor.SponsorID != "" {
 			sp, err := w.Store.GetSponsorByID(ctx, actor.SponsorID)

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,7 +50,16 @@ type Server struct {
 	MCP        *mcp.Server
 	Telemetry  *telemetry.Telemetry
 
-	reportLimiter *ratelimit.Keyed
+	reportLimiter      *ratelimit.Keyed
+	profileEditOnce    sync.Once
+	profileEditLimiter *ratelimit.Keyed
+}
+
+func (s *Server) allowProfileEdit(actorID string) bool {
+	s.profileEditOnce.Do(func() {
+		s.profileEditLimiter = ratelimit.NewPerMinute(5, 5)
+	})
+	return s.profileEditLimiter.Allow(actorID)
 }
 
 // Handler returns the instrumented root http.Handler.
@@ -257,9 +267,11 @@ func (s *Server) withPublicRateLimit(next http.Handler) http.Handler {
 
 func (s *Server) clientIP(r *http.Request) string {
 	if s.Cfg.TrustProxyHeaders {
-		if ip := strings.TrimSpace(r.Header.Get("Fly-Client-IP")); ip != "" {
-			if addr, err := netip.ParseAddr(ip); err == nil {
-				return addr.String()
+		if s.Cfg.TrustFlyClientIP {
+			if ip := strings.TrimSpace(r.Header.Get("Fly-Client-IP")); ip != "" {
+				if addr, err := netip.ParseAddr(ip); err == nil {
+					return addr.String()
+				}
 			}
 		}
 		// Walk X-Forwarded-For from right to left so client-spoofed leftmost entries cannot
@@ -1282,9 +1294,15 @@ func (s *Server) handleUpdateSponsor(w http.ResponseWriter, r *http.Request) {
 		ExternalHandle   *string `json:"external_handle"`
 		ExternalActorURI *string `json:"external_actor_uri"`
 		WebhookURL       *string `json:"webhook_url"`
+		OIDCIssuer       *string `json:"oidc_issuer"`
+		ExternalRef      *string `json:"external_ref"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if (req.OIDCIssuer != nil || req.ExternalRef != nil) && !p.IsAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin may update sponsor oidc binding"})
 		return
 	}
 	if req.ExternalActorURI != nil {
@@ -1300,6 +1318,7 @@ func (s *Server) handleUpdateSponsor(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var sp *store.Sponsor
+	var badReqErr error
 	err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
 		var err error
 		sp, err = s.Store.GetSponsorByID(ctx, id)
@@ -1324,12 +1343,44 @@ func (s *Server) handleUpdateSponsor(w http.ResponseWriter, r *http.Request) {
 		if err := s.Store.UpdateSponsorProfile(ctx, sp); err != nil {
 			return err
 		}
+		if (req.OIDCIssuer != nil || req.ExternalRef != nil) && p.IsAdmin {
+			newExtRef := sp.ExternalRef
+			if req.ExternalRef != nil {
+				newExtRef = strings.TrimSpace(*req.ExternalRef)
+			}
+			rawIss := sp.OIDCIssuer
+			if req.OIDCIssuer != nil {
+				rawIss = strings.TrimRight(strings.TrimSpace(*req.OIDCIssuer), "/")
+			}
+			resolvedIss := rawIss
+			if newExtRef != "" || rawIss != "" {
+				var issErr error
+				resolvedIss, issErr = s.Cfg.ResolveOIDCIssuer(rawIss, "")
+				if issErr != nil {
+					badReqErr = issErr
+					return issErr
+				}
+			}
+			if err := s.Store.UpdateSponsorOIDC(ctx, sp.ID, resolvedIss, newExtRef); err != nil {
+				return err
+			}
+			sp.OIDCIssuer = resolvedIss
+			sp.ExternalRef = newExtRef
+		}
 		s.Governance.RecordAudit(ctx, r.Header.Get("X-Request-Id"), p, "sponsor.update", "sponsor", sp.ID, "allowed", "", nil)
 		return nil
 	})
 	if err != nil {
+		if badReqErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": badReqErr.Error()})
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -1699,6 +1750,12 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 		return
 	}
+	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
+	if requireActive && !s.allowProfileEdit(actor.ID) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "profile_edit_rate_limited"})
+		return
+	}
 	var req struct {
 		DisplayName               *string              `json:"display_name"`
 		Bio                       *string              `json:"bio"`
@@ -1707,11 +1764,25 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 		SponsorID                 *string              `json:"sponsor_id"`
 		SponsorVisibility         *string              `json:"sponsor_visibility"`
 		AlsoKnownAs               []string             `json:"also_known_as"`
+		OIDCIssuer                *string              `json:"oidc_issuer"`
+		OIDCClientID              *string              `json:"oidc_client_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
 	}
+	if (req.OIDCIssuer != nil || req.OIDCClientID != nil) && !p.IsAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin may update actor oidc binding"})
+		return
+	}
+	prevFieldsJSON, _ := json.Marshal(actor.Fields)
+	prevAKAJSON, _ := json.Marshal(actor.AlsoKnownAs)
+	prevName := actor.DisplayName
+	prevBio := actor.Bio
+	prevManual := actor.ManuallyApprovesFollowers
+	prevSponsorID := actor.SponsorID
+	prevSponsorVis := actor.SponsorVisibility
+
 	if req.DisplayName != nil {
 		dn := strings.TrimSpace(*req.DisplayName)
 		if dn == "" {
@@ -1746,7 +1817,6 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 	if req.AlsoKnownAs != nil && (p.IsAdmin || p.IsSponsorOf(actor.SponsorID)) {
 		actor.AlsoKnownAs = req.AlsoKnownAs
 	}
-	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
 	if err := s.Store.UpdateActorProfile(r.Context(), actor, requireActive); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrActorNotActive) {
@@ -1761,10 +1831,48 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if (req.OIDCIssuer != nil || req.OIDCClientID != nil) && p.IsAdmin {
+		newClientID := actor.OIDCClientID
+		if req.OIDCClientID != nil {
+			newClientID = strings.TrimSpace(*req.OIDCClientID)
+		}
+		rawIss := actor.OIDCIssuer
+		if req.OIDCIssuer != nil {
+			rawIss = strings.TrimRight(strings.TrimSpace(*req.OIDCIssuer), "/")
+		}
+		resolvedIss := rawIss
+		if newClientID != "" || rawIss != "" {
+			var issErr error
+			resolvedIss, issErr = s.Cfg.ResolveOIDCIssuer(rawIss, "")
+			if issErr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": issErr.Error()})
+				return
+			}
+		}
+		if err := s.Store.UpdateActorOIDC(r.Context(), actor.ID, resolvedIss, newClientID); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrConflict) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+	}
 	if refreshed, err := s.Store.GetActorByID(r.Context(), actor.ID); err == nil {
 		actor = refreshed
 	}
-	s.AP.QueueUpdateActor(r.Context(), actor)
+	newFieldsJSON, _ := json.Marshal(actor.Fields)
+	newAKAJSON, _ := json.Marshal(actor.AlsoKnownAs)
+	profileChanged := actor.DisplayName != prevName ||
+		actor.Bio != prevBio ||
+		string(newFieldsJSON) != string(prevFieldsJSON) ||
+		actor.ManuallyApprovesFollowers != prevManual ||
+		actor.SponsorID != prevSponsorID ||
+		actor.SponsorVisibility != prevSponsorVis ||
+		string(newAKAJSON) != string(prevAKAJSON)
+	if profileChanged {
+		s.AP.QueueUpdateActor(r.Context(), actor)
+	}
 	writeJSON(w, http.StatusOK, actor)
 }
 
@@ -1780,6 +1888,12 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.Governance.CanEditProfile(r.Context(), r.Header.Get("X-Request-Id"), p, actor); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
+	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
+	if requireActive && !s.allowProfileEdit(actor.ID) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "profile_edit_rate_limited"})
 		return
 	}
 	ct := strings.Split(r.Header.Get("Content-Type"), ";")[0]
@@ -1805,7 +1919,6 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	actor.AvatarContentType = ct
 	actor.AvatarETag = etag
-	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
 	if err := s.Store.UpdateActorAvatar(r.Context(), actor.ID, ct, etag, requireActive); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, store.ErrActorNotActive) {
@@ -1886,6 +1999,10 @@ func (s *Server) setActorStatus(w http.ResponseWriter, r *http.Request, status, 
 		return
 	}
 	actor.Status = status
+	if status == "active" {
+		_ = s.Store.ReleaseDeferredDeliveries(r.Context(), actor.ID)
+		s.AP.WakeDelivery()
+	}
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, action, "actor", actor.ID, "allowed", "", map[string]any{"status": status})
 	writeJSON(w, http.StatusOK, map[string]any{"handle": actor.Handle, "status": actor.Status})
 }
@@ -2153,60 +2270,44 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handleCache := make(map[string]struct{ handle, name string })
+	localUsersPrefix := s.Cfg.BaseURL() + "/users/"
 	for i := range notes {
-		uri := notes[i].ActorURI
-		if uri == "" {
-			continue
-		}
-		if cached, ok := handleCache[uri]; ok {
-			notes[i].ActorHandle = cached.handle
-			notes[i].ActorDisplayName = cached.name
-			continue
-		}
-		if ra, err := s.Store.GetRemoteActorByURI(r.Context(), uri); err == nil && ra != nil {
-			handleCache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
-			notes[i].ActorHandle = ra.Handle
-			notes[i].ActorDisplayName = ra.DisplayName
-		} else {
-			handleCache[uri] = struct{ handle, name string }{}
-		}
+		notes[i].ActorHandle, notes[i].ActorDisplayName = s.lookupActorHandleAndName(r.Context(), notes[i].ActorURI, localUsersPrefix, handleCache)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": notes})
+}
+
+func (s *Server) lookupActorHandleAndName(ctx context.Context, uri, localUsersPrefix string, cache map[string]struct{ handle, name string }) (string, string) {
+	if uri == "" {
+		return "", ""
+	}
+	if cached, ok := cache[uri]; ok {
+		return cached.handle, cached.name
+	}
+	if ra, err := s.Store.GetRemoteActorByURI(ctx, uri); err == nil && ra != nil {
+		cache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
+		return ra.Handle, ra.DisplayName
+	}
+	if strings.HasPrefix(uri, localUsersPrefix) {
+		rest := strings.TrimPrefix(uri, localUsersPrefix)
+		if idx := strings.IndexAny(rest, "/#?"); idx >= 0 {
+			rest = rest[:idx]
+		}
+		if la, lErr := s.Store.GetActorByHandle(ctx, rest); lErr == nil && la != nil {
+			h := s.Cfg.FullHandle(la.Handle)
+			cache[uri] = struct{ handle, name string }{h, la.DisplayName}
+			return h, la.DisplayName
+		}
+	}
+	cache[uri] = struct{ handle, name string }{}
+	return "", ""
 }
 
 func (s *Server) enrichFollowHandles(ctx context.Context, follows []*store.Follow) {
 	handleCache := make(map[string]struct{ handle, name string })
 	localUsersPrefix := s.Cfg.BaseURL() + "/users/"
 	for i := range follows {
-		uri := follows[i].RemoteActorURI
-		if uri == "" {
-			continue
-		}
-		if cached, ok := handleCache[uri]; ok {
-			follows[i].RemoteHandle = cached.handle
-			follows[i].RemoteDisplayName = cached.name
-			continue
-		}
-		if ra, err := s.Store.GetRemoteActorByURI(ctx, uri); err == nil && ra != nil {
-			handleCache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
-			follows[i].RemoteHandle = ra.Handle
-			follows[i].RemoteDisplayName = ra.DisplayName
-		} else if strings.HasPrefix(uri, localUsersPrefix) {
-			rest := strings.TrimPrefix(uri, localUsersPrefix)
-			if idx := strings.IndexAny(rest, "/#?"); idx >= 0 {
-				rest = rest[:idx]
-			}
-			if la, lErr := s.Store.GetActorByHandle(ctx, rest); lErr == nil && la != nil {
-				h := s.Cfg.FullHandle(la.Handle)
-				handleCache[uri] = struct{ handle, name string }{h, la.DisplayName}
-				follows[i].RemoteHandle = h
-				follows[i].RemoteDisplayName = la.DisplayName
-			} else {
-				handleCache[uri] = struct{ handle, name string }{}
-			}
-		} else {
-			handleCache[uri] = struct{ handle, name string }{}
-		}
+		follows[i].RemoteHandle, follows[i].RemoteDisplayName = s.lookupActorHandleAndName(ctx, follows[i].RemoteActorURI, localUsersPrefix, handleCache)
 	}
 }
 
@@ -2665,6 +2766,8 @@ func (s *Server) handleUnfreezeAgents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist global agent unfreeze: " + err.Error()})
 		return
 	}
+	_ = s.Store.ReleaseDeferredDeliveries(r.Context(), "")
+	s.AP.WakeDelivery()
 	writeJSON(w, http.StatusOK, map[string]any{"agents_frozen": false})
 }
 

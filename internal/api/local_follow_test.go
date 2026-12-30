@@ -3,13 +3,30 @@ package api_test
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 )
 
 func TestLocalCompanionFollowUnfollowAndEnrichment(t *testing.T) {
-	inst := newTestInstance(t, "", "")
+	var (
+		mu       sync.Mutex
+		webhooks []map[string]any
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		webhooks = append(webhooks, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	inst := newTestInstance(t, whSrv.URL, "wh-secret-local")
+	defer inst.cleanup()
 
 	// Create sponsor + two local agents (alice and bob).
 	_, spRaw := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/sponsors", inst.admin, map[string]any{
@@ -45,7 +62,7 @@ func TestLocalCompanionFollowUnfollowAndEnrichment(t *testing.T) {
 	}
 
 	aliceTok := createAgent("alice_local", "Alice Local")
-	_ = createAgent("bob_local", "Bob Local")
+	bobTok := createAgent("bob_local", "Bob Local")
 	host := inst.cfg.AccountDomain
 
 	// Self-follow is rejected.
@@ -92,6 +109,53 @@ func TestLocalCompanionFollowUnfollowAndEnrichment(t *testing.T) {
 		inList.Followers[0].RemoteHandle != "@alice_local@"+host ||
 		inList.Followers[0].RemoteDisplayName != "Alice Local" {
 		t.Fatalf("unexpected followers list: %+v", inList.Followers)
+	}
+
+	// Local mention note: bob follows alice so alice can mention bob; verify bob's inbox
+	// enriches local actor_handle/actor_display_name and webhook includes directly_addressed=true.
+	rBobFollow, bBobFollow := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/bob_local/follow", bobTok, map[string]any{
+		"target_handle": "@alice_local@" + host,
+	})
+	if rBobFollow.StatusCode != http.StatusAccepted {
+		t.Fatalf("bob local follow failed: %d %s", rBobFollow.StatusCode, bBobFollow)
+	}
+	rPost, bPost := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/alice_local/notes", aliceTok, map[string]any{
+		"content":    "@bob_local@" + host + " hello from local companion",
+		"visibility": "followers",
+	})
+	if rPost.StatusCode != http.StatusCreated {
+		t.Fatalf("local note post failed: %d %s", rPost.StatusCode, bPost)
+	}
+	drainAll(t, inst)
+
+	rInbox, bInbox := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/bob_local/inbox", bobTok, nil)
+	if rInbox.StatusCode != http.StatusOK {
+		t.Fatalf("bob inbox failed: %d %s", rInbox.StatusCode, bInbox)
+	}
+	var inboxResp struct {
+		Items []store.Note `json:"items"`
+	}
+	_ = json.Unmarshal(bInbox, &inboxResp)
+	if len(inboxResp.Items) != 1 ||
+		inboxResp.Items[0].ActorHandle != "@alice_local@"+host ||
+		inboxResp.Items[0].ActorDisplayName != "Alice Local" {
+		t.Fatalf("expected enriched local inbox note, got: %+v", inboxResp.Items)
+	}
+
+	mu.Lock()
+	var foundLocalNoteWH bool
+	for _, wh := range webhooks {
+		if wh["event_type"] == "note.received" && wh["sender_handle"] == "@alice_local@"+host {
+			if da, ok := wh["directly_addressed"].(bool); !ok || !da {
+				mu.Unlock()
+				t.Fatalf("expected directly_addressed=true on local note webhook, got: %+v", wh)
+			}
+			foundLocalNoteWH = true
+		}
+	}
+	mu.Unlock()
+	if !foundLocalNoteWH {
+		t.Fatalf("expected local note.received webhook, got %d webhooks", len(webhooks))
 	}
 
 	// Unfollow removes both outbound and inbound rows.

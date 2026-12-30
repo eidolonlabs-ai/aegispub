@@ -366,6 +366,20 @@ func (s *Store) UpdateSponsorProfile(ctx context.Context, sp *Sponsor) error {
 	return nil
 }
 
+func (s *Store) UpdateSponsorOIDC(ctx context.Context, sponsorID, oidcIssuer, externalRef string) error {
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE sponsors SET oidc_issuer = ?, external_ref = ?, updated_at = ? WHERE id = ?`),
+		normalizeIssuer(oidcIssuer), strings.TrimSpace(externalRef), time.Now().UTC(), sponsorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) UpdateSponsorStatus(ctx context.Context, sponsorID, status string) error {
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE sponsors SET status = ?, updated_at = ? WHERE id = ?`),
@@ -741,6 +755,25 @@ func (s *Store) UpdateActorSponsor(ctx context.Context, actorID, sponsorID strin
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE actors SET sponsor_id = ?, updated_at = ? WHERE id = ?`),
 		sid, time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActorOIDC updates ONLY an actor's oidc_issuer and oidc_client_id columns.
+func (s *Store) UpdateActorOIDC(ctx context.Context, actorID, oidcIssuer, oidcClientID string) error {
+	var cid any
+	if c := strings.TrimSpace(oidcClientID); c != "" {
+		cid = c
+	}
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE actors SET oidc_issuer = ?, oidc_client_id = ?, updated_at = ? WHERE id = ?`),
+		normalizeIssuer(oidcIssuer), cid, time.Now().UTC(), actorID)
 	if err != nil {
 		return mapDBErr(err)
 	}

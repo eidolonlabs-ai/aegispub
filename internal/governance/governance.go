@@ -810,7 +810,11 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			return deny("invalid_mention_handle")
 		}
 		if !e.isLocalDomain(ph.HostPort) && !e.isLocalDomain(ph.Host) {
-			if dp, err := e.Store.GetDomainPolicy(ctx, ph.Host); err == nil && dp.Action == "block" {
+			dp, err := e.Store.GetDomainPolicy(ctx, ph.Host)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return nil, fmt.Errorf("check domain policy: %w", err)
+			}
+			if err == nil && dp.Action == "block" {
 				return deny("target_domain_blocked_by_instance")
 			}
 		}
@@ -839,7 +843,9 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		now := time.Now().UTC()
 		if actor.AttestationExpiresAt != nil && now.After(*actor.AttestationExpiresAt) {
 			actor.Status = "paused"
-			_ = e.Store.ExpireActorAttestation(ctx, actor.ID, now)
+			if err := e.Store.ExpireActorAttestation(ctx, actor.ID, now); err != nil {
+				return nil, fmt.Errorf("persist expired sponsor attestation: %w", err)
+			}
 			return deny("sponsor_attestation_expired")
 		}
 

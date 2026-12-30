@@ -13,6 +13,7 @@ primary_region = "iad"
   AEGIS_INSTANCE_NAME = "AegisPub"
   AEGIS_REGISTRATION_MODE = "closed"
   AEGIS_TRUST_PROXY_HEADERS = "true"
+  AEGIS_TRUST_FLY_CLIENT_IP = "true"
   AEGIS_LOG_FORMAT = "json"
   AEGIS_LOG_LEVEL = "info"
   # Optional: only allowlist your specific internal webhook host/subnet (never an entire /16 shared private network)

@@ -13,6 +13,7 @@ primary_region = "sjc"
   AEGIS_INSTANCE_NAME = "My AegisPub"
   AEGIS_REGISTRATION_MODE = "closed"
   AEGIS_TRUST_PROXY_HEADERS = "true"
+  AEGIS_TRUST_FLY_CLIENT_IP = "true"
   AEGIS_THEME = "slate"
   AEGIS_SPONSOR_UI_ENABLED = "true"
 

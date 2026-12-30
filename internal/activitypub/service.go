@@ -48,7 +48,7 @@ const (
 
 var (
 	// mentionRE captures @user@domain[:port] in prose without swallowing trailing sentence punctuation (e.g. ".").
-	mentionRE      = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_.-])(@[a-zA-Z0-9_](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]{1,5})?)`)
+	mentionRE      = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./@-])(@[a-zA-Z0-9_](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]{1,5})?)`)
 	inlineURLRE    = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	blockHTMLTagRE = regexp.MustCompile(`(?i)</?(?:p|div|br|li|ul|ol|blockquote|pre|h[1-6]|tr|td|th|hr|section|article|header|footer)\b[^>]*>`)
 	htmlTagRE      = regexp.MustCompile(`<[^>]+>`)
@@ -66,9 +66,10 @@ type Service struct {
 	Client     *http.Client
 	Sanitizer  *bluemonday.Policy
 
-	inboxLimiter  *ratelimit.Keyed
-	senderLimiter *ratelimit.Keyed
-	inboxPool     *jobs.Pool[*store.InboxItem]
+	inboxLimiter       *ratelimit.Keyed
+	senderLimiter      *ratelimit.Keyed
+	updateActorLimiter *ratelimit.Keyed
+	inboxPool          *jobs.Pool[*store.InboxItem]
 	failedKeys    sync.Map // keyID -> failedKeyEntry
 	deliveryWaker func()
 
@@ -124,8 +125,9 @@ func NewService(
 		Telemetry:     tel,
 		Client:        client,
 		Sanitizer:     bluemonday.UGCPolicy(),
-		inboxLimiter:  ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
-		senderLimiter: senderLim,
+		inboxLimiter:       ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
+		senderLimiter:      senderLim,
+		updateActorLimiter: ratelimit.NewPerMinute(5, 5),
 	}
 	s.inboxPool = &jobs.Pool[*store.InboxItem]{
 		Concurrency: cfg.InboxConcurrency,
@@ -154,6 +156,11 @@ func NewService(
 // SetDeliveryWaker registers a callback to nudge the outbound delivery worker immediately when jobs are enqueued.
 func (s *Service) SetDeliveryWaker(fn func()) {
 	s.deliveryWaker = fn
+}
+
+// WakeDelivery nudges the outbound delivery worker immediately (e.g. after resuming a paused actor or unfreezing agents).
+func (s *Service) WakeDelivery() {
+	s.wakeDelivery()
 }
 
 func (s *Service) wakeDelivery() {
@@ -784,17 +791,22 @@ func (s *Service) emitLocalNoteWebhook(ctx context.Context, sender *store.Actor,
 		"recipient_handle":         s.Cfg.FullHandle(recipient.Handle),
 		"note_id":                  outbound.URI,
 		"sender_handle":            s.Cfg.FullHandle(sender.Handle),
+		"sender_uri":               outbound.ActorURI,
 		"sender_name":              sender.DisplayName,
 		"sender_is_bot":            sender.Kind == "agent",
 		"trust_tier":               "local",
 		"signature_verified":       true,
 		"untrusted_remote_content": true,
+		"directly_addressed":       true,
 		"visibility":               outbound.Visibility,
 		"in_reply_to":              outbound.InReplyToURI,
 		"bot_hop_count":            outbound.BotHopCount,
 		"summary_cw":               outbound.SummaryCW,
 		"content_text":             outbound.ContentText,
 		"created_at":               outbound.CreatedAt.Format(time.RFC3339),
+	}
+	if len(outbound.Mentions) > 0 {
+		webhookPayload["mentions"] = outbound.Mentions
 	}
 	if len(outbound.Attachments) > 0 {
 		webhookPayload["attachments"] = outbound.Attachments
@@ -1002,6 +1014,9 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 	if actor == nil || actor.Status != "active" {
 		return
 	}
+	if s.updateActorLimiter != nil && !s.updateActorLimiter.Allow(actor.ID) {
+		return
+	}
 	inboxes, err := s.Store.ListFollowerInboxes(ctx, actor.ID)
 	if err != nil || len(inboxes) == 0 {
 		return
@@ -1041,6 +1056,7 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 	if len(deliveryJobs) == 0 {
 		return
 	}
+	_ = s.Store.SupersedePendingActorUpdateDeliveries(ctx, actor.ID, actorURI+"#update-")
 	if err := s.Store.EnqueueDeliveryJobs(ctx, deliveryJobs); err != nil {
 		slog.ErrorContext(ctx, "enqueue Update(Actor) deliveries failed", "actor", actor.Handle, "error", err.Error())
 		return
@@ -1049,12 +1065,58 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 }
 
 // DecideInboundFollow approves or rejects a pending (or existing) inbound Follow request,
-// broadcasting a signed Accept(Follow) or Reject(Follow) activity to the remote follower.
+// handling both local followers (in-database) and remote followers (broadcasting Accept/Reject).
 func (s *Service) DecideInboundFollow(ctx context.Context, actor *store.Actor, follower string, approve bool) (*store.Follow, error) {
 	target := strings.TrimSpace(follower)
 	if target == "" {
 		return nil, errors.New("follower handle or URI is required")
 	}
+	localHandle := ""
+	localUsersPrefix := s.Cfg.BaseURL() + "/users/"
+	if strings.HasPrefix(target, localUsersPrefix) {
+		rest := strings.TrimPrefix(target, localUsersPrefix)
+		if idx := strings.IndexAny(rest, "/#?"); idx >= 0 {
+			rest = rest[:idx]
+		}
+		localHandle = strings.TrimSpace(rest)
+	} else if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		if ph, err := governance.ParseFediverseHandle(target); err == nil {
+			if strings.EqualFold(ph.HostPort, s.Cfg.AccountDomain) || strings.EqualFold(ph.HostPort, s.Cfg.HostDomain) ||
+				strings.EqualFold(ph.Host, s.Cfg.AccountDomain) || strings.EqualFold(ph.Host, s.Cfg.HostDomain) {
+				localHandle = ph.User
+			}
+		}
+	}
+	if localHandle != "" {
+		localFollower, err := s.Store.GetActorByHandle(ctx, localHandle)
+		if err != nil || localFollower == nil {
+			return nil, fmt.Errorf("follower %q not found", target)
+		}
+		followerURI := s.Cfg.ActorURI(localFollower.Handle)
+		actorURI := s.Cfg.ActorURI(actor.Handle)
+		follow, err := s.Store.GetFollow(ctx, actor.ID, followerURI, "inbound")
+		if err != nil {
+			return nil, fmt.Errorf("inbound follow from %q not found", target)
+		}
+		if approve {
+			follow.State = "accepted"
+			if err := s.Store.UpsertFollow(ctx, follow); err != nil {
+				return nil, err
+			}
+			if outFollow, oErr := s.Store.GetFollow(ctx, localFollower.ID, actorURI, "outbound"); oErr == nil && outFollow != nil {
+				outFollow.State = "accepted"
+				_ = s.Store.UpsertFollow(ctx, outFollow)
+			}
+		} else {
+			follow.State = "rejected"
+			if err := s.Store.DeleteFollow(ctx, actor.ID, followerURI, "inbound"); err != nil {
+				return nil, err
+			}
+			_ = s.Store.DeleteFollow(ctx, localFollower.ID, actorURI, "outbound")
+		}
+		return follow, nil
+	}
+
 	var ra *store.RemoteActor
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
 		var err error
@@ -1312,9 +1374,18 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		return
 	}
 	// Per-remote-actor blocklist (checked before crypto; static DB read).
+	// Check both the cached handle and (for split-domain actors) the canonical host handle.
 	if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remoteActor.URI, remoteActor.Handle); blocked {
 		s.rejectInbox(ctx, w, r, http.StatusForbidden, "actor_blocked", "actor blocked", "remote_host", keyHost, "remote", remoteActor.URI, "activity_type", actType)
 		return
+	}
+	if remoteActor.Domain != "" && remoteActor.Handle != "" {
+		if u, d := splitHandle(remoteActor.Handle); u != "" && !strings.EqualFold(d, remoteActor.Domain) {
+			if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remoteActor.URI, "@"+u+"@"+remoteActor.Domain); blocked {
+				s.rejectInbox(ctx, w, r, http.StatusForbidden, "actor_blocked", "actor blocked", "remote_host", keyHost, "remote", remoteActor.URI, "activity_type", actType)
+				return
+			}
+		}
 	}
 	pubKey, err := crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)
 	if err != nil || crypto.VerifyRequestSignature(r, body, parsedSig, pubKey, time.Now().UTC()) != nil {
@@ -1908,6 +1979,7 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 	wfURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
 		scheme, punyDomain, url.QueryEscape(resource))
 
+	effectiveWFURL := wfURL
 	data, statusCode, err := s.fetchWebFingerJRD(ctx, wfURL)
 	if err != nil {
 		return nil, err
@@ -1925,6 +1997,7 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 				if dErr == nil && dStatus == http.StatusOK {
 					data = dData
 					statusCode = dStatus
+					effectiveWFURL = delegatedURL
 				}
 			}
 		}
@@ -1960,11 +2033,47 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 	}
 
 	// Preserve the authoritative split-domain WebFinger handle (e.g. @alice@example.com when
-	// actorURI lives on ap.example.com) so handle lookups and mention hrefs match reliably.
-	authoritativeHandle := strings.ToLower(fmt.Sprintf("@%s@%s", username, punyDomain))
+	// actorURI lives on ap.example.com), but ONLY if the actor's own host confirms that handle.
+	// This prevents an unrelated domain from poisoning another server's cached RemoteActor handle.
+	targetUser := username
 	if subj := strings.TrimSpace(jrd.Subject); strings.HasPrefix(strings.ToLower(subj), "acct:") {
 		if su, sd := splitHandle(strings.TrimPrefix(subj, "acct:")); su != "" && strings.EqualFold(sd, punyDomain) {
-			authoritativeHandle = strings.ToLower(fmt.Sprintf("@%s@%s", su, punyDomain))
+			targetUser = su
+		}
+	}
+	expectedAcct := strings.ToLower(fmt.Sprintf("acct:%s@%s", targetUser, punyDomain))
+	authoritativeHandle := strings.ToLower(fmt.Sprintf("@%s@%s", targetUser, punyDomain))
+	if !strings.EqualFold(punyDomain, ra.Domain) {
+		confirmed := sameHost(effectiveWFURL, ra.URI) == nil &&
+			strings.EqualFold(strings.TrimSpace(jrd.Subject), expectedAcct)
+		if !confirmed {
+			if au, uErr := url.Parse(ra.URI); uErr == nil && au.Host != "" {
+				confirmURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
+					au.Scheme, au.Host, url.QueryEscape(expectedAcct))
+				if s.allowedWebFingerURL(confirmURL) {
+					if cData, cStatus, cErr := s.fetchWebFingerJRD(ctx, confirmURL); cErr == nil && cStatus == http.StatusOK {
+						var cJRD struct {
+							Subject string `json:"subject"`
+							Links   []struct {
+								Rel  string `json:"rel"`
+								Type string `json:"type"`
+								Href string `json:"href"`
+							} `json:"links"`
+						}
+						if json.Unmarshal(cData, &cJRD) == nil && strings.EqualFold(strings.TrimSpace(cJRD.Subject), expectedAcct) {
+							for _, l := range cJRD.Links {
+								if l.Rel == "self" && (strings.Contains(l.Type, "activity+json") || strings.Contains(l.Type, "ld+json")) && l.Href == ra.URI {
+									confirmed = true
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if !confirmed {
+			return nil, fmt.Errorf("cross-domain webfinger %s -> %s not confirmed by actor host %s", authoritativeHandle, ra.URI, ra.Domain)
 		}
 	}
 	if ra.Handle != authoritativeHandle {
@@ -2523,7 +2632,8 @@ func StripHTML(raw string) string {
 }
 
 func extractMentions(text string) []string {
-	submatches := mentionRE.FindAllStringSubmatch(text, -1)
+	cleaned := inlineURLRE.ReplaceAllString(text, " ")
+	submatches := mentionRE.FindAllStringSubmatch(cleaned, -1)
 	seen := map[string]bool{}
 	var out []string
 	for _, sm := range submatches {
