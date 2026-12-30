@@ -2176,6 +2176,7 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) enrichFollowHandles(ctx context.Context, follows []*store.Follow) {
 	handleCache := make(map[string]struct{ handle, name string })
+	localUsersPrefix := s.Cfg.BaseURL() + "/users/"
 	for i := range follows {
 		uri := follows[i].RemoteActorURI
 		if uri == "" {
@@ -2190,6 +2191,19 @@ func (s *Server) enrichFollowHandles(ctx context.Context, follows []*store.Follo
 			handleCache[uri] = struct{ handle, name string }{ra.Handle, ra.DisplayName}
 			follows[i].RemoteHandle = ra.Handle
 			follows[i].RemoteDisplayName = ra.DisplayName
+		} else if strings.HasPrefix(uri, localUsersPrefix) {
+			rest := strings.TrimPrefix(uri, localUsersPrefix)
+			if idx := strings.IndexAny(rest, "/#?"); idx >= 0 {
+				rest = rest[:idx]
+			}
+			if la, lErr := s.Store.GetActorByHandle(ctx, rest); lErr == nil && la != nil {
+				h := s.Cfg.FullHandle(la.Handle)
+				handleCache[uri] = struct{ handle, name string }{h, la.DisplayName}
+				follows[i].RemoteHandle = h
+				follows[i].RemoteDisplayName = la.DisplayName
+			} else {
+				handleCache[uri] = struct{ handle, name string }{}
+			}
 		} else {
 			handleCache[uri] = struct{ handle, name string }{}
 		}

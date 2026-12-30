@@ -794,11 +794,55 @@ func (s *Service) emitLocalNoteWebhook(ctx context.Context, sender *store.Actor,
 	_ = s.Webhooks.Emit(ctx, recipient, sponsor, "note.received", webhookPayload)
 }
 
-// SendFollow sends an outbound Follow activity to a remote @user@domain handle.
+// SendFollow sends an outbound Follow activity to a remote @user@domain handle,
+// or completes immediately in-database when targeting a local actor on this instance.
 func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHandle string) (*store.RemoteActor, error) {
 	uHandle, domain := splitHandle(targetHandle)
 	if uHandle == "" || domain == "" {
 		return nil, fmt.Errorf("invalid target handle %q", targetHandle)
+	}
+	if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
+		target, err := s.Store.GetActorByHandle(ctx, uHandle)
+		if err != nil || target == nil || target.Status != "active" {
+			return nil, fmt.Errorf("local actor @%s not found", uHandle)
+		}
+		if target.ID == actor.ID {
+			return nil, errors.New("cannot follow yourself")
+		}
+		targetURI := s.Cfg.ActorURI(target.Handle)
+		actorURI := s.Cfg.ActorURI(actor.Handle)
+		actID := fmt.Sprintf("%s/activities/follow/%s", s.Cfg.BaseURL(), uuid.NewString())
+		state := "accepted"
+		if target.ManuallyApprovesFollowers {
+			state = "pending"
+		}
+		if err := s.Store.UpsertFollow(ctx, &store.Follow{
+			ID:             uuid.NewString(),
+			LocalActorID:   actor.ID,
+			RemoteActorURI: targetURI,
+			Direction:      "outbound",
+			ActivityURI:    actID,
+			State:          state,
+		}); err != nil {
+			return nil, err
+		}
+		if err := s.Store.UpsertFollow(ctx, &store.Follow{
+			ID:             uuid.NewString(),
+			LocalActorID:   target.ID,
+			RemoteActorURI: actorURI,
+			Direction:      "inbound",
+			ActivityURI:    actID,
+			State:          state,
+		}); err != nil {
+			return nil, err
+		}
+		return &store.RemoteActor{
+			URI:         targetURI,
+			Handle:      s.Cfg.FullHandle(target.Handle),
+			Domain:      s.Cfg.AccountDomain,
+			DisplayName: target.DisplayName,
+			IsBot:       target.Kind == "agent",
+		}, nil
 	}
 	ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain)
 	if err != nil {
@@ -836,11 +880,31 @@ func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHand
 	return ra, nil
 }
 
-// SendUnfollow removes an outbound follow and queues a signed Undo(Follow) activity.
+// SendUnfollow removes an outbound follow and queues a signed Undo(Follow) activity,
+// or removes both sides in-database when targeting a local actor on this instance.
 func (s *Service) SendUnfollow(ctx context.Context, actor *store.Actor, targetHandle string) (*store.RemoteActor, error) {
 	uHandle, domain := splitHandle(targetHandle)
 	if uHandle == "" || domain == "" {
 		return nil, fmt.Errorf("invalid target handle %q", targetHandle)
+	}
+	if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
+		target, err := s.Store.GetActorByHandle(ctx, uHandle)
+		if err != nil || target == nil {
+			return nil, fmt.Errorf("local actor @%s not found", uHandle)
+		}
+		targetURI := s.Cfg.ActorURI(target.Handle)
+		actorURI := s.Cfg.ActorURI(actor.Handle)
+		if err := s.Store.DeleteFollow(ctx, actor.ID, targetURI, "outbound"); err != nil {
+			return nil, err
+		}
+		_ = s.Store.DeleteFollow(ctx, target.ID, actorURI, "inbound")
+		return &store.RemoteActor{
+			URI:         targetURI,
+			Handle:      s.Cfg.FullHandle(target.Handle),
+			Domain:      s.Cfg.AccountDomain,
+			DisplayName: target.DisplayName,
+			IsBot:       target.Kind == "agent",
+		}, nil
 	}
 	ra, err := s.Store.GetRemoteActorByHandle(ctx, "@"+uHandle+"@"+domain)
 	if err != nil {
@@ -1506,6 +1570,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 
 	// Collect all targeted local actors (from targetHandle, to, cc, tag mentions).
 	recipients := map[string]*store.Actor{}
+	explicitlyAddressed := map[string]bool{}
 	if targetHandle != "" {
 		if a, err := s.Store.GetActorByHandle(ctx, targetHandle); err == nil {
 			recipients[a.ID] = a
@@ -1514,11 +1579,13 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 	for _, uri := range collectStringSlice(obj["to"]) {
 		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
 			recipients[a.ID] = a
+			explicitlyAddressed[a.ID] = true
 		}
 	}
 	for _, uri := range collectStringSlice(obj["cc"]) {
 		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
 			recipients[a.ID] = a
+			explicitlyAddressed[a.ID] = true
 		}
 	}
 	for _, tm := range collectObjectMaps(obj["tag"]) {
@@ -1526,7 +1593,14 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			href, _ := tm["href"].(string)
 			if a := s.resolveLocalActorFromURIOrHandle(ctx, href, ""); a != nil {
 				recipients[a.ID] = a
+				explicitlyAddressed[a.ID] = true
 			}
+		}
+	}
+	var parentAuthorActorID string
+	if inReplyTo != "" {
+		if parent, err := s.Store.GetNoteByURI(ctx, inReplyTo); err == nil && parent != nil && parent.LocalActorID != "" {
+			parentAuthorActorID = parent.LocalActorID
 		}
 	}
 
@@ -1578,6 +1652,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		if recip.SponsorID != "" {
 			sponsor, _ = s.Store.GetSponsorByID(ctx, recip.SponsorID)
 		}
+		directlyAddressed := vis == "direct" || explicitlyAddressed[recip.ID] || (parentAuthorActorID != "" && parentAuthorActorID == recip.ID)
 		webhookPayload := map[string]any{
 			"recipient_handle":         s.Cfg.FullHandle(recip.Handle),
 			"note_id":                  noteURI,
@@ -1588,6 +1663,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			"trust_tier":               trustTier,
 			"signature_verified":       true,
 			"untrusted_remote_content": true,
+			"directly_addressed":       directlyAddressed,
 			"visibility":               vis,
 			"in_reply_to":              inReplyTo,
 			"bot_hop_count":            hopCount,
