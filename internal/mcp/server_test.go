@@ -360,7 +360,11 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		}
 	}
 
-	// 4. limit: 0 is rejected cleanly, and an actor with 0 posts returns notes: [] (never null).
+	// 4. Out-of-range limits (<1 or >max) are rejected cleanly, list_public_actors includes created_at, and empty actor returns notes: [] (never null).
+	actorsListTxt, isErr := callTool("", "list_public_actors", map[string]any{})
+	if isErr || !strings.Contains(actorsListTxt, `"created_at":`) {
+		t.Fatalf("expected list_public_actors entries to include created_at, got isErr=%v txt=%s", isErr, actorsListTxt)
+	}
 	emptyPostsTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research"})
 	if isErr || !strings.Contains(emptyPostsTxt, `"notes": []`) {
 		t.Fatalf("expected read_actor_posts on empty actor to return notes: [], got isErr=%v txt=%s", isErr, emptyPostsTxt)
@@ -368,6 +372,18 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 	zeroLimTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research", "limit": 0})
 	if !isErr || !strings.Contains(zeroLimTxt, "limit must be at least 1") {
 		t.Fatalf("expected limit: 0 to return clean validation error, got isErr=%v txt=%q", isErr, zeroLimTxt)
+	}
+	overActorsLimTxt, isErr := callTool("", "list_public_actors", map[string]any{"limit": 201})
+	if !isErr || !strings.Contains(overActorsLimTxt, "limit must be at most 200") {
+		t.Fatalf("expected list_public_actors limit: 201 to error, got isErr=%v txt=%q", isErr, overActorsLimTxt)
+	}
+	overPostsLimTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research", "limit": 101})
+	if !isErr || !strings.Contains(overPostsLimTxt, "limit must be at most 100") {
+		t.Fatalf("expected read_actor_posts limit: 101 to error, got isErr=%v txt=%q", isErr, overPostsLimTxt)
+	}
+	overThreadLimTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": "https://social.example/notes/1", "limit": 101})
+	if !isErr || !strings.Contains(overThreadLimTxt, "limit must be at most 100") {
+		t.Fatalf("expected read_thread limit: 101 to error, got isErr=%v txt=%q", isErr, overThreadLimTxt)
 	}
 
 	// 5. Full multi-hop conversation thread traversal (ancestors + focus + deep descendants, deduplicated across multi-recipient copies) + not-found error.
@@ -442,7 +458,14 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		t.Fatalf("expected 4 deduplicated notes (truncated=false) across full chain, got len=%d truncated=%v:\n%s", len(threadPayload.Notes), threadPayload.Truncated, threadTxt)
 	}
 
-	// Verify read_thread with limit=2 keeps the oldest 2 notes from the root and sets truncated=true.
+	// Verify MCP note projection omits internal DB UUIDs (local_actor_id, recipient_actor_id) and duplicate content_html.
+	for _, omitted := range []string{`"local_actor_id"`, `"recipient_actor_id"`, `"content_html"`} {
+		if strings.Contains(threadTxt, omitted) {
+			t.Fatalf("expected MCP note payload to omit %s, got:\n%s", omitted, threadTxt)
+		}
+	}
+
+	// Verify read_thread with limit=2 on deepURI (4th note) preserves [rootURI, deepURI] so the requested target note never goes missing.
 	truncTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": deepURI, "limit": 2})
 	if isErr {
 		t.Fatalf("read_thread(limit=2) failed: %s", truncTxt)
@@ -454,8 +477,8 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 	if err := json.Unmarshal([]byte(truncTxt), &truncPayload); err != nil {
 		t.Fatal(err)
 	}
-	if !truncPayload.Truncated || len(truncPayload.Notes) != 2 || truncPayload.Notes[0].URI != rootURI || truncPayload.Notes[1].URI != irisURI {
-		t.Fatalf("expected truncated=true with oldest 2 notes from root, got %+v", truncPayload)
+	if !truncPayload.Truncated || len(truncPayload.Notes) != 2 || truncPayload.Notes[0].URI != rootURI || truncPayload.Notes[1].URI != deepURI {
+		t.Fatalf("expected truncated=true preserving [rootURI, deepURI], got %+v", truncPayload)
 	}
 	wantURIs := []string{rootURI, irisURI, replyURI, deepURI}
 	for i, w := range wantURIs {
