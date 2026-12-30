@@ -101,3 +101,93 @@ func TestPermanentErrorsDoNotTripBreaker(t *testing.T) {
 		t.Fatal("permanent errors must not open the breaker")
 	}
 }
+
+func TestPoolSweepIdleConcurrencyAndSubThresholdBreakerSweep(t *testing.T) {
+	ctx := context.Background()
+	var items []int
+	for i := 0; i < 40; i++ {
+		items = append(items, i)
+	}
+	var mu sync.Mutex
+	var inFlight, maxInFlight int32
+
+	b := NewBreaker(5, -time.Millisecond, -time.Millisecond) // negative durations make entries immediately sweep-eligible
+	p := &Pool[int]{
+		Concurrency: 8,
+		PerHost:     1,
+		Breaker:     b,
+		Claim: func(ctx context.Context, n int) ([]int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if n > len(items) {
+				n = len(items)
+			}
+			out := items[:n]
+			items = items[n:]
+			return out, nil
+		},
+		Host: func(int) string { return "single-slot.example" },
+		Handle: func(ctx context.Context, i int) error {
+			cur := atomic.AddInt32(&inFlight, 1)
+			for {
+				m := atomic.LoadInt32(&maxInFlight)
+				if cur <= m || atomic.CompareAndSwapInt32(&maxInFlight, m, cur) {
+					break
+				}
+			}
+			time.Sleep(time.Millisecond)
+			atomic.AddInt32(&inFlight, -1)
+			return nil
+		},
+	}
+
+	stopSweep := make(chan struct{})
+	var sweepWG sync.WaitGroup
+	sweepWG.Add(1)
+	go func() {
+		defer sweepWG.Done()
+		p.init()
+		for {
+			select {
+			case <-stopSweep:
+				return
+			default:
+				p.sweepIdle()
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+	}()
+
+	if _, err := p.Drain(ctx); err != nil {
+		close(stopSweep)
+		sweepWG.Wait()
+		t.Fatal(err)
+	}
+	close(stopSweep)
+	sweepWG.Wait()
+
+	if got := atomic.LoadInt32(&maxInFlight); got > 1 {
+		t.Fatalf("sweepIdle race violated PerHost=1: saw %d concurrent handlers", got)
+	}
+	p.sweepIdle()
+	p.hostMu.Lock()
+	rem := len(p.hostSem)
+	p.hostMu.Unlock()
+	if rem != 0 {
+		t.Fatalf("expected idle hostSem map to be empty after drain+sweep, got %d entries", rem)
+	}
+
+	// Sub-threshold failure entry (1 < threshold 5) must also be evicted once stale.
+	b2 := NewBreaker(5, time.Minute, time.Millisecond)
+	b2.Failure("transient.example")
+	b2.mu.Lock()
+	b2.state["transient.example"].lastFailure = time.Now().Add(-15 * time.Minute)
+	b2.mu.Unlock()
+	b2.Sweep()
+	b2.mu.Lock()
+	_, stillThere := b2.state["transient.example"]
+	b2.mu.Unlock()
+	if stillThere {
+		t.Fatal("expected stale sub-threshold breaker entry to be swept")
+	}
+}

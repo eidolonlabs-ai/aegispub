@@ -376,12 +376,6 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 			return nil, err
 		}
 	} else if in.Governance != nil {
-		raw, err := json.Marshal(in.Governance)
-		if err != nil {
-			return nil, err
-		}
-		// Direct Go struct callers only overwrite fields they explicitly set if marshaled;
-		// preserve defaults when zero-valued booleans/limits accompany a partial struct by checking raw.
 		gov = *in.Governance
 		if gov.AutonomyMode == "" {
 			gov.AutonomyMode = "bounded_autonomous"
@@ -392,7 +386,6 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		if gov.MaxNoteLength <= 0 {
 			gov.MaxNoteLength = 500
 		}
-		_ = raw
 	}
 
 	// Generate RSA-2048 keys outside the database transaction so CPU work never holds DB locks.
@@ -506,7 +499,7 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 	})
 	if err != nil {
 		if denialReason != "" {
-			e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", handle, "denied", denialReason, nil)
+			e.RecordAudit(store.WithoutTx(ctx), reqID, p, "actor.provision", "actor", handle, "denied", denialReason, nil)
 		}
 		return nil, err
 	}

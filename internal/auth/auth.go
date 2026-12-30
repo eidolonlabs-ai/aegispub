@@ -156,6 +156,28 @@ func NewAuthenticator(st *store.Store, adminAPIKey string, issuers []config.OIDC
 	}
 }
 
+type cachedAuthKey struct{}
+
+type cachedAuthResult struct {
+	principal *Principal
+	err       error
+}
+
+// WithCachedResult attaches a resolved Principal (or error) to ctx so downstream REST or MCP
+// handlers do not re-verify the same Authorization header twice within a single HTTP request.
+func WithCachedResult(ctx context.Context, p *Principal, err error) context.Context {
+	return context.WithValue(ctx, cachedAuthKey{}, cachedAuthResult{principal: p, err: err})
+}
+
+// AuthenticateRequest returns a cached authentication result from ctx when available,
+// falling back to Authenticate(ctx, authHeader).
+func (a *Authenticator) AuthenticateRequest(ctx context.Context, authHeader string) (*Principal, error) {
+	if cached, ok := ctx.Value(cachedAuthKey{}).(cachedAuthResult); ok {
+		return cached.principal, cached.err
+	}
+	return a.Authenticate(ctx, authHeader)
+}
+
 // Authenticate inspects the Authorization header and resolves a Principal.
 // Missing Authorization returns ModeAnonymous with nil error.
 func (a *Authenticator) Authenticate(ctx context.Context, authHeader string) (*Principal, error) {
@@ -421,10 +443,12 @@ func (a *Authenticator) resolveJWK(ctx context.Context, st *oidcIssuerState, kid
 
 	st.mu.RLock()
 	if !forceRefresh && time.Since(st.fetched) < 10*time.Minute && len(st.keys) > 0 {
-		if key, ok := lookupCached(); ok {
-			st.mu.RUnlock()
+		key, ok := lookupCached()
+		st.mu.RUnlock()
+		if ok {
 			return key, nil
 		}
+		return nil, fmt.Errorf("jwk kid %q not found in cached jwks", kid)
 	}
 	if forceRefresh && len(st.keys) > 0 && time.Since(st.lastRefreshAttempt) < minJWKSForceRefreshInterval {
 		key, ok := lookupCached()

@@ -275,6 +275,32 @@ func TestSupervisedDraftConcurrentApproveAndMediaPreservation(t *testing.T) {
 	if err != nil || len(note.Attachments) != 1 || note.Attachments[0].ID != media.ID {
 		t.Fatalf("expected published draft note to retain attachment %s, got note=%+v err=%v", media.ID, note, err)
 	}
+
+	// Crashed approval claim recovery: a draft stuck with an expired 'claiming:*' token (>2m old)
+	// must be reclaimable and approvable rather than stuck forever on 409 Conflict.
+	resp2, body2 := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_bot/notes", tok, map[string]any{
+		"content":    "Draft after simulated crash",
+		"visibility": "public",
+	})
+	if resp2.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for second supervised draft, got %d %s", resp2.StatusCode, body2)
+	}
+	var draftResp2 struct {
+		Draft store.DraftNote `json:"draft"`
+	}
+	_ = json.Unmarshal(body2, &draftResp2)
+	staleTime := time.Now().UTC().Add(-5 * time.Minute)
+	draftResp2.Draft.DecidedBy = "claiming:dead-worker-uuid"
+	draftResp2.Draft.DecidedAt = &staleTime
+	if err := inst.store.UpdateDraftNote(context.Background(), &draftResp2.Draft); err != nil {
+		t.Fatal(err)
+	}
+	recovResp, recovBody := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+draftResp2.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision": "approve",
+	})
+	if recovResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected stale crashed draft claim to self-heal and approve (200), got %d %s", recovResp.StatusCode, recovBody)
+	}
 }
 
 func TestInviteCodeNotBurnedOnFailedRegistrationAndThemeReset(t *testing.T) {

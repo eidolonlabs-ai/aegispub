@@ -91,6 +91,15 @@ func (s *Store) q(ctx context.Context) sqlQuerier {
 	return s.db
 }
 
+// WithoutTx returns a context detached from any active Store transaction so out-of-band records
+// (such as governance denial audit logs) survive transaction rollbacks.
+func WithoutTx(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(txCtxKey{}).(*sql.Tx); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, txCtxKey{}, (*sql.Tx)(nil))
+}
+
 // WithTx executes fn inside a database transaction. If ctx already carries an active
 // Store transaction, fn runs inside that existing transaction so nested helpers compose
 // without deadlocking single-writer SQLite pools.
@@ -1323,11 +1332,19 @@ func (s *Store) UpdateDraftNote(ctx context.Context, d *DraftNote) error {
 	return err
 }
 
-// ClaimDraftForApproval atomically claims a pending draft so concurrent approve requests cannot double-publish.
-func (s *Store) ClaimDraftForApproval(ctx context.Context, id, claimToken string) (bool, error) {
+// ClaimDraftForApproval atomically claims a pending draft with a recoverable lease so concurrent
+// approve requests cannot double-publish, while crashed claims self-heal after lease expires.
+func (s *Store) ClaimDraftForApproval(ctx context.Context, id, claimToken string, lease time.Duration) (bool, error) {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	expiredBefore := now.Add(-lease)
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
-		`UPDATE draft_notes SET decided_by = ? WHERE id = ? AND status = 'pending_approval' AND decided_by = ''`),
-		claimToken, id)
+		`UPDATE draft_notes SET decided_by = ?, decided_at = ?
+		 WHERE id = ? AND status = 'pending_approval'
+		   AND (decided_by = '' OR (decided_by LIKE 'claiming:%' AND (decided_at IS NULL OR decided_at < ?)))`),
+		claimToken, now, id, expiredBefore)
 	if err != nil {
 		return false, err
 	}
@@ -1338,16 +1355,24 @@ func (s *Store) ClaimDraftForApproval(ctx context.Context, id, claimToken string
 // ReleaseDraftClaim releases an approval claim if publishing fails before finalization.
 func (s *Store) ReleaseDraftClaim(ctx context.Context, id, claimToken string) error {
 	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
-		`UPDATE draft_notes SET decided_by = '' WHERE id = ? AND status = 'pending_approval' AND decided_by = ?`),
+		`UPDATE draft_notes SET decided_by = '', decided_at = NULL
+		 WHERE id = ? AND status = 'pending_approval' AND decided_by = ?`),
 		id, claimToken)
 	return err
 }
 
-// RejectDraftNote atomically rejects a pending, unclaimed draft.
-func (s *Store) RejectDraftNote(ctx context.Context, id, decidedBy, decisionNote string, decidedAt time.Time) (bool, error) {
+// RejectDraftNote atomically rejects a pending draft (or reclaims an expired mid-approval claim).
+func (s *Store) RejectDraftNote(ctx context.Context, id, decidedBy, decisionNote string, decidedAt time.Time, lease time.Duration) (bool, error) {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	ts := decidedAt.UTC()
+	expiredBefore := ts.Add(-lease)
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
-		`UPDATE draft_notes SET status = 'rejected', decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending_approval' AND decided_by = ''`),
-		decidedBy, decisionNote, decidedAt.UTC(), id)
+		`UPDATE draft_notes SET status = 'rejected', decided_by = ?, decision_note = ?, decided_at = ?
+		 WHERE id = ? AND status = 'pending_approval'
+		   AND (decided_by = '' OR (decided_by LIKE 'claiming:%' AND (decided_at IS NULL OR decided_at < ?)))`),
+		decidedBy, decisionNote, ts, id, expiredBefore)
 	if err != nil {
 		return false, err
 	}

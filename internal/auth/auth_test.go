@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -389,5 +390,33 @@ func TestOIDCHardening_Cooldown_FirebaseAdmin_AZP_And_BadKeys(t *testing.T) {
 	p, err = fbAuth.Authenticate(ctx, "Bearer "+kcClientRoleTok)
 	if err != nil || !p.IsAdmin || p.Mode != ModeAdmin {
 		t.Fatalf("expected Keycloak resource_access client role to grant admin, got p=%+v err=%v", p, err)
+	}
+
+	// 5. Cold-start concurrent unknown-kid burst must NOT stampede JWKS endpoint after fetchMu serializes.
+	coldAuth := NewAuthenticator(st, "", []config.OIDCIssuerConfig{{
+		Name:      "cold-issuer",
+		IssuerURL: idpSrv.URL,
+		Audience:  "aegispub",
+	}}, idpSrv.Client())
+	coldStartHits := jwksHits.Load()
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			forged := signWithKid("cold-unknown-"+string(rune('a'+idx)), jwt.MapClaims{"sub": "attacker"})
+			_, _ = coldAuth.Authenticate(ctx, "Bearer "+forged)
+		}(i)
+	}
+	wg.Wait()
+	if coldDelta := jwksHits.Load() - coldStartHits; coldDelta > 2 {
+		t.Fatalf("expected cold-start unknown-kid burst to make <=2 JWKS fetches, got %d", coldDelta)
+	}
+
+	// 6. WithCachedResult / AuthenticateRequest avoids re-verifying tokens across middleware and MCP/REST handlers.
+	cachedCtx := WithCachedResult(ctx, &Principal{Mode: ModeAdmin, IsAdmin: true, Subject: "cached-admin"}, nil)
+	cachedP, err := coldAuth.AuthenticateRequest(cachedCtx, "Bearer completely-ignored-because-cached")
+	if err != nil || !cachedP.IsAdmin || cachedP.Subject != "cached-admin" {
+		t.Fatalf("expected AuthenticateRequest to return cached Principal, got p=%+v err=%v", cachedP, err)
 	}
 }

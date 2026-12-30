@@ -67,7 +67,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	principal, err := s.Auth.Authenticate(ctx, r.Header.Get("Authorization"))
+	principal, err := s.Auth.AuthenticateRequest(ctx, r.Header.Get("Authorization"))
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.Cfg.BaseURL()))
 		writeRPC(w, http.StatusUnauthorized, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32001, Message: err.Error()}})

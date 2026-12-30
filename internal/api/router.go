@@ -178,40 +178,46 @@ func (s *Server) Handler() http.Handler {
 	)
 }
 
-type authResult struct {
-	principal *auth.Principal
-	err       error
-}
-
-type authCtxKey struct{}
-
 func (s *Server) authenticateRequest(r *http.Request) (*auth.Principal, error) {
-	if cached, ok := r.Context().Value(authCtxKey{}).(authResult); ok {
-		return cached.principal, cached.err
-	}
-	return s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	return s.Auth.AuthenticateRequest(r.Context(), r.Header.Get("Authorization"))
 }
 
 // withPublicRateLimit limits unauthenticated (or invalidly authenticated) requests per client IP.
-// Verified credentials are cached in the request context so handlers do not verify tokens twice.
+// Verified credentials are cached in the request context so REST and MCP handlers do not verify tokens twice.
 // Inboxes have their own per-remote-host limiter (activitypub.Service), and health probes are exempt.
 func (s *Server) withPublicRateLimit(next http.Handler) http.Handler {
 	lim := ratelimit.NewPerMinute(s.Cfg.PublicRatePerMin, max(s.Cfg.PublicRatePerMin/3, 1))
+	badJWTLim := ratelimit.NewPerMinute(max(s.Cfg.PublicRatePerMin, 30), 10)
+	if s.Cfg.PublicRatePerMin <= 0 {
+		badJWTLim = nil
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if p == "/healthz" || p == "/readyz" || (r.Method == http.MethodPost && (p == "/inbox" || strings.HasSuffix(p, "/inbox"))) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
-			prin, err := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
-			r = r.WithContext(context.WithValue(r.Context(), authCtxKey{}, authResult{principal: prin, err: err}))
+		ip := s.clientIP(r)
+		if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
+			isJWT := strings.Count(authHdr, ".") == 2
+			// Pre-gate asymmetric OIDC JWT crypto if this IP has exhausted its failed-JWT budget,
+			// while still allowing cheap admin-key / SHA-256 native-token auth behind shared NATs.
+			if isJWT && !badJWTLim.HasTokens(ip) {
+				w.Header().Set("Retry-After", "60")
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited"})
+				return
+			}
+			prin, err := s.Auth.Authenticate(r.Context(), authHdr)
+			r = r.WithContext(auth.WithCachedResult(r.Context(), prin, err))
 			if err == nil && prin != nil && prin.Mode != auth.ModeAnonymous {
 				next.ServeHTTP(w, r)
 				return
 			}
+			if isJWT {
+				badJWTLim.Allow(ip)
+			}
 		}
-		if !lim.Allow(s.clientIP(r)) {
+		if !lim.Allow(ip) {
 			w.Header().Set("Retry-After", "60")
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited"})
 			return
@@ -1122,17 +1128,28 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 	)
 	if err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
 		var err error
-		sp, err = s.Store.GetSponsorByID(ctx, id)
-		if err != nil {
+		if sp, err = s.Store.GetSponsorByID(ctx, id); err != nil {
 			return err
 		}
-		agents, _ = s.Store.ListSponsoredAgents(ctx, sp.ID, false)
-		drafts, _ = s.Store.ListDraftNotes(ctx, sp.ID, "pending_approval")
-		flags, _ = s.Store.ListAbuseFlagsForSponsor(ctx, sp.ID, "open", 50)
-		audit, _ = s.Store.ListAuditEvents(ctx, sp.ID, "", 50)
+		if agents, err = s.Store.ListSponsoredAgents(ctx, sp.ID, false); err != nil {
+			return err
+		}
+		if drafts, err = s.Store.ListDraftNotes(ctx, sp.ID, "pending_approval"); err != nil {
+			return err
+		}
+		if flags, err = s.Store.ListAbuseFlagsForSponsor(ctx, sp.ID, "open", 50); err != nil {
+			return err
+		}
+		if audit, err = s.Store.ListAuditEvents(ctx, sp.ID, "", 50); err != nil {
+			return err
+		}
 		return nil
 	}); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	frozenStr, _ := s.Store.GetInstanceState(r.Context(), "agents_frozen")
@@ -1511,9 +1528,10 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Content-Type must be image/png, image/jpeg, or image/webp"})
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, (5<<20)+1))
-	if err != nil || len(data) == 0 || len(data) > 5<<20 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "avatar must be 1B..5MB"})
+	maxAvatarBytes := s.Cfg.EffectiveMaxMediaBytes()
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxAvatarBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > maxAvatarBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("avatar must be 1B..%dB", maxAvatarBytes)})
 		return
 	}
 	if sniffed := http.DetectContentType(data); sniffed != ct {
@@ -2059,7 +2077,7 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only the human sponsor or admin may decide drafts"})
 		return
 	}
-	if draft.Status != "pending_approval" || draft.DecidedBy != "" {
+	if draft.Status != "pending_approval" {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "draft already decided"})
 		return
 	}
@@ -2078,10 +2096,11 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	const draftClaimLease = 2 * time.Minute
 
 	switch decision {
 	case "reject":
-		rejected, err := s.Store.RejectDraftNote(r.Context(), draft.ID, p.Subject, req.Note, now)
+		rejected, err := s.Store.RejectDraftNote(r.Context(), draft.ID, p.Subject, req.Note, now, draftClaimLease)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
@@ -2098,7 +2117,7 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "rejected", "draft": draft})
 	case "approve":
 		claimToken := "claiming:" + uuid.NewString()
-		claimed, err := s.Store.ClaimDraftForApproval(r.Context(), draft.ID, claimToken)
+		claimed, err := s.Store.ClaimDraftForApproval(r.Context(), draft.ID, claimToken, draftClaimLease)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return

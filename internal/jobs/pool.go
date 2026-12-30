@@ -26,6 +26,11 @@ func IsPermanent(err error) bool {
 	return errors.As(err, &p)
 }
 
+type hostSemaphore struct {
+	ch   chan struct{}
+	refs int // active + waiting goroutines; guarded by hostMu so sweepIdle never deletes active semaphores
+}
+
 // Pool processes items claimed from a durable queue.
 type Pool[T any] struct {
 	Concurrency int
@@ -46,7 +51,7 @@ type Pool[T any] struct {
 	claimSem chan struct{} // bounds total claimed items (active + waiting on per-host slot)
 	wake     chan struct{}
 	hostMu   sync.Mutex
-	hostSem  map[string]chan struct{}
+	hostSem  map[string]*hostSemaphore
 	wg       sync.WaitGroup
 }
 
@@ -70,7 +75,7 @@ func (p *Pool[T]) init() {
 		p.sem = make(chan struct{}, p.Concurrency)
 		p.claimSem = make(chan struct{}, max(p.Concurrency*2, p.Concurrency))
 		p.wake = make(chan struct{}, 1)
-		p.hostSem = map[string]chan struct{}{}
+		p.hostSem = map[string]*hostSemaphore{}
 	})
 }
 
@@ -83,22 +88,29 @@ func (p *Pool[T]) Wake() {
 	}
 }
 
-func (p *Pool[T]) hostSlot(host string) chan struct{} {
+func (p *Pool[T]) acquireHostSem(host string) *hostSemaphore {
 	p.hostMu.Lock()
 	defer p.hostMu.Unlock()
-	ch, ok := p.hostSem[host]
+	hs, ok := p.hostSem[host]
 	if !ok {
-		ch = make(chan struct{}, p.PerHost)
-		p.hostSem[host] = ch
+		hs = &hostSemaphore{ch: make(chan struct{}, p.PerHost)}
+		p.hostSem[host] = hs
 	}
-	return ch
+	hs.refs++
+	return hs
+}
+
+func (p *Pool[T]) releaseHostSem(hs *hostSemaphore) {
+	p.hostMu.Lock()
+	hs.refs--
+	p.hostMu.Unlock()
 }
 
 // sweepIdle removes unused per-host semaphores and expired circuit-breaker entries so memory stays bounded.
 func (p *Pool[T]) sweepIdle() {
 	p.hostMu.Lock()
-	for host, ch := range p.hostSem {
-		if len(ch) == 0 {
+	for host, hs := range p.hostSem {
+		if hs.refs == 0 && len(hs.ch) == 0 {
 			delete(p.hostSem, host)
 		}
 	}
@@ -145,16 +157,17 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 			}()
 			// Acquire the per-host slot BEFORE occupying a global worker slot so one slow remote
 			// host never starves deliveries to healthy hosts.
-			slot := p.hostSlot(host)
+			hs := p.acquireHostSem(host)
+			defer p.releaseHostSem(hs)
 			select {
-			case slot <- struct{}{}:
+			case hs.ch <- struct{}{}:
 			case <-ctx.Done():
 				if p.Deferred != nil {
 					p.Deferred(ctx, item, time.Now().UTC())
 				}
 				return
 			}
-			defer func() { <-slot }()
+			defer func() { <-hs.ch }()
 
 			if until, open := p.Breaker.OpenUntil(host); open {
 				if p.Deferred != nil {
@@ -284,8 +297,9 @@ type Breaker struct {
 }
 
 type hostState struct {
-	failures  int
-	openUntil time.Time
+	failures    int
+	openUntil   time.Time
+	lastFailure time.Time
 }
 
 // NewBreaker constructs a Breaker.
@@ -304,13 +318,18 @@ func (b *Breaker) OpenUntil(host string) (time.Time, bool) {
 	return st.openUntil, true
 }
 
-// Sweep removes expired open-breaker records so host failure tracking stays bounded.
+// Sweep removes expired open-breaker and stale sub-threshold records so host failure tracking stays bounded.
 func (b *Breaker) Sweep() {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	ttl := max(b.max, 10*time.Minute)
 	for host, st := range b.state {
-		if !st.openUntil.IsZero() && now.After(st.openUntil.Add(b.max)) {
+		if !st.openUntil.IsZero() {
+			if now.After(st.openUntil.Add(ttl)) {
+				delete(b.state, host)
+			}
+		} else if !st.lastFailure.IsZero() && now.After(st.lastFailure.Add(ttl)) {
 			delete(b.state, host)
 		}
 	}
@@ -325,6 +344,7 @@ func (b *Breaker) Success(host string) {
 
 // Failure records a transient failure for host.
 func (b *Breaker) Failure(host string) {
+	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.state[host]
@@ -333,11 +353,12 @@ func (b *Breaker) Failure(host string) {
 		b.state[host] = st
 	}
 	st.failures++
+	st.lastFailure = now
 	if st.failures >= b.threshold {
 		d := b.base << min(st.failures-b.threshold, 10)
 		if d > b.max || d <= 0 {
 			d = b.max
 		}
-		st.openUntil = time.Now().Add(d)
+		st.openUntil = now.Add(d)
 	}
 }

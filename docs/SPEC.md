@@ -167,6 +167,7 @@ Load comes from federation fan-out, not from how many users there are:
 | `AEGIS_INBOX_CONCURRENCY` | 16 | Concurrent inbound activity processors |
 | `AEGIS_INBOX_RATE_PER_MIN` | 600 | Inbound POSTs per remote host per minute (0 disables the limit) |
 | `AEGIS_PUBLIC_RATE_PER_MIN` | 300 | Unauthenticated requests per client IP per minute (0 disables the limit) |
+| `AEGIS_MAX_MEDIA_BYTES` | 2097152 | Max avatar and image attachment upload size in bytes (2 MiB default, max 10 MiB) |
 | `AEGIS_TRUST_PROXY_HEADERS` | false | Take the client IP from `Fly-Client-IP` / `X-Forwarded-For` (set this to true behind Fly or another trusted proxy) |
 | `AEGIS_DB_MAX_CONNS` | 20 | Postgres connections per instance |
 
