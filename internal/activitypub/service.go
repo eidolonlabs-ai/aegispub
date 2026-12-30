@@ -354,6 +354,7 @@ func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) ma
 		"outbox":                    actorURI + "/outbox",
 		"followers":                 actorURI + "/followers",
 		"following":                 actorURI + "/following",
+		"featured":                  actorURI + "/collections/featured",
 		"manuallyApprovesFollowers": actor.ManuallyApprovesFollowers,
 		"discoverable":              true,
 		"endpoints": map[string]any{

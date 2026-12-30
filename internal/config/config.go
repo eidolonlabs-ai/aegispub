@@ -37,6 +37,10 @@ type Config struct {
 
 	InstanceName        string
 	InstanceDescription string
+	BrandName           string // optional header wordmark (defaults to InstanceName)
+	BrandLogoURL        string // optional logo image URL shown in site header
+	HomeBannerText      string // optional operator welcome/rules blurb on /
+	CustomCSSPath       string // optional local CSS file served at /assets/custom.css
 	AdminContactEmail   string
 	GovernancePolicyURL string
 	Theme               string // warm | slate | forest | high-contrast
@@ -149,6 +153,10 @@ func LoadFromEnv() (*Config, error) {
 		AdminAPIKey:            strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
 		InstanceName:           envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
 		InstanceDescription:    envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
+		BrandName:              strings.TrimSpace(os.Getenv("AEGIS_BRAND_NAME")),
+		BrandLogoURL:           strings.TrimSpace(os.Getenv("AEGIS_BRAND_LOGO_URL")),
+		HomeBannerText:         strings.TrimSpace(os.Getenv("AEGIS_HOME_BANNER_TEXT")),
+		CustomCSSPath:          strings.TrimSpace(os.Getenv("AEGIS_CUSTOM_CSS_PATH")),
 		AdminContactEmail:      strings.TrimSpace(os.Getenv("AEGIS_ADMIN_CONTACT_EMAIL")),
 		GovernancePolicyURL:    strings.TrimSpace(os.Getenv("AEGIS_GOVERNANCE_POLICY_URL")),
 		Theme:                  strings.ToLower(envOr("AEGIS_THEME", "warm")),

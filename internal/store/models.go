@@ -84,6 +84,7 @@ type Actor struct {
 	RSAPublicKeyPEM           string           `json:"rsa_public_key_pem,omitempty"`
 	PublicKeyURI              string           `json:"public_key_uri"`
 	AlsoKnownAs               []string         `json:"also_known_as,omitempty"`
+	PinnedNoteIDs             []string         `json:"pinned_note_ids,omitempty"`
 	MovedToURI                string           `json:"moved_to_uri,omitempty"`
 	Status                    string           `json:"status"` // active | paused | suspended | retired
 	ManuallyApprovesFollowers bool             `json:"manually_approves_followers"`

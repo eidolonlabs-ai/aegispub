@@ -406,6 +406,10 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 	}
 	fieldsJSON, _ := json.Marshal(a.Fields)
 	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
+	pinnedJSON, _ := json.Marshal(a.PinnedNoteIDs)
+	if len(a.PinnedNoteIDs) == 0 {
+		pinnedJSON = []byte("[]")
+	}
 	govJSON, _ := json.Marshal(a.Governance)
 
 	var sponsorID any
@@ -421,15 +425,15 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 		id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
 		display_name, bio, fields_json, avatar_content_type, avatar_etag,
 		rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
-		also_known_as_json, moved_to_uri, status, manually_approves_followers,
+		also_known_as_json, pinned_note_ids_json, moved_to_uri, status, manually_approves_followers,
 		governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
 		created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.q(ctx).ExecContext(ctx, q,
 		a.ID, strings.ToLower(a.Handle), a.Kind, sponsorID, a.SponsorVisibility, oidcClientID,
 		a.DisplayName, a.Bio, string(fieldsJSON), a.AvatarContentType, a.AvatarETag,
 		a.RSAPrivateKeyEnc, a.RSAPublicKeyPEM, a.PublicKeyURI,
-		string(akaJSON), a.MovedToURI, a.Status, boolToInt(a.ManuallyApprovesFollowers),
+		string(akaJSON), string(pinnedJSON), a.MovedToURI, a.Status, boolToInt(a.ManuallyApprovesFollowers),
 		string(govJSON), a.WebhookURL, a.WebhookSecretEnc, a.AttestationExpiresAt,
 		a.CreatedAt, a.UpdatedAt,
 	)
@@ -439,7 +443,7 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 const actorSelectCols = `id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
 	display_name, bio, fields_json, avatar_content_type, avatar_etag,
 	rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
-	also_known_as_json, moved_to_uri, status, manually_approves_followers,
+	also_known_as_json, pinned_note_ids_json, moved_to_uri, status, manually_approves_followers,
 	governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
 	created_at, updated_at`
 
@@ -523,6 +527,10 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 	a.UpdatedAt = time.Now().UTC()
 	fieldsJSON, _ := json.Marshal(a.Fields)
 	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
+	pinnedJSON, _ := json.Marshal(a.PinnedNoteIDs)
+	if len(a.PinnedNoteIDs) == 0 {
+		pinnedJSON = []byte("[]")
+	}
 	govJSON, _ := json.Marshal(a.Governance)
 
 	var sponsorID any
@@ -538,7 +546,7 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 		sponsor_id = ?, sponsor_visibility = ?, oidc_client_id = ?,
 		display_name = ?, bio = ?, fields_json = ?,
 		avatar_content_type = ?, avatar_etag = ?,
-		also_known_as_json = ?, moved_to_uri = ?, status = ?,
+		also_known_as_json = ?, pinned_note_ids_json = ?, moved_to_uri = ?, status = ?,
 		manually_approves_followers = ?, governance_json = ?,
 		webhook_url = ?, webhook_secret_enc = ?, attestation_expires_at = ?,
 		updated_at = ?
@@ -547,7 +555,7 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 		sponsorID, a.SponsorVisibility, oidcClientID,
 		a.DisplayName, a.Bio, string(fieldsJSON),
 		a.AvatarContentType, a.AvatarETag,
-		string(akaJSON), a.MovedToURI, a.Status,
+		string(akaJSON), string(pinnedJSON), a.MovedToURI, a.Status,
 		boolToInt(a.ManuallyApprovesFollowers), string(govJSON),
 		a.WebhookURL, a.WebhookSecretEnc, a.AttestationExpiresAt,
 		a.UpdatedAt, a.ID,
@@ -614,14 +622,14 @@ func (s *Store) scanActorRow(row *sql.Row) (*Actor, error) {
 func scanActorScanner(row rowScanner) (*Actor, error) {
 	var a Actor
 	var sponsorID, oidcClientID sql.NullString
-	var fieldsRaw, akaRaw, govRaw string
+	var fieldsRaw, akaRaw, pinnedRaw, govRaw string
 	var manualInt int
 	var attExp sql.NullTime
 	err := row.Scan(
 		&a.ID, &a.Handle, &a.Kind, &sponsorID, &a.SponsorVisibility, &oidcClientID,
 		&a.DisplayName, &a.Bio, &fieldsRaw, &a.AvatarContentType, &a.AvatarETag,
 		&a.RSAPrivateKeyEnc, &a.RSAPublicKeyPEM, &a.PublicKeyURI,
-		&akaRaw, &a.MovedToURI, &a.Status, &manualInt,
+		&akaRaw, &pinnedRaw, &a.MovedToURI, &a.Status, &manualInt,
 		&govRaw, &a.WebhookURL, &a.WebhookSecretEnc, &attExp,
 		&a.CreatedAt, &a.UpdatedAt,
 	)
@@ -637,6 +645,9 @@ func scanActorScanner(row rowScanner) (*Actor, error) {
 	}
 	_ = json.Unmarshal([]byte(fieldsRaw), &a.Fields)
 	_ = json.Unmarshal([]byte(akaRaw), &a.AlsoKnownAs)
+	if pinnedRaw != "" && pinnedRaw != "[]" {
+		_ = json.Unmarshal([]byte(pinnedRaw), &a.PinnedNoteIDs)
+	}
 	a.Governance = DefaultAgentGovernance()
 	if govRaw != "" && govRaw != "{}" {
 		_ = json.Unmarshal([]byte(govRaw), &a.Governance)
@@ -1038,16 +1049,137 @@ func (s *Store) DeleteNoteByURI(ctx context.Context, uri string) error {
 }
 
 func (s *Store) ListPublicOutboxNotes(ctx context.Context, localActorID string, limit, offset int) ([]*Note, error) {
+	return s.ListPublicOutboxNotesFiltered(ctx, localActorID, "replies", limit, offset)
+}
+
+// ListPublicOutboxNotesFiltered lists an actor's public/unlisted outbound notes filtered by profile tab:
+//   - "posts":   top-level posts only (in_reply_to_uri = '')
+//   - "media":   posts with at least one attachment
+//   - "replies" (or default): all public/unlisted posts and replies
+func (s *Store) ListPublicOutboxNotesFiltered(ctx context.Context, localActorID, tab string, limit, offset int) ([]*Note, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
 	if offset < 0 {
 		offset = 0
 	}
+	extra := ""
+	switch strings.ToLower(strings.TrimSpace(tab)) {
+	case "posts":
+		extra = " AND in_reply_to_uri = ''"
+	case "media":
+		extra = " AND attachments_json != '' AND attachments_json != '[]'"
+	}
 	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
-		WHERE local_actor_id = ? AND direction IN ('outbound', 'local') AND visibility IN ('public', 'unlisted')
+		WHERE local_actor_id = ? AND direction IN ('outbound', 'local') AND visibility IN ('public', 'unlisted')` + extra + `
 		ORDER BY created_at DESC LIMIT ? OFFSET ?`)
 	return s.queryNotes(ctx, q, localActorID, limit, offset)
+}
+
+// CountPublicTopLevelNotes counts non-reply public/unlisted outbound notes for an actor.
+func (s *Store) CountPublicTopLevelNotes(ctx context.Context, localActorID string) (int, error) {
+	var n int
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
+		WHERE local_actor_id = ? AND direction IN ('outbound', 'local') AND visibility IN ('public', 'unlisted') AND in_reply_to_uri = ''`),
+		localActorID).Scan(&n)
+	return n, err
+}
+
+// ListPinnedNotes returns an actor's pinned public/unlisted notes preserving the order of noteIDs.
+func (s *Store) ListPinnedNotes(ctx context.Context, localActorID string, noteIDs []string) ([]*Note, error) {
+	if len(noteIDs) == 0 {
+		return nil, nil
+	}
+	out := make([]*Note, 0, len(noteIDs))
+	for _, id := range noteIDs {
+		n, err := s.GetNoteByID(ctx, id)
+		if err != nil {
+			continue
+		}
+		if n.LocalActorID != localActorID || (n.Visibility != "public" && n.Visibility != "unlisted") {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// GetPublicNotesByURIs returns a map of URI -> Note for public/unlisted notes matching uris.
+// Strictly excludes followers-only and direct notes so private parents never leak onto HTML profiles.
+func (s *Store) GetPublicNotesByURIs(ctx context.Context, uris []string) (map[string]*Note, error) {
+	if len(uris) == 0 {
+		return map[string]*Note{}, nil
+	}
+	uniq := make([]string, 0, len(uris))
+	seen := make(map[string]bool, len(uris))
+	for _, u := range uris {
+		u = strings.TrimSpace(u)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			uniq = append(uniq, u)
+		}
+	}
+	if len(uniq) == 0 {
+		return map[string]*Note{}, nil
+	}
+	ph := make([]string, len(uniq))
+	args := make([]any, len(uniq))
+	for i, u := range uniq {
+		ph[i] = "?"
+		args[i] = u
+	}
+	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes WHERE uri IN (` + strings.Join(ph, ",") + `) AND visibility IN ('public', 'unlisted')`)
+	notes, err := s.queryNotes(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	res := make(map[string]*Note, len(notes))
+	for _, n := range notes {
+		res[n.URI] = n
+	}
+	return res, nil
+}
+
+// ListPublicThread returns chronological public/unlisted ancestors above focus and direct public/unlisted replies below focus.
+func (s *Store) ListPublicThread(ctx context.Context, focus *Note, maxAncestors, maxReplies int) ([]*Note, []*Note, error) {
+	if focus == nil {
+		return nil, nil, nil
+	}
+	if maxAncestors <= 0 || maxAncestors > 20 {
+		maxAncestors = 10
+	}
+	if maxReplies <= 0 || maxReplies > 100 {
+		maxReplies = 50
+	}
+
+	var revAnc []*Note
+	visited := map[string]bool{focus.URI: true}
+	curURI := focus.InReplyToURI
+	for i := 0; i < maxAncestors && curURI != ""; i++ {
+		if visited[curURI] {
+			break
+		}
+		visited[curURI] = true
+		p, err := s.GetNoteByURI(ctx, curURI)
+		if err != nil || (p.Visibility != "public" && p.Visibility != "unlisted") {
+			break
+		}
+		revAnc = append(revAnc, p)
+		curURI = p.InReplyToURI
+	}
+	ancestors := make([]*Note, len(revAnc))
+	for i := range revAnc {
+		ancestors[i] = revAnc[len(revAnc)-1-i]
+	}
+
+	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
+		WHERE in_reply_to_uri = ? AND visibility IN ('public', 'unlisted')
+		ORDER BY created_at ASC LIMIT ?`)
+	replies, err := s.queryNotes(ctx, q, focus.URI, maxReplies)
+	if err != nil {
+		return ancestors, nil, err
+	}
+	return ancestors, replies, nil
 }
 
 func (s *Store) ListInboxNotes(ctx context.Context, recipientActorID string, since time.Time, limit int) ([]*Note, error) {

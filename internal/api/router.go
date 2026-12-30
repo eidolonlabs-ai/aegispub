@@ -84,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 
 	// --- Minimal HTML Web Views ---
 	mux.HandleFunc("GET /{$}", s.Web.HandleHome)
+	mux.HandleFunc("GET /assets/custom.css", s.Web.HandleCustomCSS)
 	mux.HandleFunc("GET /governance", s.Web.HandleGovernance)
 	mux.HandleFunc("GET /report/{handle}", s.handleReportFormGet)
 	mux.HandleFunc("POST /report/{handle}", s.handleReportFormPost)
@@ -99,6 +100,8 @@ func (s *Server) Handler() http.Handler {
 	// dereference them to verify our signatures. Serve the actor document, which embeds the key.
 	mux.HandleFunc("GET /users/{handle}/main-key", s.handleActorGet)
 	mux.HandleFunc("GET /users/{handle}/outbox", s.handleOutbox)
+	mux.HandleFunc("GET /users/{handle}/collections/featured", s.handleFeaturedCollection)
+	mux.HandleFunc("GET /users/{handle}/feed.xml", s.handleActorFeed)
 	mux.HandleFunc("GET /users/{handle}/followers", s.handleFollowersCollection)
 	mux.HandleFunc("GET /users/{handle}/following", s.handleFollowingCollection)
 	mux.HandleFunc("GET /users/{handle}/notes/{id}", s.handleNoteGet)
@@ -148,6 +151,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/v1/actors/{handle}/media", s.handleUploadMedia)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/notes", s.handlePublishNote)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/pin/{noteId}", s.handlePinNote)
+	mux.HandleFunc("DELETE /api/v1/actors/{handle}/pin/{noteId}", s.handleUnpinNote)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/following", s.handleListFollowingAPI)
@@ -696,6 +701,118 @@ func (s *Server) handleActorAgentCard(w http.ResponseWriter, r *http.Request) {
 		"autonomy_mode":         actor.Governance.AutonomyMode,
 		"governance_policy_url": s.Cfg.GovernancePolicyURL,
 	})
+}
+
+func (s *Server) handleFeaturedCollection(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil || actor.Status == "retired" {
+		http.NotFound(w, r)
+		return
+	}
+	pinned, err := s.Store.ListPinnedNotes(r.Context(), actor.ID, actor.PinnedNoteIDs)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	items := make([]map[string]any, 0, len(pinned))
+	for _, n := range pinned {
+		items = append(items, s.AP.BuildNoteObject(r.Context(), actor, n))
+	}
+	activitypub.WriteJSON(w, http.StatusOK, activitypub.ContentTypeAP, map[string]any{
+		"@context":     "https://www.w3.org/ns/activitystreams",
+		"id":           s.Cfg.ActorURI(actor.Handle) + "/collections/featured",
+		"type":         "OrderedCollection",
+		"totalItems":   len(items),
+		"orderedItems": items,
+	})
+}
+
+func (s *Server) handleActorFeed(w http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
+	if err != nil || actor.Status == "retired" {
+		http.NotFound(w, r)
+		return
+	}
+	s.Web.HandleAtomFeed(w, r, actor)
+}
+
+func (s *Server) handlePinNote(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.resolveAPIActor(r, p)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if !p.HasScope("update_profile") && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_update_profile_scope"})
+		return
+	}
+	noteID := strings.TrimSpace(r.PathValue("noteId"))
+	note, err := s.Store.GetNoteByID(r.Context(), noteID)
+	if err != nil || note.LocalActorID != actor.ID || (note.Visibility != "public" && note.Visibility != "unlisted") {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "public_note_not_found"})
+		return
+	}
+	for _, existing := range actor.PinnedNoteIDs {
+		if existing == noteID {
+			writeJSON(w, http.StatusOK, map[string]any{"pinned_note_ids": actor.PinnedNoteIDs})
+			return
+		}
+	}
+	if len(actor.PinnedNoteIDs) >= 5 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "max_pinned_notes_exceeded (5)"})
+		return
+	}
+	actor.PinnedNoteIDs = append([]string{noteID}, actor.PinnedNoteIDs...)
+	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.pin_note", "actor", actor.ID, "allowed", "", map[string]any{"note_id": noteID})
+	writeJSON(w, http.StatusOK, map[string]any{"pinned_note_ids": actor.PinnedNoteIDs})
+}
+
+func (s *Server) handleUnpinNote(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.resolveAPIActor(r, p)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if !p.HasScope("update_profile") && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_update_profile_scope"})
+		return
+	}
+	noteID := strings.TrimSpace(r.PathValue("noteId"))
+	filtered := make([]string, 0, len(actor.PinnedNoteIDs))
+	for _, existing := range actor.PinnedNoteIDs {
+		if existing != noteID {
+			filtered = append(filtered, existing)
+		}
+	}
+	actor.PinnedNoteIDs = filtered
+	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.unpin_note", "actor", actor.ID, "allowed", "", map[string]any{"note_id": noteID})
+	writeJSON(w, http.StatusOK, map[string]any{"pinned_note_ids": actor.PinnedNoteIDs})
 }
 
 func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
@@ -2498,13 +2615,42 @@ func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Preset string  `json:"preset"` // warm | slate | forest | high-contrast
-		Mode   string  `json:"mode"`   // auto | light | dark
-		Accent *string `json:"accent"` // optional #RRGGBB (or "" to reset to preset accent)
+		Preset         string  `json:"preset"`           // warm | slate | forest | high-contrast
+		Mode           string  `json:"mode"`             // auto | light | dark
+		Accent         *string `json:"accent"`           // optional #RRGGBB (or "" to reset to preset accent)
+		BrandName      *string `json:"brand_name"`       // optional header wordmark
+		BrandLogoURL   *string `json:"brand_logo_url"`   // optional header logo URL (https://, http://, or /...)
+		HomeBannerText *string `json:"home_banner_text"` // optional homepage welcome/rules blurb
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
+	}
+	if req.BrandName != nil {
+		bn := strings.TrimSpace(*req.BrandName)
+		if len(bn) > 80 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "brand_name too long (max 80 chars)"})
+			return
+		}
+		_ = s.Store.SetInstanceState(r.Context(), "brand_name", bn)
+	}
+	if req.BrandLogoURL != nil {
+		lu := strings.TrimSpace(*req.BrandLogoURL)
+		if lu != "" && !strings.HasPrefix(lu, "/") {
+			if _, err := governance.ValidateHTTPURL(lu, true); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "brand_logo_url must be an http(s) URL or root-relative path"})
+				return
+			}
+		}
+		_ = s.Store.SetInstanceState(r.Context(), "brand_logo_url", lu)
+	}
+	if req.HomeBannerText != nil {
+		hb := strings.TrimSpace(*req.HomeBannerText)
+		if len(hb) > 1000 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "home_banner_text too long (max 1000 chars)"})
+			return
+		}
+		_ = s.Store.SetInstanceState(r.Context(), "home_banner_text", hb)
 	}
 	if req.Preset != "" {
 		if !web.ValidThemePreset(req.Preset) {

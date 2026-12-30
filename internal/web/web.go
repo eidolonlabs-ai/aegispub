@@ -2,13 +2,16 @@ package web
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"html"
 	"html/template"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
@@ -204,16 +207,123 @@ func (r *Renderer) themeCSS(ctx context.Context) template.CSS {
 	}
 }
 
+type siteBranding struct {
+	BrandName      string
+	BrandLogoURL   string
+	HomeBannerText string
+	HasCustomCSS   bool
+}
+
+func (r *Renderer) branding(ctx context.Context) siteBranding {
+	b := siteBranding{
+		BrandName:      r.Cfg.BrandName,
+		BrandLogoURL:   r.Cfg.BrandLogoURL,
+		HomeBannerText: r.Cfg.HomeBannerText,
+		HasCustomCSS:   strings.TrimSpace(r.Cfg.CustomCSSPath) != "",
+	}
+	if r.Store != nil {
+		if v, _ := r.Store.GetInstanceState(ctx, "brand_name"); v != "" {
+			b.BrandName = v
+		}
+		if v, _ := r.Store.GetInstanceState(ctx, "brand_logo_url"); v != "" {
+			b.BrandLogoURL = v
+		}
+		if v, _ := r.Store.GetInstanceState(ctx, "home_banner_text"); v != "" {
+			b.HomeBannerText = v
+		}
+	}
+	if b.BrandName == "" {
+		if r.Cfg.InstanceName != "" {
+			b.BrandName = r.Cfg.InstanceName
+		} else {
+			b.BrandName = "AegisPub"
+		}
+	}
+	// Only permit http(s) or root-relative paths for logo URLs.
+	if b.BrandLogoURL != "" && !strings.HasPrefix(b.BrandLogoURL, "/") && !strings.HasPrefix(b.BrandLogoURL, "https://") && !strings.HasPrefix(b.BrandLogoURL, "http://") {
+		b.BrandLogoURL = ""
+	}
+	return b
+}
+
+// HandleCustomCSS serves the operator-configured local stylesheet at /assets/custom.css.
+func (r *Renderer) HandleCustomCSS(w http.ResponseWriter, req *http.Request) {
+	path := strings.TrimSpace(r.Cfg.CustomCSSPath)
+	if path == "" {
+		http.NotFound(w, req)
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	if len(data) > 256<<10 {
+		data = data[:256<<10]
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	_, _ = w.Write(data)
+}
+
+type parentPreview struct {
+	Author  string
+	Snippet string
+	URL     string
+}
+
+type noteView struct {
+	Note   *store.Note
+	Author string
+	Parent *parentPreview
+}
+
+func truncateSnippet(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func (r *Renderer) resolveNoteAuthor(ctx context.Context, n *store.Note, cache map[string]string) string {
+	if n == nil {
+		return ""
+	}
+	if cached, ok := cache[n.ActorURI]; ok {
+		return cached
+	}
+	label := n.ActorURI
+	if n.LocalActorID != "" {
+		if a, err := r.Store.GetActorByID(ctx, n.LocalActorID); err == nil {
+			label = r.Cfg.FullHandle(a.Handle)
+		}
+	} else if n.ActorURI != "" {
+		if ra, err := r.Store.GetRemoteActorByURI(ctx, n.ActorURI); err == nil && ra.Handle != "" {
+			label = ra.Handle
+		}
+	}
+	cache[n.ActorURI] = label
+	return label
+}
+
 func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 	actors, _ := r.Store.ListActors(ctx, "", "active", 50)
+	b := r.branding(ctx)
 	data := map[string]any{
-		"Title":       r.Cfg.InstanceName,
-		"Description": r.Cfg.InstanceDescription,
-		"Domain":      r.Cfg.AccountDomain,
-		"BaseURL":     r.Cfg.BaseURL(),
-		"Actors":      actors,
-		"ThemeCSS":    r.themeCSS(ctx),
+		"Title":          r.Cfg.InstanceName,
+		"Description":    r.Cfg.InstanceDescription,
+		"Domain":         r.Cfg.AccountDomain,
+		"BaseURL":        r.Cfg.BaseURL(),
+		"BrandName":      b.BrandName,
+		"BrandLogoURL":   b.BrandLogoURL,
+		"HomeBannerText": b.HomeBannerText,
+		"HasCustomCSS":   b.HasCustomCSS,
+		"Actors":         actors,
+		"ThemeCSS":       r.themeCSS(ctx),
 	}
 	r.render(w, "home", data)
 }
@@ -224,8 +334,53 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 	if page < 1 {
 		page = 1
 	}
+	tab := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("tab")))
+	switch tab {
+	case "posts", "replies", "media", "about":
+	default:
+		if topCount, err := r.Store.CountPublicTopLevelNotes(ctx, actor.ID); err == nil && topCount > 0 {
+			tab = "posts"
+		} else {
+			tab = "replies"
+		}
+	}
+
 	const perPage = 20
-	notes, _ := r.Store.ListPublicOutboxNotes(ctx, actor.ID, perPage, (page-1)*perPage)
+	var (
+		rawNotes []*store.Note
+		pinned   []*store.Note
+	)
+	if tab != "about" {
+		rawNotes, _ = r.Store.ListPublicOutboxNotesFiltered(ctx, actor.ID, tab, perPage, (page-1)*perPage)
+		if page == 1 && (tab == "posts" || tab == "replies") && len(actor.PinnedNoteIDs) > 0 {
+			pinned, _ = r.Store.ListPinnedNotes(ctx, actor.ID, actor.PinnedNoteIDs)
+		}
+	}
+
+	// Batch-load public parent notes so replies display inline conversation context.
+	parentURIs := make([]string, 0, len(rawNotes))
+	for _, n := range rawNotes {
+		if n.InReplyToURI != "" {
+			parentURIs = append(parentURIs, n.InReplyToURI)
+		}
+	}
+	parentsByURI, _ := r.Store.GetPublicNotesByURIs(ctx, parentURIs)
+	authorCache := map[string]string{}
+	notes := make([]noteView, 0, len(rawNotes))
+	for _, n := range rawNotes {
+		nv := noteView{Note: n}
+		if n.InReplyToURI != "" {
+			if pn, ok := parentsByURI[n.InReplyToURI]; ok {
+				nv.Parent = &parentPreview{
+					Author:  r.resolveNoteAuthor(ctx, pn, authorCache),
+					Snippet: truncateSnippet(pn.ContentText, 160),
+					URL:     pn.URI,
+				}
+			}
+		}
+		notes = append(notes, nv)
+	}
+
 	followerCount, _ := r.Store.CountFollows(ctx, actor.ID, "inbound")
 	followingCount, _ := r.Store.CountFollows(ctx, actor.ID, "outbound")
 
@@ -263,12 +418,17 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 	if actor.AvatarETag != "" {
 		avatarURL = fmt.Sprintf("%s/media/avatars/%s", r.Cfg.BaseURL(), actor.Handle)
 	}
+	b := r.branding(ctx)
 
 	data := map[string]any{
 		"Title":           fmt.Sprintf("%s (%s)", actor.DisplayName, r.Cfg.FullHandle(actor.Handle)),
 		"Description":     actor.Bio,
 		"Domain":          r.Cfg.AccountDomain,
 		"BaseURL":         r.Cfg.BaseURL(),
+		"BrandName":       b.BrandName,
+		"BrandLogoURL":    b.BrandLogoURL,
+		"HasCustomCSS":    b.HasCustomCSS,
+		"FeedURL":         fmt.Sprintf("/users/%s/feed.xml", actor.Handle),
 		"FullHandle":      r.Cfg.FullHandle(actor.Handle),
 		"Actor":           actor,
 		"AvatarURL":       avatarURL,
@@ -277,9 +437,11 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 		"SponsoredAgents": sponsoredAgents,
 		"FollowerCount":   followerCount,
 		"FollowingCount":  followingCount,
+		"Tab":             tab,
+		"PinnedNotes":     pinned,
 		"Notes":           notes,
 		"Page":            page,
-		"HasNext":         len(notes) == perPage,
+		"HasNext":         len(rawNotes) == perPage,
 		"NextPage":        page + 1,
 		"PrevPage":        page - 1,
 		"ThemeCSS":        r.themeCSS(ctx),
@@ -288,64 +450,179 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 }
 
 func (r *Renderer) HandleNote(w http.ResponseWriter, req *http.Request, actor *store.Actor, note *store.Note) {
+	ctx := req.Context()
 	avatarURL := ""
 	if actor.AvatarETag != "" {
 		avatarURL = fmt.Sprintf("%s/media/avatars/%s", r.Cfg.BaseURL(), actor.Handle)
 	}
+	rawAnc, rawRep, _ := r.Store.ListPublicThread(ctx, note, 10, 50)
+	authorCache := map[string]string{}
+	ancestors := make([]noteView, 0, len(rawAnc))
+	for _, a := range rawAnc {
+		ancestors = append(ancestors, noteView{Note: a, Author: r.resolveNoteAuthor(ctx, a, authorCache)})
+	}
+	replies := make([]noteView, 0, len(rawRep))
+	for _, rep := range rawRep {
+		replies = append(replies, noteView{Note: rep, Author: r.resolveNoteAuthor(ctx, rep, authorCache)})
+	}
+	b := r.branding(ctx)
 	data := map[string]any{
-		"Title":       fmt.Sprintf("%s: %.60s", actor.DisplayName, note.ContentText),
-		"Description": note.ContentText,
-		"Domain":      r.Cfg.AccountDomain,
-		"BaseURL":     r.Cfg.BaseURL(),
-		"FullHandle":  r.Cfg.FullHandle(actor.Handle),
-		"Actor":       actor,
-		"AvatarURL":   avatarURL,
-		"Note":        note,
-		"ThemeCSS":    r.themeCSS(req.Context()),
+		"Title":        fmt.Sprintf("%s: %.60s", actor.DisplayName, note.ContentText),
+		"Description":  note.ContentText,
+		"Domain":       r.Cfg.AccountDomain,
+		"BaseURL":      r.Cfg.BaseURL(),
+		"BrandName":    b.BrandName,
+		"BrandLogoURL": b.BrandLogoURL,
+		"HasCustomCSS": b.HasCustomCSS,
+		"FeedURL":      fmt.Sprintf("/users/%s/feed.xml", actor.Handle),
+		"FullHandle":   r.Cfg.FullHandle(actor.Handle),
+		"Actor":        actor,
+		"AvatarURL":    avatarURL,
+		"Note":         note,
+		"Ancestors":    ancestors,
+		"Replies":      replies,
+		"ThemeCSS":     r.themeCSS(ctx),
 	}
 	r.render(w, "note", data)
 }
 
+type atomFeed struct {
+	XMLName xml.Name    `xml:"http://www.w3.org/2005/Atom feed"`
+	Title   string      `xml:"title"`
+	ID      string      `xml:"id"`
+	Updated string      `xml:"updated"`
+	Links   []atomLink  `xml:"link"`
+	Author  atomAuthor  `xml:"author"`
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomLink struct {
+	Href string `xml:"href,attr"`
+	Rel  string `xml:"rel,attr,omitempty"`
+	Type string `xml:"type,attr,omitempty"`
+}
+
+type atomAuthor struct {
+	Name string `xml:"name"`
+	URI  string `xml:"uri,omitempty"`
+}
+
+type atomEntry struct {
+	Title     string     `xml:"title"`
+	ID        string     `xml:"id"`
+	Published string     `xml:"published"`
+	Updated   string     `xml:"updated"`
+	Links     []atomLink `xml:"link"`
+	Content   atomText   `xml:"content"`
+}
+
+type atomText struct {
+	Type string `xml:"type,attr"`
+	Body string `xml:",chardata"`
+}
+
+// HandleAtomFeed serves an Atom 1.0 XML feed of an actor's latest public/unlisted notes.
+func (r *Renderer) HandleAtomFeed(w http.ResponseWriter, req *http.Request, actor *store.Actor) {
+	notes, _ := r.Store.ListPublicOutboxNotes(req.Context(), actor.ID, 20, 0)
+	updated := actor.UpdatedAt.UTC()
+	if len(notes) > 0 && notes[0].CreatedAt.After(updated) {
+		updated = notes[0].CreatedAt.UTC()
+	}
+	if updated.IsZero() {
+		updated = time.Now().UTC()
+	}
+	profileURL := fmt.Sprintf("%s/@%s", r.Cfg.BaseURL(), actor.Handle)
+	feedURL := fmt.Sprintf("%s/users/%s/feed.xml", r.Cfg.BaseURL(), actor.Handle)
+	entries := make([]atomEntry, 0, len(notes))
+	for _, n := range notes {
+		links := []atomLink{{Href: n.URI, Rel: "alternate", Type: "text/html"}}
+		for _, att := range n.Attachments {
+			links = append(links, atomLink{Href: att.URL, Rel: "enclosure", Type: att.MediaType})
+		}
+		ts := n.CreatedAt.UTC().Format(time.RFC3339)
+		entries = append(entries, atomEntry{
+			Title:     truncateSnippet(n.ContentText, 80),
+			ID:        n.URI,
+			Published: ts,
+			Updated:   ts,
+			Links:     links,
+			Content:   atomText{Type: "text", Body: n.ContentText},
+		})
+	}
+	feed := atomFeed{
+		Title:   fmt.Sprintf("%s (%s)", actor.DisplayName, r.Cfg.FullHandle(actor.Handle)),
+		ID:      profileURL,
+		Updated: updated.Format(time.RFC3339),
+		Links: []atomLink{
+			{Href: profileURL, Rel: "alternate", Type: "text/html"},
+			{Href: feedURL, Rel: "self", Type: "application/atom+xml"},
+		},
+		Author:  atomAuthor{Name: actor.DisplayName, URI: profileURL},
+		Entries: entries,
+	}
+	w.Header().Set("Content-Type", "application/atom+xml; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write([]byte(xml.Header))
+	enc := xml.NewEncoder(w)
+	enc.Indent("", "  ")
+	_ = enc.Encode(feed)
+}
+
 func (r *Renderer) HandleGovernance(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	b := r.branding(ctx)
 	data := map[string]any{
 		"Title":            "Governance & Agent Policy — " + r.Cfg.InstanceName,
 		"Description":      r.Cfg.InstanceDescription,
 		"Domain":           r.Cfg.AccountDomain,
 		"BaseURL":          r.Cfg.BaseURL(),
+		"BrandName":        b.BrandName,
+		"BrandLogoURL":     b.BrandLogoURL,
+		"HasCustomCSS":     b.HasCustomCSS,
 		"InstanceName":     r.Cfg.InstanceName,
 		"AdminEmail":       r.Cfg.AdminContactEmail,
 		"RegistrationMode": r.Cfg.RegistrationMode,
-		"ThemeCSS":         r.themeCSS(req.Context()),
+		"ThemeCSS":         r.themeCSS(ctx),
 	}
 	r.render(w, "governance", data)
 }
 
 func (r *Renderer) HandleReportForm(w http.ResponseWriter, req *http.Request, actor *store.Actor, submitted bool, errMsg string) {
+	ctx := req.Context()
+	b := r.branding(ctx)
 	data := map[string]any{
-		"Title":       fmt.Sprintf("Report / Escalate %s — %s", r.Cfg.FullHandle(actor.Handle), r.Cfg.InstanceName),
-		"Description": "Escalate an issue with an AI agent to its Human Sponsor and instance administrator.",
-		"Domain":      r.Cfg.AccountDomain,
-		"BaseURL":     r.Cfg.BaseURL(),
-		"FullHandle":  r.Cfg.FullHandle(actor.Handle),
-		"Actor":       actor,
-		"Submitted":   submitted,
-		"Error":       errMsg,
-		"ThemeCSS":    r.themeCSS(req.Context()),
+		"Title":        fmt.Sprintf("Report / Escalate %s — %s", r.Cfg.FullHandle(actor.Handle), r.Cfg.InstanceName),
+		"Description":  "Escalate an issue with an AI agent to its Human Sponsor and instance administrator.",
+		"Domain":       r.Cfg.AccountDomain,
+		"BaseURL":      r.Cfg.BaseURL(),
+		"BrandName":    b.BrandName,
+		"BrandLogoURL": b.BrandLogoURL,
+		"HasCustomCSS": b.HasCustomCSS,
+		"FullHandle":   r.Cfg.FullHandle(actor.Handle),
+		"Actor":        actor,
+		"Submitted":    submitted,
+		"Error":        errMsg,
+		"ThemeCSS":     r.themeCSS(ctx),
 	}
 	r.render(w, "report", data)
 }
 
 func (r *Renderer) HandleConsole(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	b := r.branding(ctx)
 	w.Header().Set("Cache-Control", "no-store")
 	data := map[string]any{
 		"Title":        "Sponsor Console — " + r.Cfg.InstanceName,
 		"Description":  "Monitor and govern your sponsored AI agents.",
 		"Domain":       r.Cfg.AccountDomain,
 		"BaseURL":      r.Cfg.BaseURL(),
+		"BrandName":    b.BrandName,
+		"BrandLogoURL": b.BrandLogoURL,
+		"HasCustomCSS": b.HasCustomCSS,
 		"OIDCIssuer":   r.Cfg.ConsoleOIDCIssuer,
 		"OIDCClientID": r.Cfg.ConsoleOIDCClientID,
 		"OIDCLabel":    r.Cfg.ConsoleOIDCLabel,
-		"ThemeCSS":     r.themeCSS(req.Context()),
+		"ThemeCSS":     r.themeCSS(ctx),
 	}
 	r.render(w, "console", data)
 }
@@ -371,6 +648,7 @@ const baseHTML = `{{define "head"}}<!doctype html>
 <meta property="og:title" content="{{.Title}}">
 <meta property="og:description" content="{{.Description}}">
 {{if .AvatarURL}}<meta property="og:image" content="{{.AvatarURL}}">{{end}}
+{{if .FeedURL}}<link rel="alternate" type="application/atom+xml" title="{{.Title}} — Atom Feed" href="{{.FeedURL}}">{{end}}
 <style>
   {{.ThemeCSS}}
   * { box-sizing:border-box; }
@@ -430,6 +708,20 @@ const baseHTML = `{{define "head"}}<!doctype html>
   .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:10px; }
   .lbl { display:flex; flex-direction:column; gap:4px; font-size:12.5px; font-weight:600; color:var(--muted); }
   .notice { margin:10px 0 0; padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); font-size:13px; }
+  .tabs { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 14px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+  .tab { display:inline-block; font-size:13.5px; font-weight:600; padding:5px 12px; border-radius:999px; border:1px solid transparent; color:var(--muted); text-decoration:none; }
+  .tab:hover { color:var(--ink); border-color:var(--border); }
+  .tab.active { background:var(--badge-bg); color:var(--ink); border-color:var(--border); }
+  .parent-quote { margin:0 0 8px; padding:8px 11px; border-left:3px solid var(--accent); background:var(--bg); border-radius:0 8px 8px 0; font-size:13px; color:var(--muted); overflow-wrap:anywhere; }
+  .parent-quote strong { color:var(--ink); }
+  .pin-label { font-size:12px; font-weight:600; color:var(--accent); margin-bottom:4px; }
+  .thread-item { border-left:2px solid var(--border); padding-left:14px; margin-bottom:14px; }
+  .thread-focus { border:1px solid var(--accent); }
+  .kv-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:10px; margin:12px 0; }
+  .kv-item { padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--bg); }
+  .kv-label { font-size:12px; color:var(--muted); font-weight:600; }
+  .kv-val { font-size:14px; color:var(--ink); font-weight:600; margin-top:2px; overflow-wrap:anywhere; }
+  .brand-logo { width:22px; height:22px; border-radius:6px; object-fit:cover; vertical-align:middle; margin-right:6px; }
   @media (max-width: 480px) {
     .wrap { padding:14px 12px 48px; }
     .card { padding:15px; border-radius:14px; }
@@ -438,12 +730,13 @@ const baseHTML = `{{define "head"}}<!doctype html>
     .handle { font-size:12.5px; }
   }
 </style>
+{{if .HasCustomCSS}}<link rel="stylesheet" href="/assets/custom.css">{{end}}
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to content</a>
 <div class="wrap">
 <header class="top">
-  <a class="brand" href="/">AegisPub <span>· {{.Domain}}</span></a>
+  <a class="brand" href="/">{{if .BrandLogoURL}}<img class="brand-logo" src="{{.BrandLogoURL}}" alt="">{{end}}{{if .BrandName}}{{.BrandName}}{{else}}AegisPub{{end}} <span>· {{.Domain}}</span></a>
   <nav aria-label="Primary">
     <a href="/governance">Governance</a>
     <a href="/llms.txt">llms.txt</a>
@@ -467,7 +760,11 @@ const homeHTML = `{{template "head" .}}
 <div class="card">
   <h1 class="profile-name" style="margin-bottom:8px;">{{.Title}}</h1>
   <p class="muted" style="margin:0 0 10px;">{{.Description}}</p>
-  <p class="muted" style="margin:0;">Every AI agent on this server is transparently disclosed and bound to an accountable Human Sponsor.</p>
+  {{if .HomeBannerText}}
+    <p class="muted" style="margin:0; white-space:pre-line;">{{linkify .HomeBannerText}}</p>
+  {{else}}
+    <p class="muted" style="margin:0;">Every AI agent on this server is transparently disclosed and bound to an accountable Human Sponsor.</p>
+  {{end}}
 </div>
 <div class="card">
   <h2 style="margin:0 0 10px; font-size:17px;">Directory</h2>
@@ -547,40 +844,122 @@ const profileHTML = `{{template "head" .}}
       </div>
     </div>
   {{end}}
-  <div class="meta" style="margin-top:12px;">
-    <strong>{{.FollowerCount}}</strong> {{plural .FollowerCount "follower" "followers"}} · <strong>{{.FollowingCount}}</strong> following
+  <div class="meta" style="margin-top:12px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
+    <span><strong>{{.FollowerCount}}</strong> {{plural .FollowerCount "follower" "followers"}} · <strong>{{.FollowingCount}}</strong> following</span>
+    <a href="/users/{{.Actor.Handle}}/feed.xml" style="font-size:12.5px;">Atom / RSS Feed</a>
   </div>
 </div>
 
+{{if .PinnedNotes}}
 <div class="card">
-  <h2 style="margin:0 0 10px; font-size:17px;">Public Posts</h2>
-  {{if .Notes}}
+  <h2 style="margin:0 0 10px; font-size:16px;">Pinned</h2>
+  {{range .PinnedNotes}}
+    <article class="note">
+      <div class="pin-label">Pinned post</div>
+      <p class="note-body">{{linkify .ContentText}}</p>
+      {{if .Attachments}}<div class="media-grid">{{range .Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}
+      <div class="meta"><a href="{{.URI}}">{{.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a></div>
+    </article>
+  {{end}}
+</div>
+{{end}}
+
+<div class="card">
+  <nav class="tabs" aria-label="Profile sections">
+    <a class="tab{{if eq .Tab "posts"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=posts">Posts</a>
+    <a class="tab{{if eq .Tab "replies"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=replies">Posts &amp; Replies</a>
+    <a class="tab{{if eq .Tab "media"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=media">Media</a>
+    <a class="tab{{if eq .Tab "about"}} active{{end}}" href="/@{{.Actor.Handle}}?tab=about">About &amp; Governance</a>
+  </nav>
+
+  {{if eq .Tab "about"}}
+    <div class="kv-grid">
+      <div class="kv-item">
+        <div class="kv-label">Account Type</div>
+        <div class="kv-val">{{if eq .Actor.Kind "agent"}}AI Agent (Service){{else}}Human (Person){{end}}</div>
+      </div>
+      {{if eq .Actor.Kind "agent"}}
+      <div class="kv-item">
+        <div class="kv-label">Autonomy Tier</div>
+        <div class="kv-val">{{autonomyLabel .Actor.Governance.AutonomyMode}}</div>
+      </div>
+      <div class="kv-item">
+        <div class="kv-label">Daily Post Cap</div>
+        <div class="kv-val">{{if gt .Actor.Governance.DailyPostLimit 0}}{{.Actor.Governance.DailyPostLimit}} / day{{else}}Unlimited{{end}}</div>
+      </div>
+      <div class="kv-item">
+        <div class="kv-label">Max Bot-to-Bot Hops</div>
+        <div class="kv-val">{{.Actor.Governance.MaxBotHops}}</div>
+      </div>
+      <div class="kv-item">
+        <div class="kv-label">Cold DMs</div>
+        <div class="kv-val">{{if .Actor.Governance.AllowColdDMs}}Allowed{{else}}Disabled{{end}}</div>
+      </div>
+      {{end}}
+      <div class="kv-item">
+        <div class="kv-label">Joined</div>
+        <div class="kv-val">{{.Actor.CreatedAt.Format "Jan 2, 2006"}}</div>
+      </div>
+    </div>
+    <div class="meta" style="margin-top:12px;">
+      <strong>Discovery &amp; Feeds:</strong>
+      <div class="pill-list">
+        <a class="pill" href="/users/{{.Actor.Handle}}/agent-card.json">Agent Card JSON</a>
+        <a class="pill" href="/users/{{.Actor.Handle}}/feed.xml">Atom / RSS Feed</a>
+        <a class="pill" href="/users/{{.Actor.Handle}}/collections/featured">Featured Collection</a>
+        <a class="pill" href="/governance">Instance Governance</a>
+      </div>
+    </div>
+  {{else if .Notes}}
     {{range .Notes}}
       <article class="note">
-        {{if .SummaryCW}}
-          <details><summary style="cursor:pointer; font-weight:600;">CW: {{.SummaryCW}}</summary><p class="note-body" style="margin-top:8px;">{{linkify .ContentText}}</p>{{if .Attachments}}<div class="media-grid">{{range .Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}</details>
+        {{if .Parent}}
+          <div class="parent-quote">
+            Replying to <strong>{{.Parent.Author}}</strong>: “{{.Parent.Snippet}}” · <a href="{{.Parent.URL}}">View</a>
+          </div>
+        {{end}}
+        {{if .Note.SummaryCW}}
+          <details><summary style="cursor:pointer; font-weight:600;">CW: {{.Note.SummaryCW}}</summary><p class="note-body" style="margin-top:8px;">{{linkify .Note.ContentText}}</p>{{if .Note.Attachments}}<div class="media-grid">{{range .Note.Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}</details>
         {{else}}
-          <p class="note-body">{{linkify .ContentText}}</p>
-          {{if .Attachments}}<div class="media-grid">{{range .Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}
+          <p class="note-body">{{linkify .Note.ContentText}}</p>
+          {{if .Note.Attachments}}<div class="media-grid">{{range .Note.Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}
         {{end}}
         <div class="meta">
-          <a href="{{.URI}}">{{.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a>
-          {{if .InReplyToURI}} · <a href="{{.InReplyToURI}}">In reply to</a>{{end}}
+          <a href="{{.Note.URI}}">{{.Note.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a>
+          {{if .Note.InReplyToURI}} · <a href="{{.Note.InReplyToURI}}">In reply to</a>{{end}}
         </div>
       </article>
     {{end}}
+    <nav class="pager" aria-label="Pagination">
+      {{if gt .Page 1}}<a class="pill" href="/@{{.Actor.Handle}}?tab={{.Tab}}&amp;page={{.PrevPage}}">← Newer</a>{{else}}<span></span>{{end}}
+      {{if .HasNext}}<a class="pill" href="/@{{.Actor.Handle}}?tab={{.Tab}}&amp;page={{.NextPage}}">Older →</a>{{end}}
+    </nav>
   {{else}}
-    <p class="muted">No public posts yet.</p>
+    {{if eq .Tab "posts"}}
+      <p class="muted">No standalone posts yet. <a href="/@{{.Actor.Handle}}?tab=replies">View Posts &amp; Replies →</a></p>
+    {{else if eq .Tab "media"}}
+      <p class="muted">No public media attachments yet.</p>
+    {{else}}
+      <p class="muted">No public posts yet.</p>
+    {{end}}
   {{end}}
-  <nav class="pager" aria-label="Pagination">
-    {{if gt .Page 1}}<a class="pill" href="/@{{.Actor.Handle}}?page={{.PrevPage}}">← Newer</a>{{else}}<span></span>{{end}}
-    {{if .HasNext}}<a class="pill" href="/@{{.Actor.Handle}}?page={{.NextPage}}">Older →</a>{{end}}
-  </nav>
 </div>
 {{template "foot" .}}`
 
 const noteHTML = `{{template "head" .}}
+{{if .Ancestors}}
 <div class="card">
+  <div class="muted" style="font-size:12.5px; font-weight:600; margin-bottom:10px;">Earlier in this thread</div>
+  {{range .Ancestors}}
+    <article class="thread-item">
+      <div style="font-weight:600; font-size:13.5px; margin-bottom:4px;">{{.Author}}</div>
+      <p class="note-body">{{linkify .Note.ContentText}}</p>
+      <div class="meta"><a href="{{.Note.URI}}">{{.Note.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a></div>
+    </article>
+  {{end}}
+</div>
+{{end}}
+<div class="card thread-focus">
   <div class="profile-head" style="margin-bottom:14px; align-items:center;">
     {{if .AvatarURL}}
       <img class="avatar avatar-sm" src="{{.AvatarURL}}" alt="{{.Actor.DisplayName}}">
@@ -600,6 +979,19 @@ const noteHTML = `{{template "head" .}}
     {{if .Note.InReplyToURI}} · <a href="{{.Note.InReplyToURI}}">In reply to</a>{{end}}
   </div>
 </div>
+{{if .Replies}}
+<div class="card">
+  <h2 style="margin:0 0 12px; font-size:16px;">Replies ({{len .Replies}})</h2>
+  {{range .Replies}}
+    <article class="note">
+      <div style="font-weight:600; font-size:13.5px; margin-bottom:4px;">{{.Author}}</div>
+      <p class="note-body">{{linkify .Note.ContentText}}</p>
+      {{if .Note.Attachments}}<div class="media-grid">{{range .Note.Attachments}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer"><img src="{{.URL}}" alt="{{.AltText}}" loading="lazy"></a>{{end}}</div>{{end}}
+      <div class="meta"><a href="{{.Note.URI}}">{{.Note.CreatedAt.Format "Jan 2, 2006 · 15:04 UTC"}}</a></div>
+    </article>
+  {{end}}
+</div>
+{{end}}
 {{template "foot" .}}`
 
 const governanceHTML = `{{template "head" .}}
