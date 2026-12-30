@@ -57,22 +57,19 @@ type Report struct {
 	Skipped              []string `json:"skipped,omitempty"`
 }
 
-// Import connects to a Mastodon PostgreSQL (or SQLite test) database and imports it into AegisPub.
+// Import connects to a Mastodon PostgreSQL database and imports it into AegisPub.
 func Import(ctx context.Context, mastodonDSN string, dst *store.Store, cfg *config.Config, sealer *crypto.Sealer, opts Options) (*Report, error) {
-	low := strings.ToLower(strings.TrimSpace(mastodonDSN))
-	driver := "sqlite"
-	dsn := strings.TrimPrefix(strings.TrimSpace(mastodonDSN), "sqlite://")
-	if strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://") {
-		driver = "pgx"
-		dsn = mastodonDSN
+	trimmed := strings.TrimSpace(mastodonDSN)
+	if err := store.ValidatePostgresDSN(trimmed); err != nil {
+		return nil, fmt.Errorf("mastodon source DSN: %w", err)
 	}
-	src, err := sql.Open(driver, dsn)
+	src, err := sql.Open("pgx", trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("open mastodon db (%s): %w", driver, err)
+		return nil, fmt.Errorf("open mastodon db: %w", err)
 	}
 	defer src.Close()
 	if err := src.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("ping mastodon db (%s): %w", driver, err)
+		return nil, fmt.Errorf("ping mastodon db: %w", err)
 	}
 	return ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, opts)
 }

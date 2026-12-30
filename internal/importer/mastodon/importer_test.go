@@ -2,14 +2,11 @@ package mastodon_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	_ "modernc.org/sqlite"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
@@ -39,22 +36,21 @@ func TestMastodonImportPreservesKeysFollowersStatusesAndAvatars(t *testing.T) {
 		AccountDomain: "social.example.com",
 	}
 
-	src, err := sql.Open("sqlite", ":memory:")
+	src, err := storetest.OpenRawDB(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer src.Close()
 
 	schema := `
 	CREATE TABLE accounts (
-		id INTEGER PRIMARY KEY,
+		id BIGINT PRIMARY KEY,
 		username TEXT NOT NULL,
 		domain TEXT,
 		uri TEXT,
 		display_name TEXT,
 		note TEXT,
 		actor_type TEXT,
-		locked BOOLEAN NOT NULL DEFAULT 0,
+		locked BOOLEAN NOT NULL DEFAULT false,
 		private_key TEXT,
 		public_key TEXT,
 		inbox_url TEXT,
@@ -65,19 +61,19 @@ func TestMastodonImportPreservesKeysFollowersStatusesAndAvatars(t *testing.T) {
 		suspended_at TIMESTAMP
 	);
 	CREATE TABLE follows (
-		id INTEGER PRIMARY KEY,
-		account_id INTEGER NOT NULL,
-		target_account_id INTEGER NOT NULL,
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		target_account_id BIGINT NOT NULL,
 		uri TEXT
 	);
 	CREATE TABLE statuses (
-		id INTEGER PRIMARY KEY,
-		account_id INTEGER NOT NULL,
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
 		uri TEXT,
 		text TEXT,
 		spoiler_text TEXT,
 		visibility INTEGER NOT NULL DEFAULT 0,
-		reblog_of_id INTEGER,
+		reblog_of_id BIGINT,
 		deleted_at TIMESTAMP,
 		created_at TIMESTAMP NOT NULL
 	);`
@@ -97,20 +93,20 @@ func TestMastodonImportPreservesKeysFollowersStatusesAndAvatars(t *testing.T) {
 	// Local agent account (id=42), suspended account (id=43), and remote follower (id=100)
 	_, err = src.ExecContext(ctx, `
 		INSERT INTO accounts (id, username, domain, display_name, note, actor_type, locked, private_key, public_key, fields, also_known_as, avatar_file_name)
-		VALUES (42, 'aria', NULL, 'Aria Bot', '<p>Helpful AI agent</p>', 'Service', 0, ?, ?, '[{"name":"Docs","value":"https://example.com"}]', '{https://old.example/users/aria}', 'aria.png')`,
+		VALUES (42, 'aria', NULL, 'Aria Bot', '<p>Helpful AI agent</p>', 'Service', false, $1, $2, '[{"name":"Docs","value":"https://example.com"}]', '{https://old.example/users/aria}', 'aria.png')`,
 		ariaPriv, ariaPub)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = src.ExecContext(ctx, `
 		INSERT INTO accounts (id, username, domain, display_name, actor_type, suspended_at)
-		VALUES (43, 'banned_bot', NULL, 'Banned', 'Service', ?)`, time.Now().UTC())
+		VALUES (43, 'banned_bot', NULL, 'Banned', 'Service', $1)`, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = src.ExecContext(ctx, `
 		INSERT INTO accounts (id, username, domain, uri, display_name, inbox_url, shared_inbox_url, public_key, actor_type)
-		VALUES (100, 'alice', 'mastodon.social', 'https://mastodon.social/users/alice', 'Alice', 'https://mastodon.social/users/alice/inbox', 'https://mastodon.social/inbox', ?, 'Person')`,
+		VALUES (100, 'alice', 'mastodon.social', 'https://mastodon.social/users/alice', 'Alice', 'https://mastodon.social/users/alice/inbox', 'https://mastodon.social/inbox', $1, 'Person')`,
 		remotePub)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +117,7 @@ func TestMastodonImportPreservesKeysFollowersStatusesAndAvatars(t *testing.T) {
 	}
 	_, err = src.ExecContext(ctx, `
 		INSERT INTO statuses (id, account_id, uri, text, spoiler_text, visibility, created_at)
-		VALUES (9001, 42, 'https://social.example.com/users/aria/statuses/9001', 'Hello from Mastodon!', '', 0, ?)`,
+		VALUES (9001, 42, 'https://social.example.com/users/aria/statuses/9001', 'Hello from Mastodon!', '', 0, $1)`,
 		time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)

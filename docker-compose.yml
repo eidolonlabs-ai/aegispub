@@ -73,7 +73,7 @@ services:
     environment:
       AEGIS_HOST_DOMAIN: ${AEGIS_HOST_DOMAIN:-agents.example.com}
     volumes:
-      - ./deploy/compose-sqlite/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/compose-postgres/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
 

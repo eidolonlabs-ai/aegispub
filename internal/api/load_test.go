@@ -22,7 +22,6 @@ import (
 	mrand "math/rand"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"runtime"
 	"sort"
 	"strconv"
@@ -52,9 +51,6 @@ type fakeRemote struct {
 }
 
 func TestLoad(t *testing.T) {
-	if os.Getenv("AEGIS_TEST_POSTGRES_URL") == "" {
-		t.Log("WARNING: running on SQLite; SPEC §7.1 targets are defined for Postgres")
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

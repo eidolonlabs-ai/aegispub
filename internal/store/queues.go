@@ -10,18 +10,14 @@ import (
 )
 
 // Job queues (delivery_jobs, webhook_deliveries, inbox_queue) share one claiming scheme:
-// a row is claimed by moving it to in_flight with a lease (locked_until). Postgres uses
-// FOR UPDATE SKIP LOCKED so any number of instances can claim concurrently without overlap;
-// SQLite has a single writer, so the UPDATE is atomic on its own. Rows whose lease expired
-// (a worker crashed mid-job) are claimable again.
+// a row is claimed by moving it to in_flight with a lease (locked_until) using PostgreSQL
+// FOR UPDATE SKIP LOCKED so any number of instances can claim concurrently without overlap.
+// Rows whose lease expired (a worker crashed mid-job) are claimable again.
 
 func (s *Store) claimSQL(table, cols string) string {
 	inner := fmt.Sprintf(`SELECT id FROM %s
 		WHERE (status = 'pending' AND next_attempt_at <= ?) OR (status = 'in_flight' AND locked_until < ?)
-		ORDER BY next_attempt_at ASC LIMIT ?`, table)
-	if s.isPG {
-		inner += " FOR UPDATE SKIP LOCKED"
-	}
+		ORDER BY next_attempt_at ASC LIMIT ? FOR UPDATE SKIP LOCKED`, table)
 	return s.rebind(fmt.Sprintf(`UPDATE %s SET status = 'in_flight', locked_until = ?, updated_at = ?
 		WHERE id IN (%s) RETURNING %s`, table, inner, cols))
 }

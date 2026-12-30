@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -141,27 +142,36 @@ func TestPruneAndMigrationsIdempotent(t *testing.T) {
 }
 
 func openTestStore(ctx context.Context, t *testing.T) (*Store, error) {
-	admin := os.Getenv("AEGIS_TEST_POSTGRES_URL")
+	t.Helper()
+	admin := strings.TrimSpace(os.Getenv("AEGIS_TEST_POSTGRES_URL"))
 	if admin == "" {
-		return Open(ctx, ":memory:")
+		admin = "postgres://postgres:aegis@127.0.0.1:55432/postgres?sslmode=disable"
 	}
+	u, err := url.Parse(admin)
+	if err != nil || u.Scheme == "" {
+		return nil, fmt.Errorf("AEGIS_TEST_POSTGRES_URL must be a postgres:// URL: %v", err)
+	}
+	redacted := u.Redacted()
 	name := fmt.Sprintf("aegis_store_test_%d", time.Now().UnixNano())
 	adminDB, err := sql.Open("pgx", admin)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := adminDB.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
-		return nil, err
+		_ = adminDB.Close()
+		return nil, fmt.Errorf("create test postgres database via %s: %w (start a local test container with: docker run -d --name aegispub-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=aegis postgres:16-alpine, or set AEGIS_TEST_POSTGRES_URL)", redacted, err)
 	}
-	u, _ := url.Parse(admin)
 	u.Path = "/" + name
 	s, err := Open(ctx, u.String())
+	if err != nil {
+		_, _ = adminDB.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
+		_ = adminDB.Close()
+		return nil, err
+	}
 	t.Cleanup(func() {
-		if s != nil {
-			_ = s.Close()
-		}
+		_ = s.Close()
 		_, _ = adminDB.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
 		_ = adminDB.Close()
 	})
-	return s, err
+	return s, nil
 }

@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS media_attachments (
     content_type TEXT NOT NULL,
     etag TEXT NOT NULL,
     alt_text TEXT NOT NULL DEFAULT '',
-    data BLOB NOT NULL,
+    data BYTEA NOT NULL,
     created_at TIMESTAMP NOT NULL
 );
 

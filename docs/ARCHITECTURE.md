@@ -2,7 +2,7 @@
 
 ## 1. High-Level Topology
 
-AegisPub is a single static Go binary (`cmd/aegispub`) with modular internal packages and zero runtime dependencies beyond its SQL database (PostgreSQL in production or embedded SQLite for local/self-hosted use).
+AegisPub is a single static Go binary (`cmd/aegispub`) with modular internal packages and zero runtime dependencies beyond PostgreSQL 16+.
 
 ```text
 cmd/aegispub/          CLI entrypoint: serve, migrate, init-env, doctor, healthcheck, version
@@ -11,7 +11,7 @@ internal/
 ├── telemetry/         OpenTelemetry (OTLP traces & metrics) + trace-correlated slog
 ├── crypto/            RSA-2048 keygen, AES-256-GCM sealing, draft-cavage-12 HTTP Signatures
 ├── httpclient/        SSRF-proof net.Dialer + redirect-safe HTTP client
-├── store/             Unified Store interface + SQLite (modernc) & Postgres (pgx + FORCE RLS)
+├── store/             PostgreSQL Store (pgx + FORCE ROW LEVEL SECURITY + SKIP LOCKED queues)
 │   └── migrations/    Embedded SQL schema migrations
 ├── auth/              Multi-issuer OIDC/JWKS verifier (RFC 8693 OBO + client_creds) & native tokens
 ├── governance/        Sponsor lifecycle, graduated autonomy, rate/hop/sandbox checks, audit writer

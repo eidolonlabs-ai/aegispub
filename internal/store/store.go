@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
-	_ "modernc.org/sqlite"
 )
 
 //go:embed migrations/*.sql
@@ -24,39 +24,40 @@ var (
 	ErrConflict = errors.New("record conflict")
 )
 
-// Store provides unified SQL persistence over PostgreSQL or SQLite.
+// Store provides PostgreSQL persistence with Row-Level Security (RLS) multi-sponsor isolation.
 type Store struct {
-	db   *sql.DB
-	isPG bool
+	db *sql.DB
 }
 
-// Open opens a PostgreSQL ("postgres://" / "postgresql://") or SQLite ("sqlite://..." / ":memory:") database
-// and runs embedded migrations.
-func Open(ctx context.Context, databaseURL string) (*Store, error) {
-	var (
-		db   *sql.DB
-		isPG bool
-		err  error
-	)
-
-	low := strings.ToLower(strings.TrimSpace(databaseURL))
-	if strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://") {
-		isPG = true
-		db, err = sql.Open("pgx", databaseURL)
-	} else {
-		dsn := strings.TrimPrefix(databaseURL, "sqlite://")
-		if dsn == "" {
-			dsn = "aegispub.db"
-		}
-		if dsn != ":memory:" && !strings.Contains(dsn, "?") {
-			dsn += "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
-		}
-		db, err = sql.Open("sqlite", dsn)
-		if err == nil {
-			// Single writer connection prevents SQLITE_BUSY under concurrent tests.
-			db.SetMaxOpenConns(1)
-		}
+// ValidatePostgresDSN verifies that raw is a non-empty PostgreSQL URI ("postgres://",
+// "postgresql://") or libpq keyword/value connection string ("host=... dbname=...") accepted by pgx.
+func ValidatePostgresDSN(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("PostgreSQL connection string is required")
 	}
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "sqlite:") || low == ":memory:" {
+		return errors.New("SQLite is not supported; use a PostgreSQL connection string (postgres:// or host=... dbname=...)")
+	}
+	hasURI := strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://")
+	hasKV := strings.Contains(trimmed, "=")
+	if !hasURI && !hasKV {
+		return errors.New("must be a PostgreSQL URI (postgres:// or postgresql://) or keyword/value DSN (host=... dbname=...)")
+	}
+	if _, err := pgx.ParseConfig(trimmed); err != nil {
+		return fmt.Errorf("invalid PostgreSQL DSN: %w", err)
+	}
+	return nil
+}
+
+// Open opens a PostgreSQL database (URI or libpq keyword/value DSN) and runs embedded migrations.
+func Open(ctx context.Context, databaseURL string) (*Store, error) {
+	trimmed := strings.TrimSpace(databaseURL)
+	if err := ValidatePostgresDSN(trimmed); err != nil {
+		return nil, fmt.Errorf("unsupported database URL: %w", err)
+	}
+	db, err := sql.Open("pgx", trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -65,10 +66,7 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
-	s := &Store{db: db, isPG: isPG}
-	if !isPG {
-		_, _ = db.ExecContext(ctx, "PRAGMA foreign_keys = ON;")
-	}
+	s := &Store{db: db}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("run migrations: %w", err)
@@ -91,13 +89,9 @@ func (s *Store) q(ctx context.Context) sqlQuerier {
 	return s.db
 }
 
-// WithoutTx returns a context detached from any active Store transaction on PostgreSQL so
+// WithoutTx returns a context detached from any active Store transaction so
 // out-of-band records (such as governance denial audit logs) survive transaction rollbacks.
-// On single-connection SQLite it returns ctx unchanged to avoid pool deadlock.
 func (s *Store) WithoutTx(ctx context.Context) context.Context {
-	if !s.isPG {
-		return ctx
-	}
 	if _, ok := ctx.Value(txCtxKey{}).(*sql.Tx); !ok {
 		return ctx
 	}
@@ -105,8 +99,7 @@ func (s *Store) WithoutTx(ctx context.Context) context.Context {
 }
 
 // WithTx executes fn inside a database transaction. If ctx already carries an active
-// Store transaction, fn runs inside that existing transaction so nested helpers compose
-// without deadlocking single-writer SQLite pools.
+// Store transaction, fn runs inside that existing transaction so nested helpers compose cleanly.
 func (s *Store) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	if tx, ok := ctx.Value(txCtxKey{}).(*sql.Tx); ok && tx != nil {
 		return fn(ctx)
@@ -131,13 +124,9 @@ func (s *Store) WithTx(ctx context.Context, fn func(ctx context.Context) error) 
 
 // WithSponsorScope runs fn inside a transaction with PostgreSQL Row-Level Security (RLS)
 // strictly scoped to sponsorID (SET LOCAL app.rls_bypass = 'off', app.sponsor_id = sponsorID).
-// On SQLite (which has no engine-level RLS), fn runs inside WithTx(ctx, fn) for atomicity.
 func (s *Store) WithSponsorScope(ctx context.Context, sponsorID string, fn func(ctx context.Context) error) error {
 	if strings.TrimSpace(sponsorID) == "" {
 		return errors.New("sponsor_id is required for RLS sponsor scope")
-	}
-	if !s.isPG {
-		return s.WithTx(ctx, fn)
 	}
 	return s.WithTx(ctx, func(txCtx context.Context) error {
 		if _, err := s.q(txCtx).ExecContext(txCtx, `SELECT set_config('app.rls_bypass', 'off', true), set_config('app.sponsor_id', $1, true)`, sponsorID); err != nil {
@@ -147,18 +136,10 @@ func (s *Store) WithSponsorScope(ctx context.Context, sponsorID string, fn func(
 	})
 }
 
-// IsPostgres reports whether this Store is backed by PostgreSQL.
-func (s *Store) IsPostgres() bool {
-	return s.isPG
-}
-
 // CheckRLSEnforcement reports whether database-engine Row-Level Security is active and enforced
 // for the current PostgreSQL connection role. Roles with SUPERUSER or BYPASSRLS bypass all RLS
-// policies (even FORCE ROW LEVEL SECURITY). On SQLite it returns (false, "sqlite...", nil).
+// policies (even FORCE ROW LEVEL SECURITY).
 func (s *Store) CheckRLSEnforcement(ctx context.Context) (enforced bool, detail string, err error) {
-	if !s.isPG {
-		return false, "sqlite backend (tenant isolation enforced in Go transaction layer only)", nil
-	}
 	var role string
 	var rolSuper, rolBypass bool
 	err = s.db.QueryRowContext(ctx, `SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&role, &rolSuper, &rolBypass)
@@ -181,10 +162,8 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
+// rebind rewrites '?' positional placeholders to PostgreSQL '$1, $2, ...' parameters.
 func (s *Store) rebind(q string) string {
-	if !s.isPG {
-		return q
-	}
 	var b strings.Builder
 	b.Grow(len(q) + 16)
 	idx := 1
@@ -217,12 +196,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	sort.Strings(names)
 
 	for _, name := range names {
-		if strings.HasSuffix(name, ".pg.sql") && !s.isPG {
-			continue
-		}
-		version := strings.TrimSuffix(strings.TrimSuffix(name, ".pg.sql"), ".sql")
+		version := strings.TrimSuffix(name, ".sql")
 		var n int
-		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`), version).Scan(&n); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = $1`, version).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
@@ -233,24 +209,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		ddl := string(sqlBytes)
-		if s.isPG {
-			ddl = strings.ReplaceAll(ddl, "BLOB", "BYTEA")
-		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		for _, stmt := range strings.Split(ddl, ";") {
-			stmt = strings.TrimSpace(stmt)
-			if stmt == "" {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		if strings.TrimSpace(ddl) != "" {
+			if _, err := tx.ExecContext(ctx, ddl); err != nil {
 				_ = tx.Rollback()
-				return fmt.Errorf("migration %s failed (%s...): %w", version, stmt[:min(len(stmt), 60)], err)
+				return fmt.Errorf("migration %s failed: %w", version, err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`), version, time.Now().UTC()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)`, version, time.Now().UTC()); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -261,9 +230,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
-// SetMaxConns configures the connection pool size (Postgres only; SQLite keeps a single writer).
+// SetMaxConns configures the PostgreSQL connection pool size.
 func (s *Store) SetMaxConns(n int) {
-	if !s.isPG || n <= 0 {
+	if n <= 0 {
 		return
 	}
 	s.db.SetMaxOpenConns(n)

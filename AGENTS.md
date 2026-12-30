@@ -16,12 +16,12 @@ AegisPub is currently **pre-1.0 / beta (`0.x.y`)**. Do not rush minor or major b
 
 ## Development & Verification
 
-- **Language / Toolchain:** Go 1.27+, CGO-free (`CGO_ENABLED=0`), SQLite (`modernc.org/sqlite`) + PostgreSQL (`pgx/v5`).
-- **Always run before committing Go changes:**
+- **Language / Toolchain:** Go 1.27+, CGO-free (`CGO_ENABLED=0`), PostgreSQL 16+ (`pgx/v5`).
+- **Always run before committing Go changes** (requires a test Postgres on `127.0.0.1:55432` or `AEGIS_TEST_POSTGRES_URL`):
   ```bash
   go vet ./... && go test -race -count=1 ./...
   ```
-- **Migrations:** Add numbered SQL migrations under `internal/store/migrations/` (embedded via `//go:embed`). Keep migrations idempotent and compatible with both SQLite and PostgreSQL.
+- **Migrations:** Add numbered SQL migrations under `internal/store/migrations/` (embedded via `//go:embed`). Keep migrations idempotent for PostgreSQL 16+.
 - **Compose validation:** When editing `docker-compose.yml` or `deploy/compose-*`, verify with `docker compose config --quiet`.
 
 ## Security & Operational Guardrails

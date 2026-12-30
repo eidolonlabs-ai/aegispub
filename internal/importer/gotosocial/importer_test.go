@@ -5,26 +5,23 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"testing"
 	"time"
-
-	_ "modernc.org/sqlite"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 )
 
-// fixtureSchema mirrors the columns the importer reads from the production GoToSocial schema
-// (`\d accounts` / `\d follows`, 2026-12-28). jsonb and varchar[] become TEXT in SQLite.
+// fixtureSchema mirrors the columns the importer reads from the production GoToSocial PostgreSQL schema
+// (`\d accounts` / `\d follows`, 2026-12-28).
 const fixtureSchema = `
 CREATE TABLE accounts (
 	id TEXT PRIMARY KEY, username TEXT NOT NULL, domain TEXT, uri TEXT NOT NULL,
 	display_name TEXT, note TEXT, note_raw TEXT, actor_type INTEGER NOT NULL,
-	locked BOOLEAN NOT NULL DEFAULT 1, private_key TEXT, public_key TEXT NOT NULL,
+	locked BOOLEAN NOT NULL DEFAULT true, private_key TEXT, public_key TEXT NOT NULL,
 	public_key_uri TEXT NOT NULL, inbox_uri TEXT, shared_inbox_uri TEXT,
 	also_known_as_uris TEXT, moved_to_uri TEXT, suspended_at TIMESTAMP
 );
@@ -48,11 +45,10 @@ func gtsKeyJSON(t *testing.T, v any) string {
 
 func TestImportFromGoToSocialFixture(t *testing.T) {
 	ctx := context.Background()
-	gtsDB, err := sql.Open("sqlite", ":memory:")
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer gtsDB.Close()
 	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +66,7 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
 		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
 	// Service (bot) companion, Person admin, Application instance actor, suspended bot, remote follower.
 	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "<p>Companion &amp; friend</p>", "Companion & friend",
 		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
@@ -89,9 +85,9 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F2', 'https://agents.example.com/follows/2', 'G2', 'G1')`)
 	// Local status without a `local` column + a remote status that must be ignored.
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, ?)`, time.Now().UTC())
+		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, $1)`, time.Now().UTC())
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Remote</p>', 'Remote', '', 1, ?)`, time.Now().UTC())
+		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Remote</p>', 'Remote', '', 1, $1)`, time.Now().UTC())
 
 	dst, err := storetest.Open(ctx, t)
 	if err != nil {

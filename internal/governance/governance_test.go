@@ -3,7 +3,6 @@ package governance_test
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -14,12 +13,12 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
-	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 )
 
 func TestRecordAuditCapturesMultiHopDelegationChain(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "gov.db"))
+	st, err := storetest.Open(ctx, t)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

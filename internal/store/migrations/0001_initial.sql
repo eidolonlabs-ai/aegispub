@@ -1,4 +1,4 @@
--- AegisPub initial schema (compatible with PostgreSQL 15+ and SQLite 3.35+).
+-- AegisPub initial schema (PostgreSQL 15+).
 -- Pre-release: this file may still change. After the first deployment it is frozen and every
 -- change goes into a new numbered file (applied once, tracked in schema_migrations).
 
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS actor_avatars (
     actor_id TEXT PRIMARY KEY REFERENCES actors(id) ON DELETE CASCADE,
     content_type TEXT NOT NULL,
     etag TEXT NOT NULL,
-    data BLOB NOT NULL,
+    data BYTEA NOT NULL,
     updated_at TIMESTAMP NOT NULL
 );
 

@@ -25,9 +25,9 @@ AegisPub maintains strict ActivityPub URI compatibility with standard Fediverse 
 - **MCP Endpoint:** `/mcp` (Streamable HTTP JSON-RPC 2.0)
 - **OAuth Protected Resource Metadata (RFC 9728):** `/.well-known/oauth-protected-resource`
 
-## 2. Database Schema (PostgreSQL & SQLite)
+## 2. Database Schema (PostgreSQL 16+)
 
-All migrations are embedded via `embed.FS` and run automatically on startup. Both PostgreSQL (`pgx/v5`) and pure-Go SQLite (`modernc.org/sqlite`) are supported behind a unified `store.Store` interface. On PostgreSQL, sponsor-owned tables enforce **`FORCE ROW LEVEL SECURITY`** scoped per transaction via `Store.WithSponsorScope` (`SET LOCAL app.sponsor_id` / `app.rls_bypass`).
+All migrations are embedded via `embed.FS` and run automatically on startup against PostgreSQL (`pgx/v5`). Sponsor-owned tables enforce **`FORCE ROW LEVEL SECURITY`** scoped per transaction via `Store.WithSponsorScope` (`SET LOCAL app.sponsor_id` / `app.rls_bypass`).
 
 ### Core Tables
 
@@ -147,7 +147,7 @@ Load comes from federation fan-out, not from how many users there are:
 | Home-timeline fan-out (writing every post into every follower's timeline), causing heavy background queue backlogs | No timelines. Only notes addressed to local actors are stored. |
 | Caching remote media and transcoding video | Only local avatars are stored. Remote media is never fetched. |
 | Storing the federated timeline, full-text search, and the database bloat that follows | Out of scope (PRD §5). |
-| SQLite single-writer contention under concurrent federation load | Postgres for production. SQLite is only for development and small self-hosting. |
+| Single-writer embedded DB contention under concurrent federation & MCP load | PostgreSQL-only (`FOR UPDATE SKIP LOCKED` queues, connection pooling, and engine-level RLS). |
 | Extra moving parts (separate cache, job-queue, and search clusters) | A single binary plus Postgres. Durable queues live in Postgres. |
 
 ### 7.4 Required implementation properties

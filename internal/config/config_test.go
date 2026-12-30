@@ -6,18 +6,34 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 )
 
-func TestLoadFromEnvRejectsPlaceholderSecrets(t *testing.T) {
+func TestLoadFromEnvValidatesDatabaseAndSecrets(t *testing.T) {
+	const validPG = "postgres://aegispub:secret@localhost:5432/aegispub?sslmode=disable"
+	const validMaster = "a9f3e2d1c4b5a69788796a5b4c3d2e1f0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+	const validAdmin = "f1e2d3c4b5a69788796a5b4c3d2e1f0a1b2c3d4e5f607182"
+
+	// Missing, SQLite, plain-file, or malformed database URLs are rejected.
+	for _, badDB := range []string{"", "sqlite:///tmp/test.db", ":memory:", "aegispub.db", "postgres://[::1:bad"} {
+		t.Setenv("AEGIS_DATABASE_URL", badDB)
+		t.Setenv("AEGIS_MASTER_KEY", validMaster)
+		t.Setenv("AEGIS_ADMIN_API_KEY", validAdmin)
+		if _, err := config.LoadFromEnv(); err == nil {
+			t.Fatalf("expected LoadFromEnv to reject AEGIS_DATABASE_URL %q", badDB)
+		}
+	}
+
+	// Missing or placeholder master keys are rejected.
 	badMasters := []string{
+		"",
 		"REPLACE_WITH_64_HEX_CHARS_FROM_OPENSSL_RAND_HEX_32",
 		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"change-me-master-key",
 	}
 	for _, mk := range badMasters {
-		t.Setenv("AEGIS_DATABASE_URL", "sqlite:///tmp/test.db")
+		t.Setenv("AEGIS_DATABASE_URL", validPG)
 		t.Setenv("AEGIS_MASTER_KEY", mk)
-		t.Setenv("AEGIS_ADMIN_API_KEY", "a9f3e2d1c4b5a69788796a5b4c3d2e1f0a1b2c3d4e5f6071")
+		t.Setenv("AEGIS_ADMIN_API_KEY", validAdmin)
 		if _, err := config.LoadFromEnv(); err == nil {
-			t.Fatalf("expected LoadFromEnv to reject placeholder AEGIS_MASTER_KEY %q", mk)
+			t.Fatalf("expected LoadFromEnv to reject AEGIS_MASTER_KEY %q", mk)
 		}
 	}
 
@@ -26,19 +42,21 @@ func TestLoadFromEnvRejectsPlaceholderSecrets(t *testing.T) {
 		"change-me-admin-api-key-24chars",
 	}
 	for _, ak := range badAdmins {
-		t.Setenv("AEGIS_DATABASE_URL", ":memory:")
-		t.Setenv("AEGIS_MASTER_KEY", "")
+		t.Setenv("AEGIS_DATABASE_URL", validPG)
+		t.Setenv("AEGIS_MASTER_KEY", validMaster)
 		t.Setenv("AEGIS_ADMIN_API_KEY", ak)
 		if _, err := config.LoadFromEnv(); err == nil {
 			t.Fatalf("expected LoadFromEnv to reject placeholder AEGIS_ADMIN_API_KEY %q", ak)
 		}
 	}
 
-	// Valid random hex secrets succeed.
-	t.Setenv("AEGIS_DATABASE_URL", "sqlite:///tmp/test.db")
-	t.Setenv("AEGIS_MASTER_KEY", "a9f3e2d1c4b5a69788796a5b4c3d2e1f0a1b2c3d4e5f60718293a4b5c6d7e8f9")
-	t.Setenv("AEGIS_ADMIN_API_KEY", "f1e2d3c4b5a69788796a5b4c3d2e1f0a1b2c3d4e5f607182")
-	if _, err := config.LoadFromEnv(); err != nil {
-		t.Fatalf("expected valid config to load, got: %v", err)
+	// Valid Postgres URI and libpq keyword/value DSNs (e.g. Unix socket) succeed.
+	for _, okDB := range []string{validPG, "host=/var/run/postgresql dbname=aegispub user=aegispub"} {
+		t.Setenv("AEGIS_DATABASE_URL", okDB)
+		t.Setenv("AEGIS_MASTER_KEY", validMaster)
+		t.Setenv("AEGIS_ADMIN_API_KEY", validAdmin)
+		if _, err := config.LoadFromEnv(); err != nil {
+			t.Fatalf("expected valid config (%s) to load, got: %v", okDB, err)
+		}
 	}
 }

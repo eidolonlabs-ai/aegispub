@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/eidolonlabs-ai/aegispub/internal/store"
 )
 
 // Version is the semantic release version of AegisPub (overridable via -ldflags -X).
@@ -149,7 +150,7 @@ func LoadFromEnv() (*Config, error) {
 		Scheme:                 strings.ToLower(envOr("AEGIS_SCHEME", "https")),
 		HostDomain:             strings.ToLower(strings.TrimSpace(envOr("AEGIS_HOST_DOMAIN", "localhost:8080"))),
 		AccountDomain:          strings.ToLower(strings.TrimSpace(os.Getenv("AEGIS_ACCOUNT_DOMAIN"))),
-		DatabaseURL:            envOr("AEGIS_DATABASE_URL", "sqlite://aegispub.db"),
+		DatabaseURL:            strings.TrimSpace(os.Getenv("AEGIS_DATABASE_URL")),
 		AdminAPIKey:            strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
 		InstanceName:           envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
 		InstanceDescription:    envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
@@ -203,6 +204,10 @@ func LoadFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("invalid AEGIS_SCHEME %q (want http|https)", cfg.Scheme)
 	}
 
+	if err := store.ValidatePostgresDSN(cfg.DatabaseURL); err != nil {
+		return nil, fmt.Errorf("AEGIS_DATABASE_URL: %w", err)
+	}
+
 	if isPlaceholderSecret(cfg.AdminAPIKey) {
 		return nil, errors.New("AEGIS_ADMIN_API_KEY contains an unedited placeholder value; generate a fresh key with 'aegispub init-env' or 'openssl rand -hex 24'")
 	}
@@ -212,16 +217,7 @@ func LoadFromEnv() (*Config, error) {
 		return nil, errors.New("AEGIS_MASTER_KEY contains an unedited placeholder value; generate a fresh 32-byte key with 'aegispub init-env' or 'openssl rand -hex 32'")
 	}
 	if masterRaw == "" {
-		// An ephemeral key is only safe with an in-memory database: with a persistent database every
-		// sealed RSA key would become unreadable on the next restart.
-		if cfg.DatabaseURL != ":memory:" && cfg.DatabaseURL != "sqlite://:memory:" {
-			return nil, errors.New("AEGIS_MASTER_KEY is required (32-byte hex or passphrase) unless AEGIS_DATABASE_URL=:memory:")
-		}
-		buf := make([]byte, 32)
-		if _, err := rand.Read(buf); err != nil {
-			return nil, err
-		}
-		cfg.MasterKey = buf
+		return nil, errors.New("AEGIS_MASTER_KEY is required (32-byte hex or passphrase)")
 	} else if decoded, err := hex.DecodeString(masterRaw); err == nil && len(decoded) == 32 {
 		cfg.MasterKey = decoded
 	} else {

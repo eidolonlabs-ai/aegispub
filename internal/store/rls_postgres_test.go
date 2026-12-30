@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 )
@@ -12,13 +11,8 @@ import (
 // a WHERE sponsor_id clause — when executing under a NOBYPASSRLS runtime role inside
 // Store.WithSponsorScope.
 func TestPostgresRLSSponsorIsolation(t *testing.T) {
-	dsn := os.Getenv("AEGIS_TEST_POSTGRES_URL")
-	if dsn == "" {
-		t.Skip("set AEGIS_TEST_POSTGRES_URL to run PostgreSQL RLS isolation test")
-	}
-
 	ctx := context.Background()
-	st, err := Open(ctx, dsn)
+	st, err := openTestStore(ctx, t)
 	if err != nil {
 		t.Fatalf("open postgres store: %v", err)
 	}
@@ -28,9 +22,9 @@ func TestPostgresRLSSponsorIsolation(t *testing.T) {
 	// test DSN connects as a database superuser.
 	const rlsRole = "aegis_rls_test_runtime"
 	_, _ = st.db.ExecContext(ctx, `DO $$ BEGIN
-		IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '`+rlsRole+`') THEN
-			CREATE ROLE `+rlsRole+` NOLOGIN NOSUPERUSER NOBYPASSRLS;
-		END IF;
+		CREATE ROLE `+rlsRole+` NOLOGIN NOSUPERUSER NOBYPASSRLS;
+	EXCEPTION WHEN duplicate_object THEN
+		NULL;
 	END $$;`)
 	if _, err := st.db.ExecContext(ctx, `GRANT SELECT, INSERT, UPDATE, DELETE ON sponsors, actors, draft_notes, abuse_flags, audit_events, actor_tokens, media_attachments TO `+rlsRole); err != nil {
 		t.Fatalf("grant privileges to rls role: %v", err)

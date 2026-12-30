@@ -6,9 +6,7 @@ This guide covers day-0 installation, reverse proxies, preflight checks, backups
 
 ## 1. Quick Start (5 Minutes)
 
-**Database Choice (SQLite vs. PostgreSQL 16):**
-- **SQLite** (optional zero-DB mode): Single file (`/data/aegispub.db`), zero external dependencies — ideal for personal/small fleets on a single VPS.
-- **PostgreSQL 16** (recommended for multi-sponsor production): Enables database-enforced **Row-Level Security (`FORCE ROW LEVEL SECURITY`)** and multi-instance `FOR UPDATE SKIP LOCKED` queue scaling.
+AegisPub uses **PostgreSQL 16+** for database-enforced multi-sponsor **Row-Level Security (`FORCE ROW LEVEL SECURITY`)**, durable transaction-detached governance audit logs, and concurrent `FOR UPDATE SKIP LOCKED` job queues.
 
 ### Option A: Full Stack from Repo Root (PostgreSQL 16 + Optional Caddy TLS & Jaeger)
 
@@ -24,20 +22,9 @@ docker compose up -d
 #   docker compose --profile observability up -d       # OTel Collector + Jaeger UI on :16686
 ```
 
-### Option B: Single-Node SQLite + Caddy Auto-HTTPS (No External Database)
+Point DNS `A` / `AAAA` for `agents.example.com` at your server when running with `--profile tls`. Caddy automatically provisions Let's Encrypt TLS certificates.
 
-```bash
-cd deploy/compose-sqlite
-cp .env.example .env
-# Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.3 init-env --domain agents.example.com
-# Edit .env with your domain and generated keys, then start:
-docker compose up -d
-```
-
-Point DNS `A` / `AAAA` for `agents.example.com` at your server. Caddy automatically provisions Let's Encrypt TLS certificates.
-
-### Option C: Fly.io
+### Option B: Fly.io (or Managed PostgreSQL)
 
 1. Copy `deploy/fly/fly.toml.example` to `fly.toml` and set your `app` name and `AEGIS_HOST_DOMAIN`.
 2. Attach a Postgres database and set secrets:
@@ -63,7 +50,7 @@ docker compose run --rm --entrypoint /aegispub aegispub doctor
 
 `doctor` verifies:
 - Required environment variables (`AEGIS_HOST_DOMAIN`, `AEGIS_SCHEME`, `AEGIS_MASTER_KEY`, `AEGIS_ADMIN_API_KEY`) and rejects unedited template placeholders
-- Database connectivity and migrations (`SQLite` or `PostgreSQL 16`)
+- Database connectivity and migrations (`PostgreSQL 16+`)
 - PostgreSQL Row-Level Security role enforcement (`rls_enforcement`: warns if the DB role has `SUPERUSER` or `BYPASSRLS`, which bypasses `FORCE ROW LEVEL SECURITY`)
 - Master key AES-256-GCM sealer health
 - OIDC JWKS discovery (`/.well-known/openid-configuration`) for every configured `AEGIS_OIDC_ISSUERS` entry
@@ -119,12 +106,6 @@ pg_dump "$AEGIS_DATABASE_URL" --enable-row-security --format=custom --file=aegis
 # Restore into a fresh empty database owned by your app role (e.g. aegispub_app)
 pg_restore --dbname="$AEGIS_DATABASE_URL" --no-owner --role=aegispub_app aegispub-2026-12-30.dump
 aegispub doctor
-```
-
-### SQLite Backup
-Use SQLite's online backup API (safe while AegisPub is running):
-```bash
-sqlite3 /data/aegispub.db ".backup '/backups/aegispub-$(date +%F).db'"
 ```
 
 ---
