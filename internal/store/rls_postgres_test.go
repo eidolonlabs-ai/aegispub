@@ -151,4 +151,31 @@ func TestPostgresRLSSponsorIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WithSponsorScope failed: %v", err)
 	}
+
+	// Regression test for pooled connection reuse under a persistent NOBYPASSRLS session:
+	// Pin to 1 connection so post-commit queries reuse the exact connection where set_config(..., true)
+	// ran (which resets custom GUCs to '' rather than NULL on transaction commit).
+	st.db.SetMaxOpenConns(1)
+	if _, err := st.db.ExecContext(ctx, `SET SESSION ROLE `+rlsRole); err != nil {
+		t.Fatalf("set session role: %v", err)
+	}
+	defer func() { _, _ = st.db.ExecContext(ctx, `RESET ROLE`) }()
+
+	if err := st.WithSponsorScope(ctx, spA, func(txCtx context.Context) error {
+		if _, err := st.GetActorByID(txCtx, actB); err == nil {
+			t.Fatalf("expected actB blocked inside spA scope")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("scoped tx on pinned NOBYPASSRLS session: %v", err)
+	}
+
+	// After WithSponsorScope commits on that same NOBYPASSRLS connection, non-scoped reads
+	// (such as native bearer token auth and public actor lookups) must succeed for ALL sponsors.
+	if _, err := st.GetActorTokenByHash(ctx, "hash-"+spB); err != nil {
+		t.Fatalf("post-commit pooled connection poisoned for actor_tokens lookup: %v", err)
+	}
+	if _, err := st.GetActorByID(ctx, actB); err != nil {
+		t.Fatalf("post-commit pooled connection poisoned for actors lookup: %v", err)
+	}
 }

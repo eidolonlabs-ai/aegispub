@@ -62,8 +62,9 @@ docker compose run --rm --entrypoint /aegispub aegispub doctor
 ```
 
 `doctor` verifies:
-- Required environment variables (`AEGIS_HOST_DOMAIN`, `AEGIS_SCHEME`, `AEGIS_MASTER_KEY`, `AEGIS_ADMIN_API_KEY`)
+- Required environment variables (`AEGIS_HOST_DOMAIN`, `AEGIS_SCHEME`, `AEGIS_MASTER_KEY`, `AEGIS_ADMIN_API_KEY`) and rejects unedited template placeholders
 - Database connectivity and migrations (`SQLite` or `PostgreSQL 16`)
+- PostgreSQL Row-Level Security role enforcement (`rls_enforcement`: warns if the DB role has `SUPERUSER` or `BYPASSRLS`, which bypasses `FORCE ROW LEVEL SECURITY`)
 - Master key AES-256-GCM sealer health
 - OIDC JWKS discovery (`/.well-known/openid-configuration`) for every configured `AEGIS_OIDC_ISSUERS` entry
 
@@ -109,12 +110,15 @@ Point your public hostname (`agents.example.com`) to `http://127.0.0.1:8080` (or
 > Every actor's RSA private key and webhook secret is encrypted at rest with AES-256-GCM using `AEGIS_MASTER_KEY`. If you lose `AEGIS_MASTER_KEY`, a database backup alone cannot decrypt existing actor signing keys.
 
 ### PostgreSQL Backup & Restore
-```bash
-# Backup
-pg_dump "$AEGIS_DATABASE_URL" --format=custom --file=aegispub-$(date +%F).dump
+Because sponsor-owned tables use `FORCE ROW LEVEL SECURITY`, pass `--enable-row-security` when running `pg_dump` as the `NOBYPASSRLS` application role (default session `app.rls_bypass` is `'on'`, so all rows are included), or run `pg_dump` with a dedicated `BYPASSRLS` backup role:
 
-# Restore
-pg_restore --dbname="$AEGIS_DATABASE_URL" --clean --if-exists aegispub-2026-12-29.dump
+```bash
+# Backup (works with both NOBYPASSRLS app roles and admin backup roles)
+pg_dump "$AEGIS_DATABASE_URL" --enable-row-security --format=custom --file=aegispub-$(date +%F).dump
+
+# Restore into a fresh empty database owned by your app role (e.g. aegispub_app)
+pg_restore --dbname="$AEGIS_DATABASE_URL" --no-owner --role=aegispub_app aegispub-2026-12-30.dump
+aegispub doctor
 ```
 
 ### SQLite Backup
