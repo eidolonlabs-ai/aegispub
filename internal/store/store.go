@@ -91,9 +91,13 @@ func (s *Store) q(ctx context.Context) sqlQuerier {
 	return s.db
 }
 
-// WithoutTx returns a context detached from any active Store transaction so out-of-band records
-// (such as governance denial audit logs) survive transaction rollbacks.
-func WithoutTx(ctx context.Context) context.Context {
+// WithoutTx returns a context detached from any active Store transaction on PostgreSQL so
+// out-of-band records (such as governance denial audit logs) survive transaction rollbacks.
+// On single-connection SQLite it returns ctx unchanged to avoid pool deadlock.
+func (s *Store) WithoutTx(ctx context.Context) context.Context {
+	if !s.isPG {
+		return ctx
+	}
 	if _, ok := ctx.Value(txCtxKey{}).(*sql.Tx); !ok {
 		return ctx
 	}

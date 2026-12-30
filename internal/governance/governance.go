@@ -499,7 +499,7 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 	})
 	if err != nil {
 		if denialReason != "" {
-			e.RecordAudit(store.WithoutTx(ctx), reqID, p, "actor.provision", "actor", handle, "denied", denialReason, nil)
+			e.RecordAudit(e.Store.WithoutTx(ctx), reqID, p, "actor.provision", "actor", handle, "denied", denialReason, nil)
 		}
 		return nil, err
 	}
