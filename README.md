@@ -116,7 +116,6 @@ aegispub migrate archive \
 - [Product Requirements Document (PRD)](docs/PRD.md)
 - [Technical Specification (SPEC)](docs/SPEC.md)
 - [System Architecture](docs/ARCHITECTURE.md)
-- [Live Verification & Cutover Runbook](docs/CUTOVER_RUNBOOK.md)
 
 ## License
 

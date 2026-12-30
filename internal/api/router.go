@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /users/{handle}/following", s.handleFollowingCollection)
 	mux.HandleFunc("GET /users/{handle}/notes/{id}", s.handleNoteGet)
 	// Preserve migrated legacy status permalinks (/users/{handle}/statuses/{id}).
+	// Legacy /@{handle}/statuses/{id} redirects are handled in withLegacyStatusRedirects to avoid ServeMux wildcard conflicts.
 	mux.HandleFunc("GET /users/{handle}/statuses/{id}", s.handleNoteGet)
 	mux.HandleFunc("POST /users/{handle}/inbox", func(w http.ResponseWriter, r *http.Request) {
 		s.AP.HandleInbox(w, r, r.PathValue("handle"))
@@ -173,7 +175,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/audit-events", s.handleAdminAuditEvents)
 
 	return otelhttp.NewHandler(
-		withRequestID(s.withAccessLog(withRecover(s.withSecurityHeaders(s.withPublicRateLimit(mux))))),
+		withRequestID(s.withAccessLog(withRecover(s.withSecurityHeaders(s.withPublicRateLimit(s.withLegacyStatusRedirects(mux)))))),
 		"aegispub.http",
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return r.URL.Path != "/healthz" && r.URL.Path != "/readyz"
@@ -627,6 +629,29 @@ func (s *Server) handleAtProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Web.HandleProfile(w, r, actor)
+}
+
+// withLegacyStatusRedirects redirects GoToSocial/Mastodon browser status permalinks
+// (/@{handle}/statuses/{id}) to AegisPub's canonical migrated status path (/users/{handle}/statuses/{id}).
+func (s *Server) withLegacyStatusRedirects(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/@") {
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+			if len(parts) == 3 && parts[1] == "statuses" {
+				handle := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(parts[0], "@")))
+				noteID := strings.TrimSpace(parts[2])
+				if handle != "" && noteID != "" {
+					target := "/users/" + url.PathEscape(handle) + "/statuses/" + url.PathEscape(noteID)
+					if r.URL.RawQuery != "" {
+						target += "?" + r.URL.RawQuery
+					}
+					http.Redirect(w, r, target, http.StatusMovedPermanently)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleActorGet(w http.ResponseWriter, r *http.Request) {
