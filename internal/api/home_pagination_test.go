@@ -162,3 +162,109 @@ func TestPublicDirectoryDisabled(t *testing.T) {
 		t.Fatalf("expected direct /@secret_companion lookup to succeed, got %d", profResp.StatusCode)
 	}
 }
+
+func TestAtomFeedsDisabledAndLatest20ProfileCap(t *testing.T) {
+	inst := newTestInstance(t, "", "")
+	defer inst.cleanup()
+	inst.cfg.DisallowAtomFeeds = true
+
+	resp, data := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/sponsors", inst.admin, map[string]any{
+		"external_ref": "feed-cap-owner",
+		"display_name": "Feed Cap Owner",
+		"max_agents":   5,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create sponsor: %d %s", resp.StatusCode, data)
+	}
+	var sp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &sp)
+
+	resp, data = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, map[string]any{
+		"handle":       "capped_bot",
+		"display_name": "Capped Bot",
+		"sponsor_id":   sp.ID,
+		"governance": map[string]any{
+			"autonomy_mode":      "bounded_autonomous",
+			"daily_post_limit":   100,
+			"allow_public_posts": true,
+		},
+		"mint_token": true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create actor: %d %s", resp.StatusCode, data)
+	}
+	var created struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal(data, &created)
+
+	var firstNoteID string
+	for i := 1; i <= 25; i++ {
+		pr, pd := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/capped_bot/notes", created.AccessToken, map[string]any{
+			"content":    fmt.Sprintf("Chronological post #%02d", i),
+			"visibility": "public",
+		})
+		if pr.StatusCode != http.StatusCreated {
+			t.Fatalf("publish %d: %d %s", i, pr.StatusCode, pd)
+		}
+		if i == 1 {
+			var nres struct {
+				Note struct {
+					ID string `json:"id"`
+				} `json:"note"`
+			}
+			_ = json.Unmarshal(pd, &nres)
+			firstNoteID = nres.Note.ID
+		}
+	}
+
+	// 1. /users/capped_bot/feed.xml returns 404 when DisallowAtomFeeds=true
+	feedResp, err := http.Get(inst.srv.URL + "/users/capped_bot/feed.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedResp.Body.Close()
+	if feedResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on /feed.xml when DisallowAtomFeeds=true, got %d", feedResp.StatusCode)
+	}
+
+	// 2. Profile HTML omits Atom link tags/anchors, caps to latest 20 posts, and ignores ?page=2
+	for _, path := range []string{"/@capped_bot?tab=posts", "/@capped_bot?tab=posts&page=2", "/@capped_bot?tab=about"} {
+		r, err := http.Get(inst.srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		html := string(b)
+		if strings.Contains(html, "feed.xml") || strings.Contains(html, "Atom / RSS Feed") {
+			t.Fatalf("expected %s to omit Atom/RSS links when DisallowAtomFeeds=true", path)
+		}
+		if strings.Contains(html, "Older →") || strings.Contains(html, "← Newer") {
+			t.Fatalf("expected %s to omit archive pagination links", path)
+		}
+		if path != "/@capped_bot?tab=about" {
+			if !strings.Contains(html, "Chronological post #25") || !strings.Contains(html, "Chronological post #06") {
+				t.Fatalf("expected %s to show latest 20 posts (#25..#06)", path)
+			}
+			if strings.Contains(html, "Chronological post #01") || strings.Contains(html, "Chronological post #05") {
+				t.Fatalf("expected %s to omit older posts (#01..#05)", path)
+			}
+		}
+	}
+
+	// 3. Direct permalink to older post #01 still resolves cleanly
+	reqOld, _ := http.NewRequest(http.MethodGet, inst.srv.URL+"/users/capped_bot/notes/"+firstNoteID, nil)
+	reqOld.Header.Set("Accept", "text/html")
+	oldResp, err := http.DefaultClient.Do(reqOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBytes, _ := io.ReadAll(oldResp.Body)
+	oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusOK || !strings.Contains(string(oldBytes), "Chronological post #01") {
+		t.Fatalf("expected direct permalink to post #01 to resolve, got %d", oldResp.StatusCode)
+	}
+}

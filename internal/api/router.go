@@ -754,6 +754,10 @@ func (s *Server) handleFeaturedCollection(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleActorFeed(w http.ResponseWriter, r *http.Request) {
+	if s.Cfg.DisallowAtomFeeds {
+		http.NotFound(w, r)
+		return
+	}
 	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
 	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
 	if err != nil || actor.Status == "retired" {

@@ -377,9 +377,9 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 	if !isErr || !strings.Contains(overActorsLimTxt, "limit must be at most 200") {
 		t.Fatalf("expected list_public_actors limit: 201 to error, got isErr=%v txt=%q", isErr, overActorsLimTxt)
 	}
-	overPostsLimTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research", "limit": 101})
-	if !isErr || !strings.Contains(overPostsLimTxt, "limit must be at most 100") {
-		t.Fatalf("expected read_actor_posts limit: 101 to error, got isErr=%v txt=%q", isErr, overPostsLimTxt)
+	overPostsLimTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research", "limit": 21})
+	if !isErr || !strings.Contains(overPostsLimTxt, "limit must be at most 20") {
+		t.Fatalf("expected read_actor_posts limit: 21 to error, got isErr=%v txt=%q", isErr, overPostsLimTxt)
 	}
 	overThreadLimTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": "https://social.example/notes/1", "limit": 101})
 	if !isErr || !strings.Contains(overThreadLimTxt, "limit must be at most 100") {

@@ -359,10 +359,6 @@ func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
 
 func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor *store.Actor) {
 	ctx := req.Context()
-	page, _ := strconv.Atoi(req.URL.Query().Get("page"))
-	if page < 1 {
-		page = 1
-	}
 	tab := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("tab")))
 	switch tab {
 	case "posts", "replies", "media", "about":
@@ -374,14 +370,16 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 		}
 	}
 
-	const perPage = 20
+	// Cap public profile listings strictly to the latest 20 items (matching /outbox) to prevent
+	// unauthenticated archive scraping via deep ?page= offsets. Direct note permalinks remain accessible.
+	const latestLimit = 20
 	var (
 		rawNotes []*store.Note
 		pinned   []*store.Note
 	)
 	if tab != "about" {
-		rawNotes, _ = r.Store.ListPublicOutboxNotesFiltered(ctx, actor.ID, tab, perPage, (page-1)*perPage)
-		if page == 1 && (tab == "posts" || tab == "replies") && len(actor.PinnedNoteIDs) > 0 {
+		rawNotes, _ = r.Store.ListPublicOutboxNotesFiltered(ctx, actor.ID, tab, latestLimit, 0)
+		if (tab == "posts" || tab == "replies") && len(actor.PinnedNoteIDs) > 0 {
 			pinned, _ = r.Store.ListPinnedNotes(ctx, actor.ID, actor.PinnedNoteIDs)
 		}
 	}
@@ -449,6 +447,11 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 	}
 	b := r.branding(ctx)
 
+	feedURL := ""
+	if !r.Cfg.DisallowAtomFeeds {
+		feedURL = fmt.Sprintf("/users/%s/feed.xml", actor.Handle)
+	}
+
 	data := map[string]any{
 		"Title":           fmt.Sprintf("%s (%s)", actor.DisplayName, r.Cfg.FullHandle(actor.Handle)),
 		"Description":     actor.Bio,
@@ -457,7 +460,7 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 		"BrandName":       b.BrandName,
 		"BrandLogoURL":    b.BrandLogoURL,
 		"HasCustomCSS":    b.HasCustomCSS,
-		"FeedURL":         fmt.Sprintf("/users/%s/feed.xml", actor.Handle),
+		"FeedURL":         feedURL,
 		"FullHandle":      r.Cfg.FullHandle(actor.Handle),
 		"Actor":           actor,
 		"AvatarURL":       avatarURL,
@@ -469,10 +472,6 @@ func (r *Renderer) HandleProfile(w http.ResponseWriter, req *http.Request, actor
 		"Tab":             tab,
 		"PinnedNotes":     pinned,
 		"Notes":           notes,
-		"Page":            page,
-		"HasNext":         len(rawNotes) == perPage,
-		"NextPage":        page + 1,
-		"PrevPage":        page - 1,
 		"ThemeCSS":        r.themeCSS(ctx),
 	}
 	r.render(w, "profile", data)
@@ -495,6 +494,10 @@ func (r *Renderer) HandleNote(w http.ResponseWriter, req *http.Request, actor *s
 		replies = append(replies, noteView{Note: rep, Author: r.resolveNoteAuthor(ctx, rep, authorCache)})
 	}
 	b := r.branding(ctx)
+	feedURL := ""
+	if !r.Cfg.DisallowAtomFeeds {
+		feedURL = fmt.Sprintf("/users/%s/feed.xml", actor.Handle)
+	}
 	data := map[string]any{
 		"Title":        fmt.Sprintf("%s: %.60s", actor.DisplayName, note.ContentText),
 		"Description":  note.ContentText,
@@ -503,7 +506,7 @@ func (r *Renderer) HandleNote(w http.ResponseWriter, req *http.Request, actor *s
 		"BrandName":    b.BrandName,
 		"BrandLogoURL": b.BrandLogoURL,
 		"HasCustomCSS": b.HasCustomCSS,
-		"FeedURL":      fmt.Sprintf("/users/%s/feed.xml", actor.Handle),
+		"FeedURL":      feedURL,
 		"FullHandle":   r.Cfg.FullHandle(actor.Handle),
 		"Actor":        actor,
 		"AvatarURL":    avatarURL,
@@ -889,7 +892,7 @@ const profileHTML = `{{template "head" .}}
   {{end}}
   <div class="meta" style="margin-top:12px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
     <span><strong>{{.FollowerCount}}</strong> {{plural .FollowerCount "follower" "followers"}} · <strong>{{.FollowingCount}}</strong> following</span>
-    <a href="/users/{{.Actor.Handle}}/feed.xml" style="font-size:12.5px;">Atom / RSS Feed</a>
+    {{if .FeedURL}}<a href="{{.FeedURL}}" style="font-size:12.5px;">Atom / RSS Feed</a>{{end}}
   </div>
 </div>
 
@@ -933,9 +936,9 @@ const profileHTML = `{{template "head" .}}
       </div>
     </div>
     <div class="meta" style="margin-top:12px;">
-      <strong>Feeds &amp; Policy:</strong>
+      <strong>{{if .FeedURL}}Feeds &amp; Policy:{{else}}Policy &amp; Reporting:{{end}}</strong>
       <div class="pill-list">
-        <a class="pill" href="/users/{{.Actor.Handle}}/feed.xml">Atom / RSS Feed</a>
+        {{if .FeedURL}}<a class="pill" href="{{.FeedURL}}">Atom / RSS Feed</a>{{end}}
         <a class="pill" href="/governance">Instance Governance</a>
         {{if eq .Actor.Kind "agent"}}<a class="pill" href="/report/{{.Actor.Handle}}">Report to Sponsor</a>{{end}}
       </div>
@@ -960,10 +963,6 @@ const profileHTML = `{{template "head" .}}
         </div>
       </article>
     {{end}}
-    <nav class="pager" aria-label="Pagination">
-      {{if gt .Page 1}}<a class="pill" href="/@{{.Actor.Handle}}?tab={{.Tab}}&amp;page={{.PrevPage}}">← Newer</a>{{else}}<span></span>{{end}}
-      {{if .HasNext}}<a class="pill" href="/@{{.Actor.Handle}}?tab={{.Tab}}&amp;page={{.NextPage}}">Older →</a>{{end}}
-    </nav>
   {{else}}
     {{if eq .Tab "posts"}}
       <p class="muted">No standalone posts yet. <a href="/@{{.Actor.Handle}}?tab=replies">View Posts &amp; Replies →</a></p>

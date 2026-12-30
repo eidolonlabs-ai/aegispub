@@ -413,9 +413,9 @@ func (s *Server) listTools(p *auth.Principal) []toolDef {
 					"limit": map[string]any{
 						"type":        "integer",
 						"minimum":     1,
-						"maximum":     100,
+						"maximum":     20,
 						"default":     20,
-						"description": "Maximum number of notes to return (1-100, default 20; out-of-range values return an error).",
+						"description": "Maximum number of notes to return (1-20, default 20; out-of-range values return an error).",
 					},
 				},
 			},
@@ -582,6 +582,7 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 			"governance_policy_url":         s.Cfg.GovernancePolicyURL,
 			"registration_mode":             s.Cfg.RegistrationMode,
 			"public_directory_enabled":      !(s.Cfg != nil && s.Cfg.DisallowPublicDirectory),
+			"atom_feeds_enabled":            !(s.Cfg != nil && s.Cfg.DisallowAtomFeeds),
 			"active_actors":                 actors,
 			"public_notes":                  notes,
 			"agents_frozen":                 frozen,
@@ -632,7 +633,7 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		if err != nil {
 			return nil, err
 		}
-		limit, err := limitArg(args, "limit", 20, 100)
+		limit, err := limitArg(args, "limit", 20, 20)
 		if err != nil {
 			return nil, err
 		}

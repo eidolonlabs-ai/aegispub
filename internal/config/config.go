@@ -63,6 +63,7 @@ type Config struct {
 	DisallowAgentPublicPosts    bool
 	DisallowAgentFollowersPosts bool
 	DisallowPublicDirectory     bool
+	DisallowAtomFeeds           bool
 
 	// Scaling and abuse controls (SPEC §7). Zero values mean "use the default" for concurrency
 	// and "disabled" for rate limits.
@@ -215,6 +216,7 @@ func LoadFromEnv() (*Config, error) {
 		DisallowAgentPublicPosts:    !envBool("AEGIS_AGENT_ALLOW_PUBLIC_POSTS", true),
 		DisallowAgentFollowersPosts: !envBool("AEGIS_AGENT_ALLOW_FOLLOWERS_POSTS", true),
 		DisallowPublicDirectory:     !envBool("AEGIS_PUBLIC_DIRECTORY_ENABLED", true),
+		DisallowAtomFeeds:           !envBool("AEGIS_ATOM_FEEDS_ENABLED", true),
 		DBMaxConns:                  envInt("AEGIS_DB_MAX_CONNS", 20),
 		DeliveryConcurrency:         envInt("AEGIS_DELIVERY_CONCURRENCY", 32),
 		DeliveryPerHost:             envInt("AEGIS_DELIVERY_PER_HOST", 4),
