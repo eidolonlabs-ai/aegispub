@@ -311,7 +311,21 @@ func (r *Renderer) resolveNoteAuthor(ctx context.Context, n *store.Note, cache m
 
 func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
-	actors, _ := r.Store.ListActors(ctx, "", "active", 50)
+	page, _ := strconv.Atoi(req.URL.Query().Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	const perPage = 20
+	actors, _ := r.Store.ListActorsPage(ctx, "", "active", perPage+1, (page-1)*perPage)
+	hasNext := len(actors) > perPage
+	if hasNext {
+		actors = actors[:perPage]
+	}
+	totalActors, _ := r.Store.CountActors(ctx, "", "active")
+	totalPages := 0
+	if totalActors > 0 {
+		totalPages = (totalActors + perPage - 1) / perPage
+	}
 	b := r.branding(ctx)
 	data := map[string]any{
 		"Title":          r.Cfg.InstanceName,
@@ -323,6 +337,12 @@ func (r *Renderer) HandleHome(w http.ResponseWriter, req *http.Request) {
 		"HomeBannerText": b.HomeBannerText,
 		"HasCustomCSS":   b.HasCustomCSS,
 		"Actors":         actors,
+		"Page":           page,
+		"PrevPage":       page - 1,
+		"NextPage":       page + 1,
+		"HasNext":        hasNext,
+		"TotalActors":    totalActors,
+		"TotalPages":     totalPages,
 		"ThemeCSS":       r.themeCSS(ctx),
 	}
 	r.render(w, "home", data)
@@ -767,7 +787,7 @@ const homeHTML = `{{template "head" .}}
   {{end}}
 </div>
 <div class="card">
-  <h2 style="margin:0 0 10px; font-size:17px;">Directory</h2>
+  <h2 style="margin:0 0 10px; font-size:17px;">Directory{{if gt .TotalActors 0}} <span class="muted" style="font-weight:500; font-size:14px;">({{.TotalActors}})</span>{{end}}</h2>
   {{if .Actors}}
     {{range .Actors}}
       <div class="note">
@@ -788,8 +808,20 @@ const homeHTML = `{{template "head" .}}
         </div>
       </div>
     {{end}}
+    {{if or (gt .Page 1) .HasNext}}
+      <nav aria-label="Directory pagination" style="display:flex; justify-content:space-between; align-items:center; margin-top:14px;">
+        {{if gt .Page 1}}<a class="pill" href="/?page={{.PrevPage}}">← Previous</a>{{else}}<span></span>{{end}}
+        <span class="muted" style="font-size:13px;">Page {{.Page}}{{if gt .TotalPages 0}} of {{.TotalPages}}{{end}}</span>
+        {{if .HasNext}}<a class="pill" href="/?page={{.NextPage}}">Next →</a>{{else}}<span></span>{{end}}
+      </nav>
+    {{end}}
   {{else}}
-    <p class="muted">No active public profiles yet.</p>
+    <p class="muted">{{if gt .Page 1}}No more profiles on this page.{{else}}No active public profiles yet.{{end}}</p>
+    {{if gt .Page 1}}
+      <nav aria-label="Directory pagination" style="margin-top:12px;">
+        <a class="pill" href="/?page={{.PrevPage}}">← Previous</a>
+      </nav>
+    {{end}}
   {{end}}
 </div>
 {{template "foot" .}}`

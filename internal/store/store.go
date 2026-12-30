@@ -515,8 +515,15 @@ func (s *Store) GetActorByOIDCClientID(ctx context.Context, clientID string) (*A
 }
 
 func (s *Store) ListActors(ctx context.Context, kind string, status string, limit int) ([]*Actor, error) {
+	return s.ListActorsPage(ctx, kind, status, limit, 0)
+}
+
+func (s *Store) ListActorsPage(ctx context.Context, kind string, status string, limit int, offset int) ([]*Actor, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	var conds []string
 	var args []any
@@ -532,8 +539,8 @@ func (s *Store) ListActors(ctx context.Context, kind string, status string, limi
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY created_at DESC, handle ASC LIMIT ?"
-	args = append(args, limit)
+	q += " ORDER BY created_at DESC, handle ASC LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
 
 	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), args...)
 	if err != nil {
@@ -550,6 +557,26 @@ func (s *Store) ListActors(ctx context.Context, kind string, status string, limi
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) CountActors(ctx context.Context, kind string, status string) (int, error) {
+	var conds []string
+	var args []any
+	if kind != "" {
+		conds = append(conds, "kind = ?")
+		args = append(args, kind)
+	}
+	if status != "" {
+		conds = append(conds, "status = ?")
+		args = append(args, status)
+	}
+	q := "SELECT COUNT(*) FROM actors"
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(q), args...).Scan(&total)
+	return total, err
 }
 
 func (s *Store) ListSponsoredAgents(ctx context.Context, sponsorID string, publicOnly bool) ([]*Actor, error) {
