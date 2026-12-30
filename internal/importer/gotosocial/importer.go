@@ -116,7 +116,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		       actor_type, locked,
 		       COALESCE(CAST(private_key AS TEXT), ''), CAST(public_key AS TEXT), public_key_uri,
 		       COALESCE(CAST(also_known_as_uris AS TEXT), ''), COALESCE(moved_to_uri, ''),
-		       suspended_at
+		       suspended_at, created_at
 		FROM accounts
 		WHERE domain IS NULL OR domain = ''`)
 	if err != nil {
@@ -127,14 +127,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		actorType                                       int
 		locked                                          bool
 		privJSON, pubJSON, pubKeyURI, akaRaw, movedTo   string
-		suspendedAt                                     sql.NullTime
+		suspendedAt, createdAt                          sql.NullTime
 	}
 	var locals []localRow
 	for rows.Next() {
 		var r localRow
 		if err := rows.Scan(&r.gtsID, &r.username, &r.displayName, &r.noteHTML, &r.noteRaw,
 			&r.actorType, &r.locked, &r.privJSON, &r.pubJSON, &r.pubKeyURI,
-			&r.akaRaw, &r.movedTo, &r.suspendedAt); err != nil {
+			&r.akaRaw, &r.movedTo, &r.suspendedAt, &r.createdAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -189,6 +189,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		if pubKeyURI == "" {
 			pubKeyURI = cfg.PublicKeyURI(handle)
 		}
+		var actorCreatedAt time.Time
+		if r.createdAt.Valid {
+			actorCreatedAt = r.createdAt.Time.UTC()
+		}
 		actor := &store.Actor{
 			ID:                        actorID,
 			Handle:                    handle,
@@ -205,6 +209,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			Status:                    "active",
 			ManuallyApprovesFollowers: r.locked,
 			Governance:                store.DefaultAgentGovernance(),
+			CreatedAt:                 actorCreatedAt,
 		}
 		if err := dst.CreateActor(ctx, actor); err != nil {
 			rep.Skipped = append(rep.Skipped, handle+" (create: "+err.Error()+")")
@@ -346,6 +351,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	// Note: GoToSocial 0.22+ has no `local` column on `statuses`; identify local posts by joining `accounts`
 	// where `domain IS NULL OR domain = ''` (compatible with both GTS 0.19.x and 0.22.x+).
 	gtsStatusToNote := map[string]struct{ noteID, actorID string }{}
+	uriToBotHops := map[string]int{}
 	sRows, err := src.QueryContext(ctx, `
 		SELECT s.id, s.account_id, s.uri, COALESCE(s.account_uri, ''), COALESCE(s.in_reply_to_uri, ''),
 		       COALESCE(s.content, ''), COALESCE(s.text, ''), COALESCE(s.content_warning, ''),
@@ -381,6 +387,16 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		if plain == "" {
 			continue
 		}
+		isBot := gtsIDIsAgent[gtsAcctID]
+		botHopCount := 0
+		if isBot {
+			botHopCount = 1
+			if inReplyTo != "" {
+				if parentHops, ok := uriToBotHops[inReplyTo]; ok && parentHops > 0 {
+					botHopCount = parentHops + 1
+				}
+			}
+		}
 		noteID := uuid.NewString()
 		if err := dst.CreateNote(ctx, &store.Note{
 			ID:                noteID,
@@ -393,12 +409,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			ContentHTML:       contentHTML,
 			ContentText:       plain,
 			SummaryCW:         cw,
-			SenderIsBot:       gtsIDIsAgent[gtsAcctID],
+			BotHopCount:       botHopCount,
+			SenderIsBot:       isBot,
 			TrustTier:         "local",
 			SignatureVerified: true,
 			CreatedAt:         createdAt.UTC(),
 		}); err == nil {
 			gtsStatusToNote[gtsStatusID] = struct{ noteID, actorID string }{noteID, localID}
+			uriToBotHops[uri] = botHopCount
 			rep.NotesImported++
 		}
 	}

@@ -100,7 +100,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		       COALESCE(actor_type, 'Person'), locked,
 		       COALESCE(private_key, ''), COALESCE(public_key, ''),
 		       COALESCE(CAST(fields AS TEXT), ''), COALESCE(CAST(also_known_as AS TEXT), ''),
-		       COALESCE(avatar_file_name, ''), suspended_at
+		       COALESCE(avatar_file_name, ''), suspended_at, created_at
 		FROM accounts
 		WHERE domain IS NULL OR domain = ''`)
 	if err != nil {
@@ -110,14 +110,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		mastoID, username, displayName, noteHTML, actorType string
 		locked                                              bool
 		privPEM, pubPEM, fieldsJSON, akaRaw, avatarFile     string
-		suspendedAt                                         sql.NullTime
+		suspendedAt, createdAt                              sql.NullTime
 	}
 	var locals []localRow
 	for rows.Next() {
 		var r localRow
 		if err := rows.Scan(&r.mastoID, &r.username, &r.displayName, &r.noteHTML,
 			&r.actorType, &r.locked, &r.privPEM, &r.pubPEM,
-			&r.fieldsJSON, &r.akaRaw, &r.avatarFile, &r.suspendedAt); err != nil {
+			&r.fieldsJSON, &r.akaRaw, &r.avatarFile, &r.suspendedAt, &r.createdAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -130,6 +130,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 
 	mastoIDToLocalID := map[string]string{}
 	mastoIDToHandle := map[string]string{}
+	mastoIDIsAgent := map[string]bool{}
 
 	for _, r := range locals {
 		handle := strings.ToLower(strings.TrimSpace(r.username))
@@ -173,6 +174,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		bio := activitypub.StripHTML(r.noteHTML)
 		fields := parseMastodonFields(r.fieldsJSON)
 
+		var actorCreatedAt time.Time
+		if r.createdAt.Valid {
+			actorCreatedAt = r.createdAt.Time.UTC()
+		}
 		actor := &store.Actor{
 			ID:                        actorID,
 			Handle:                    handle,
@@ -189,6 +194,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			Status:                    "active",
 			ManuallyApprovesFollowers: r.locked,
 			Governance:                store.DefaultAgentGovernance(),
+			CreatedAt:                 actorCreatedAt,
 		}
 		if err := dst.CreateActor(ctx, actor); err != nil {
 			rep.Skipped = append(rep.Skipped, handle+" (create: "+err.Error()+")")
@@ -196,6 +202,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 		mastoIDToLocalID[r.mastoID] = actorID
 		mastoIDToHandle[r.mastoID] = handle
+		mastoIDIsAgent[r.mastoID] = kind == "agent"
 		rep.LocalActorsImported++
 		if kind == "agent" {
 			rep.AgentsImported++
@@ -316,6 +323,11 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			if plain == "" {
 				continue
 			}
+			isBot := mastoIDIsAgent[accID]
+			botHopCount := 0
+			if isBot {
+				botHopCount = 1
+			}
 			if err := dst.CreateNote(ctx, &store.Note{
 				ID:                stID,
 				URI:               uri,
@@ -326,6 +338,8 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				ContentHTML:       "<p>" + html.EscapeString(plain) + "</p>",
 				ContentText:       plain,
 				SummaryCW:         strings.TrimSpace(cw),
+				BotHopCount:       botHopCount,
+				SenderIsBot:       isBot,
 				TrustTier:         "local",
 				SignatureVerified: true,
 				CreatedAt:         createdAt.UTC(),

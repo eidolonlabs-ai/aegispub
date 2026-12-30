@@ -58,7 +58,8 @@ func TestMastodonImportPreservesKeysFollowersStatusesAndAvatars(t *testing.T) {
 		fields TEXT,
 		also_known_as TEXT,
 		avatar_file_name TEXT,
-		suspended_at TIMESTAMP
+		suspended_at TIMESTAMP,
+		created_at TIMESTAMP
 	);
 	CREATE TABLE follows (
 		id BIGINT PRIMARY KEY,

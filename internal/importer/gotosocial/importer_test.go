@@ -23,7 +23,7 @@ CREATE TABLE accounts (
 	display_name TEXT, note TEXT, note_raw TEXT, actor_type INTEGER NOT NULL,
 	locked BOOLEAN NOT NULL DEFAULT true, private_key TEXT, public_key TEXT NOT NULL,
 	public_key_uri TEXT NOT NULL, inbox_uri TEXT, shared_inbox_uri TEXT,
-	also_known_as_uris TEXT, moved_to_uri TEXT, suspended_at TIMESTAMP
+	also_known_as_uris TEXT, moved_to_uri TEXT, suspended_at TIMESTAMP, created_at TIMESTAMP
 );
 CREATE TABLE follows (
 	id TEXT PRIMARY KEY, uri TEXT NOT NULL, account_id TEXT NOT NULL, target_account_id TEXT NOT NULL
@@ -64,30 +64,34 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	elenaCreated := time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC)
 	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
-		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
 	// Service (bot) companion, Person admin, Application instance actor, suspended bot, remote follower.
 	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "<p>Companion &amp; friend</p>", "Companion & friend",
 		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
-		nil, nil, "{https://old.example/users/elena}", nil)
+		nil, nil, "{https://old.example/users/elena}", nil, elenaCreated)
 	exec(ins, "G2", "admin", nil, "https://agents.example.com/users/admin", "", "", "", 4, true,
-		gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key", nil, nil, nil, nil)
+		gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key", nil, nil, nil, nil, nil)
 	exec(ins, "G3", "agents.example.com", nil, "https://agents.example.com/users/agents.example.com", "", "", "", 1, false,
-		gtsKeyJSON(t, instKey), gtsKeyJSON(t, &instKey.PublicKey), "https://agents.example.com/users/agents.example.com/main-key", nil, nil, nil, nil)
+		gtsKeyJSON(t, instKey), gtsKeyJSON(t, &instKey.PublicKey), "https://agents.example.com/users/agents.example.com/main-key", nil, nil, nil, nil, nil)
 	exec(ins, "G4", "oldbot", nil, "https://agents.example.com/users/oldbot", "", "", "", 5, false,
-		gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/oldbot/main-key", nil, nil, nil, time.Now().UTC())
+		gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/oldbot/main-key", nil, nil, nil, time.Now().UTC(), nil)
 	exec(ins, "R1", "Alex", "remote.example", "https://remote.example/users/Alex", "Alex", "", "", 4, false,
 		nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/Alex#main-key",
-		"https://remote.example/users/Alex/inbox", "https://remote.example/inbox", nil, nil)
+		"https://remote.example/users/Alex/inbox", "https://remote.example/inbox", nil, nil, nil)
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F1', 'https://remote.example/follows/1', 'R1', 'G1')`)
 	// Local-to-local follow (admin follows elena) must be preserved on both ends (inbound + outbound).
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F2', 'https://agents.example.com/follows/2', 'G2', 'G1')`)
 	// Local status without a `local` column + a remote status that must be ignored.
+	t0 := time.Now().UTC().Add(-10 * time.Minute)
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, $1)`, time.Now().UTC())
+		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, $1)`, t0)
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Remote</p>', 'Remote', '', 1, $1)`, time.Now().UTC())
+		VALUES ('S1B', 'G1', 'https://agents.example.com/users/elena/statuses/S1B', 'https://agents.example.com/users/elena', 'https://agents.example.com/users/elena/statuses/S1', '', '<p>Follow up</p>', 'Follow up', '', 1, $1)`, t0.Add(time.Minute))
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Remote</p>', 'Remote', '', 1, $1)`, t0)
 
 	dst, err := storetest.Open(ctx, t)
 	if err != nil {
@@ -103,13 +107,16 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	if rep.LocalActorsImported != 2 || rep.AgentsImported != 1 || rep.HumansImported != 1 ||
 		rep.RetiredImported != 1 || rep.RemoteActorsImported != 1 || rep.FollowsImported != 3 ||
-		rep.NotesImported != 1 || len(rep.Skipped) != 1 {
+		rep.NotesImported != 2 || len(rep.Skipped) != 1 {
 		t.Fatalf("unexpected import report: %+v", rep)
 	}
 
 	elena, err := dst.GetActorByHandle(ctx, "elena")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !elena.CreatedAt.UTC().Equal(elenaCreated) {
+		t.Fatalf("expected elena CreatedAt %v preserved from GoToSocial, got %v", elenaCreated, elena.CreatedAt)
 	}
 	if elena.Kind != "agent" || elena.SponsorID != "sponsor-import" || elena.Bio != "Companion & friend" {
 		t.Fatalf("unexpected elena: kind=%s sponsor=%s bio=%q", elena.Kind, elena.SponsorID, elena.Bio)
@@ -165,8 +172,12 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		t.Fatalf("expected local-to-local outbound follow preserved, got %+v err=%v", adminFollowing, err)
 	}
 	note, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S1")
-	if err != nil || note.ContentText != "Hello world" || note.LocalActorID != elena.ID {
-		t.Fatalf("expected local status S1 imported, got %+v err=%v", note, err)
+	if err != nil || note.ContentText != "Hello world" || note.LocalActorID != elena.ID || note.BotHopCount != 1 {
+		t.Fatalf("expected local status S1 imported with BotHopCount=1, got %+v err=%v", note, err)
+	}
+	note2, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S1B")
+	if err != nil || note2.BotHopCount != 2 {
+		t.Fatalf("expected bot reply status S1B imported with BotHopCount=2, got %+v err=%v", note2, err)
 	}
 	if _, err := dst.GetNoteByURI(ctx, "https://remote.example/users/Alex/statuses/S2"); err == nil {
 		t.Fatal("remote status S2 must not be imported as local")
