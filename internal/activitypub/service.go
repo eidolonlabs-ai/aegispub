@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto/rsa"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/idna"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/auth"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
@@ -44,6 +49,7 @@ const (
 var (
 	// mentionRE captures @user@domain[:port] in prose without swallowing trailing sentence punctuation (e.g. ".").
 	mentionRE      = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_.-])(@[a-zA-Z0-9_](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]{1,5})?)`)
+	inlineURLRE    = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	blockHTMLTagRE = regexp.MustCompile(`(?i)</?(?:p|div|br|li|ul|ol|blockquote|pre|h[1-6]|tr|td|th|hr|section|article|header|footer)\b[^>]*>`)
 	htmlTagRE      = regexp.MustCompile(`<[^>]+>`)
 	whitespace     = regexp.MustCompile(`\s+`)
@@ -255,6 +261,8 @@ func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) err
 		return s.handleInboundUndo(ctx, remote, activity)
 	case "Accept":
 		return s.handleInboundAccept(ctx, remote, activity)
+	case "Reject":
+		return s.handleInboundReject(ctx, remote, activity)
 	case "Create":
 		return s.handleInboundCreate(ctx, remote, activity, it.TargetHandle, it.ActivityJSON)
 	case "Update":
@@ -271,8 +279,8 @@ func (s *Service) processInboxItem(ctx context.Context, it *store.InboxItem) err
 
 // supportedInboundTypes are queued for processing; anything else is acknowledged and dropped.
 var supportedInboundTypes = map[string]bool{
-	"Follow": true, "Undo": true, "Accept": true, "Create": true,
-	"Update": true, "Move": true, "Delete": true, "Flag": true,
+	"Follow": true, "Undo": true, "Accept": true, "Reject": true,
+	"Create": true, "Update": true, "Move": true, "Delete": true, "Flag": true,
 }
 
 // BuildActorDocument builds the ActivityPub JSON-LD document for a local human or sponsored agent.
@@ -1219,10 +1227,11 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		return
 	}
 
-	parsedSig, err := crypto.ParseCavageSignature(r.Header.Get("Signature"))
+	sigHdr := crypto.ExtractSignatureHeader(r)
+	parsedSig, err := crypto.ParseCavageSignature(sigHdr)
 	if err != nil {
 		reason := "signature_parse"
-		if strings.TrimSpace(r.Header.Get("Signature")) == "" {
+		if sigHdr == "" {
 			reason = "signature_missing"
 		}
 		s.rejectInbox(ctx, w, r, http.StatusUnauthorized, reason, "missing or malformed HTTP Signature: "+err.Error(), "error", err.Error())
@@ -1397,7 +1406,7 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 }
 
 func (s *Service) handleInboundFollow(ctx context.Context, remote *store.RemoteActor, act map[string]any, targetHandle string) error {
-	objURI, _ := act["object"].(string)
+	objURI := extractFirstIRI(act["object"])
 	local := s.resolveLocalActorFromURIOrHandle(ctx, objURI, targetHandle)
 	if local == nil || local.Status != "active" {
 		return nil
@@ -1460,16 +1469,16 @@ func (s *Service) handleInboundFollow(ctx context.Context, remote *store.RemoteA
 }
 
 func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
-	switch obj := act["object"].(type) {
+	switch obj := unwrapFirstObject(act["object"]).(type) {
 	case string:
 		// Remote ActivityPub servers may reference the original Follow by URI only.
 		_, err := s.Store.DeleteInboundFollowByActivity(ctx, obj, remote.URI)
 		return err
 	case map[string]any:
-		if t, _ := obj["type"].(string); t != "" && t != "Follow" {
+		if types := objectTypes(obj["type"]); len(types) > 0 && !slices.Contains(types, "Follow") {
 			return nil
 		}
-		if id, _ := obj["id"].(string); id != "" {
+		if id := extractFirstIRI(obj["id"]); id != "" {
 			n, err := s.Store.DeleteInboundFollowByActivity(ctx, id, remote.URI)
 			if err != nil {
 				return err
@@ -1478,7 +1487,7 @@ func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteAct
 				return nil
 			}
 		}
-		targetURI, _ := obj["object"].(string)
+		targetURI := extractFirstIRI(obj["object"])
 		if local := s.resolveLocalActorFromURIOrHandle(ctx, targetURI, ""); local != nil {
 			return s.Store.DeleteFollow(ctx, local.ID, remote.URI, "inbound")
 		}
@@ -1488,15 +1497,15 @@ func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteAct
 
 func (s *Service) handleInboundAccept(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
 	var followID, followerURI string
-	switch obj := act["object"].(type) {
+	switch obj := unwrapFirstObject(act["object"]).(type) {
 	case string:
 		followID = obj
 	case map[string]any:
-		if t, _ := obj["type"].(string); t != "" && t != "Follow" {
+		if types := objectTypes(obj["type"]); len(types) > 0 && !slices.Contains(types, "Follow") {
 			return nil
 		}
-		followID, _ = obj["id"].(string)
-		followerURI, _ = obj["actor"].(string)
+		followID = extractFirstIRI(obj["id"])
+		followerURI = extractFirstIRI(obj["actor"])
 	default:
 		return nil
 	}
@@ -1527,17 +1536,49 @@ func (s *Service) handleInboundAccept(ctx context.Context, remote *store.RemoteA
 	return nil
 }
 
+func (s *Service) handleInboundReject(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
+	var followID, followerURI string
+	switch obj := unwrapFirstObject(act["object"]).(type) {
+	case string:
+		followID = obj
+	case map[string]any:
+		if types := objectTypes(obj["type"]); len(types) > 0 && !slices.Contains(types, "Follow") {
+			return nil
+		}
+		followID = extractFirstIRI(obj["id"])
+		followerURI = extractFirstIRI(obj["actor"])
+	default:
+		return nil
+	}
+	if followID != "" {
+		n, err := s.Store.DeleteOutboundFollowByActivity(ctx, followID, remote.URI)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	if local := s.resolveLocalActorFromURIOrHandle(ctx, followerURI, ""); local != nil {
+		return s.Store.DeleteFollow(ctx, local.ID, remote.URI, "outbound")
+	}
+	return nil
+}
+
 func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteActor, act map[string]any, targetHandle, rawBody string) error {
-	obj, ok := act["object"].(map[string]any)
-	if !ok || obj["type"] != "Note" {
+	obj, ok := unwrapFirstObject(act["object"]).(map[string]any)
+	if !ok {
+		return nil
+	}
+	primaryType, ok := isSupportedStatusType(obj["type"])
+	if !ok {
 		return nil
 	}
 	// The note must be authored by the actor whose key signed the request.
 	if attributedToURI(obj["attributedTo"]) != remote.URI {
 		return nil
 	}
-	noteURI, _ := obj["id"].(string)
-	noteURI = strings.TrimSpace(noteURI)
+	noteURI := extractFirstIRI(obj["id"])
 	if noteURI == "" {
 		noteURI = fmt.Sprintf("%s#note-%s", remote.URI, uuid.NewString())
 	} else if sameHost(noteURI, remote.URI) != nil {
@@ -1545,16 +1586,16 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		// another server's canonical Note URIs.
 		return nil
 	}
-	rawHTML, _ := obj["content"].(string)
+	rawHTML := extractStatusHTML(obj, primaryType)
 	cleanHTML := s.Sanitizer.Sanitize(rawHTML)
 	plainText := StripHTML(cleanHTML)
 	inboundAtts := extractInboundAttachments(obj["attachment"])
 	if plainText == "" && len(inboundAtts) == 0 {
 		return nil
 	}
-	inReplyTo, _ := obj["inReplyTo"].(string)
+	inReplyTo := extractFirstIRI(obj["inReplyTo"])
 	summaryCW, _ := obj["summary"].(string)
-	vis := inferVisibility(obj, remote.URI)
+	vis := inferVisibility(obj, act, remote.URI)
 	inboundMentions := s.extractInboundMentions(ctx, obj, remote, plainText)
 	domainSilenced := false
 	if dp, err := s.Store.GetDomainPolicy(ctx, remote.Domain); err == nil && dp.Action == "silence" {
@@ -1568,7 +1609,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		hopCount = 1 + s.botChainLength(ctx, inReplyTo)
 	}
 
-	// Collect all targeted local actors (from targetHandle, to, cc, tag mentions).
+	// Collect all targeted local actors (from targetHandle, object/activity to/cc/bto/bcc, and Mention tags).
 	recipients := map[string]*store.Actor{}
 	explicitlyAddressed := map[string]bool{}
 	if targetHandle != "" {
@@ -1576,21 +1617,17 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			recipients[a.ID] = a
 		}
 	}
-	for _, uri := range collectStringSlice(obj["to"]) {
-		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
-			recipients[a.ID] = a
-			explicitlyAddressed[a.ID] = true
-		}
-	}
-	for _, uri := range collectStringSlice(obj["cc"]) {
-		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
-			recipients[a.ID] = a
-			explicitlyAddressed[a.ID] = true
+	for _, field := range []any{obj["to"], obj["cc"], obj["bto"], obj["bcc"], act["to"], act["cc"], act["bto"], act["bcc"]} {
+		for _, uri := range collectIRIs(field) {
+			if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
+				recipients[a.ID] = a
+				explicitlyAddressed[a.ID] = true
+			}
 		}
 	}
 	for _, tm := range collectObjectMaps(obj["tag"]) {
-		if tm["type"] == "Mention" {
-			href, _ := tm["href"].(string)
+		if slices.Contains(objectTypes(tm["type"]), "Mention") {
+			href := extractFirstIRI(tm["href"])
 			if a := s.resolveLocalActorFromURIOrHandle(ctx, href, ""); a != nil {
 				recipients[a.ID] = a
 				explicitlyAddressed[a.ID] = true
@@ -1683,47 +1720,48 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 }
 
 func (s *Service) handleInboundUpdate(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
-	obj, ok := act["object"].(map[string]any)
+	obj, ok := unwrapFirstObject(act["object"]).(map[string]any)
 	if !ok {
 		return nil
 	}
-	objType, _ := obj["type"].(string)
-	switch objType {
-	case "Note":
+	if primaryType, isStatus := isSupportedStatusType(obj["type"]); isStatus {
 		// Only the note's original author may update it.
 		if attributedToURI(obj["attributedTo"]) != remote.URI {
 			return nil
 		}
-		noteURI, _ := obj["id"].(string)
-		noteURI = strings.TrimSpace(noteURI)
+		noteURI := extractFirstIRI(obj["id"])
 		if noteURI == "" || sameHost(noteURI, remote.URI) != nil {
 			return nil
 		}
-		rawHTML, _ := obj["content"].(string)
+		rawHTML := extractStatusHTML(obj, primaryType)
 		cleanHTML := s.Sanitizer.Sanitize(rawHTML)
 		plainText := StripHTML(cleanHTML)
 		summaryCW, _ := obj["summary"].(string)
 		mentions := s.extractInboundMentions(ctx, obj, remote, plainText)
 		_, err := s.Store.UpdateRemoteNote(ctx, noteURI, remote.URI, cleanHTML, plainText, summaryCW, mentions)
 		return err
-	case "Person", "Service", "Application", "Group", "Organization":
-		objID, _ := obj["id"].(string)
-		if objID != remote.URI {
-			return nil
+	}
+	for _, t := range objectTypes(obj["type"]) {
+		switch t {
+		case "Person", "Service", "Application", "Group", "Organization":
+			objID := extractFirstIRI(obj["id"])
+			if objID != remote.URI {
+				return nil
+			}
+			// Refresh the cached remote actor directly from its authoritative origin.
+			_, err := s.FetchRemoteActor(ctx, remote.URI, true)
+			if isGoneStatus(err) {
+				return nil
+			}
+			return err
 		}
-		// Refresh the cached remote actor directly from its authoritative origin.
-		_, err := s.FetchRemoteActor(ctx, remote.URI, true)
-		if isGoneStatus(err) {
-			return nil
-		}
-		return err
 	}
 	return nil
 }
 
 func (s *Service) handleInboundMove(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
-	objURI, _ := act["object"].(string)
-	targetURI, _ := act["target"].(string)
+	objURI := extractFirstIRI(act["object"])
+	targetURI := extractFirstIRI(act["target"])
 	if objURI != remote.URI || targetURI == "" || targetURI == remote.URI {
 		return nil
 	}
@@ -1743,7 +1781,7 @@ func (s *Service) handleInboundMove(ctx context.Context, remote *store.RemoteAct
 		return nil
 	}
 	confirmed := false
-	for _, aka := range collectStringSlice(doc["alsoKnownAs"]) {
+	for _, aka := range collectIRIs(doc["alsoKnownAs"]) {
 		if aka == remote.URI {
 			confirmed = true
 			break
@@ -1763,13 +1801,7 @@ func (s *Service) handleInboundMove(ctx context.Context, remote *store.RemoteAct
 }
 
 func (s *Service) handleInboundDelete(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
-	var target string
-	switch obj := act["object"].(type) {
-	case string:
-		target = obj
-	case map[string]any:
-		target, _ = obj["id"].(string)
-	}
+	target := extractFirstIRI(unwrapFirstObject(act["object"]))
 	if target == "" {
 		return nil
 	}
@@ -1790,11 +1822,27 @@ func (s *Service) handleInboundFlag(ctx context.Context, remote *store.RemoteAct
 	var targetActor *store.Actor
 	var targetNoteURI string
 
-	for _, uri := range collectStringSlice(act["object"]) {
-		if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
+	for _, uri := range collectIRIs(act["object"]) {
+		if nURI, owner := s.resolveLocalNoteURI(ctx, uri); nURI != "" {
+			targetNoteURI = nURI
+			if targetActor == nil && owner != nil {
+				targetActor = owner
+			}
+		} else if a := s.resolveLocalActorFromURIOrHandle(ctx, uri, ""); a != nil {
 			targetActor = a
-		} else if strings.Contains(uri, "/notes/") {
-			targetNoteURI = uri
+		}
+	}
+	// Misskey embeds reported note URLs inside Flag.content rather than Flag.object.
+	if targetNoteURI == "" && content != "" {
+		for _, candidate := range inlineURLRE.FindAllString(content, 16) {
+			cleaned := strings.TrimRight(candidate, ".,;:!?)]}")
+			if nURI, owner := s.resolveLocalNoteURI(ctx, cleaned); nURI != "" {
+				targetNoteURI = nURI
+				if targetActor == nil && owner != nil {
+					targetActor = owner
+				}
+				break
+			}
 		}
 	}
 	targetActorID := ""
@@ -1844,34 +1892,50 @@ func (s *Service) computeTrustTier(ctx context.Context, localActorID, remoteURI 
 	return "stranger"
 }
 
-// ResolveRemoteHandle performs WebFinger + ActivityPub actor fetch and caches the RemoteActor.
+// ResolveRemoteHandle performs WebFinger (with punycode IDN normalization and /.well-known/host-meta
+// fallback for split-domain setups) + ActivityPub actor fetch and caches the RemoteActor.
 func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain string) (*store.RemoteActor, error) {
+	username = strings.TrimSpace(username)
+	punyDomain := punycodeHostPort(domain)
+	if username == "" || punyDomain == "" {
+		return nil, errors.New("username and domain are required")
+	}
 	scheme := "https"
-	if s.Cfg.AllowPrivateFederation && (strings.HasPrefix(domain, "127.0.0.1") || strings.HasPrefix(domain, "localhost")) {
+	if s.Cfg.AllowPrivateFederation && (strings.HasPrefix(punyDomain, "127.0.0.1") || strings.HasPrefix(punyDomain, "localhost")) {
 		scheme = "http"
 	}
+	resource := fmt.Sprintf("acct:%s@%s", username, punyDomain)
 	wfURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
-		scheme, domain, url.QueryEscape(fmt.Sprintf("acct:%s@%s", username, domain)))
+		scheme, punyDomain, url.QueryEscape(resource))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wfURL, nil)
+	data, statusCode, err := s.fetchWebFingerJRD(ctx, wfURL)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/jrd+json, application/json")
-	resp, err := s.Client.Do(req)
-	if err != nil {
-		return nil, err
+	if statusCode == http.StatusGone {
+		return nil, fmt.Errorf("webfinger %s returned HTTP 410 Gone", wfURL)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("webfinger %s returned HTTP %d", wfURL, resp.StatusCode)
+	if statusCode != http.StatusOK && statusCode < 500 {
+		// Split-domain servers (e.g. @user@example.com hosted at social.example.com) often
+		// delegate WebFinger discovery via /.well-known/host-meta lrdd templates.
+		if tmpl, hmErr := s.discoverWebFingerTemplate(ctx, scheme, punyDomain); hmErr == nil && tmpl != "" {
+			delegatedURL := strings.ReplaceAll(tmpl, "{uri}", url.QueryEscape(resource))
+			if delegatedURL != wfURL && s.allowedWebFingerURL(delegatedURL) {
+				dData, dStatus, dErr := s.fetchWebFingerJRD(ctx, delegatedURL)
+				if dErr == nil && dStatus == http.StatusOK {
+					data = dData
+					statusCode = dStatus
+				}
+			}
+		}
 	}
-	data, err := httpclient.ReadBounded(resp.Body, 256<<10)
-	if err != nil {
-		return nil, err
+	if statusCode != http.StatusOK {
+		return nil, fmt.Errorf("webfinger %s returned HTTP %d", wfURL, statusCode)
 	}
+
 	var jrd struct {
-		Links []struct {
+		Subject string `json:"subject"`
+		Links   []struct {
 			Rel  string `json:"rel"`
 			Type string `json:"type"`
 			Href string `json:"href"`
@@ -1890,7 +1954,111 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 	if actorURI == "" {
 		return nil, errors.New("webfinger missing ActivityPub self link")
 	}
-	return s.FetchRemoteActor(ctx, actorURI, true)
+	ra, err := s.FetchRemoteActor(ctx, actorURI, true)
+	if err != nil {
+		return nil, err
+	}
+
+	// Preserve the authoritative split-domain WebFinger handle (e.g. @alice@example.com when
+	// actorURI lives on ap.example.com) so handle lookups and mention hrefs match reliably.
+	authoritativeHandle := strings.ToLower(fmt.Sprintf("@%s@%s", username, punyDomain))
+	if subj := strings.TrimSpace(jrd.Subject); strings.HasPrefix(strings.ToLower(subj), "acct:") {
+		if su, sd := splitHandle(strings.TrimPrefix(subj, "acct:")); su != "" && strings.EqualFold(sd, punyDomain) {
+			authoritativeHandle = strings.ToLower(fmt.Sprintf("@%s@%s", su, punyDomain))
+		}
+	}
+	if ra.Handle != authoritativeHandle {
+		ra.Handle = authoritativeHandle
+		_ = s.Store.UpsertRemoteActor(ctx, ra)
+	}
+	return ra, nil
+}
+
+func (s *Service) fetchWebFingerJRD(ctx context.Context, wfURL string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wfURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/jrd+json, application/json")
+	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, nil
+	}
+	data, err := httpclient.ReadBounded(resp.Body, 256<<10)
+	return data, resp.StatusCode, err
+}
+
+func (s *Service) discoverWebFingerTemplate(ctx context.Context, scheme, punyDomain string) (string, error) {
+	hmURL := fmt.Sprintf("%s://%s/.well-known/host-meta", scheme, punyDomain)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, hmURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/xrd+xml, application/xml")
+	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("host-meta returned HTTP %d", resp.StatusCode)
+	}
+	body, err := httpclient.ReadBounded(resp.Body, 64<<10)
+	if err != nil {
+		return "", err
+	}
+	var xrd struct {
+		Links []struct {
+			Rel      string `xml:"rel,attr"`
+			Template string `xml:"template,attr"`
+		} `xml:"Link"`
+	}
+	if err := xml.Unmarshal(body, &xrd); err != nil {
+		return "", err
+	}
+	for _, l := range xrd.Links {
+		if strings.EqualFold(strings.TrimSpace(l.Rel), "lrdd") && strings.Contains(l.Template, "{uri}") {
+			return strings.TrimSpace(l.Template), nil
+		}
+	}
+	return "", errors.New("host-meta missing lrdd template")
+}
+
+func (s *Service) allowedWebFingerURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	return s.Cfg.AllowPrivateFederation && u.Scheme == "http"
+}
+
+func punycodeHostPort(domain string) string {
+	d := strings.TrimSpace(domain)
+	if d == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(d)
+	if err != nil {
+		ascii, aErr := idna.Lookup.ToASCII(d)
+		if aErr != nil || ascii == "" {
+			return strings.ToLower(d)
+		}
+		return strings.ToLower(ascii)
+	}
+	ascii, aErr := idna.Lookup.ToASCII(host)
+	if aErr != nil || ascii == "" {
+		ascii = host
+	}
+	return strings.ToLower(net.JoinHostPort(ascii, port))
 }
 
 func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefresh bool) (*store.RemoteActor, error) {
@@ -1996,8 +2164,16 @@ func (s *Service) parseAndStoreRemoteActor(ctx context.Context, actorURI string,
 	if prefUser != "" && domain != "" {
 		handle = strings.ToLower(fmt.Sprintf("@%s@%s", prefUser, domain))
 	}
-	typ, _ := doc["type"].(string)
-	isBot := typ == "Service" || typ == "Application"
+	// Preserve a previously WebFinger-verified split-domain handle (e.g. @alice@example.com
+	// hosted on ap.example.com) across subsequent actor/key refreshes.
+	if existing, err := s.Store.GetRemoteActorByURI(ctx, id); err == nil && existing != nil && existing.Handle != "" {
+		exUser, exDom := splitHandle(existing.Handle)
+		if prefUser != "" && strings.EqualFold(exUser, prefUser) && exDom != "" && !strings.EqualFold(exDom, domain) {
+			handle = existing.Handle
+		}
+	}
+	types := objectTypes(doc["type"])
+	isBot := slices.Contains(types, "Service") || slices.Contains(types, "Application")
 
 	ra := &store.RemoteActor{
 		URI:            id,
@@ -2033,6 +2209,39 @@ func (s *Service) resolveLocalActorFromURIOrHandle(ctx context.Context, uri, fal
 		}
 	}
 	return nil
+}
+
+// resolveLocalNoteURI recognizes canonical local note URIs (/users/{handle}/notes/{id}),
+// migrated legacy status URIs (/users/{handle}/statuses/{id}), and browser legacy permalinks
+// (/@{handle}/statuses/{id}), returning the canonical URI and owning local actor when matched.
+func (s *Service) resolveLocalNoteURI(ctx context.Context, rawURI string) (string, *store.Actor) {
+	base := s.Cfg.BaseURL()
+	if !strings.HasPrefix(rawURI, base+"/") {
+		return "", nil
+	}
+	rel := strings.TrimPrefix(rawURI, base)
+	if idx := strings.IndexAny(rel, "#?"); idx >= 0 {
+		rel = rel[:idx]
+	}
+	parts := strings.Split(strings.Trim(rel, "/"), "/")
+	var handle, noteID, canonical string
+	switch {
+	case len(parts) == 4 && parts[0] == "users" && (parts[2] == "notes" || parts[2] == "statuses"):
+		handle = strings.ToLower(strings.TrimSpace(parts[1]))
+		noteID = strings.TrimSpace(parts[3])
+		canonical = fmt.Sprintf("%s/users/%s/%s/%s", base, handle, parts[2], noteID)
+	case len(parts) == 3 && strings.HasPrefix(parts[0], "@") && parts[1] == "statuses":
+		handle = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(parts[0], "@")))
+		noteID = strings.TrimSpace(parts[2])
+		canonical = fmt.Sprintf("%s/users/%s/statuses/%s", base, handle, noteID)
+	default:
+		return "", nil
+	}
+	if handle == "" || noteID == "" {
+		return "", nil
+	}
+	actor, _ := s.Store.GetActorByHandle(ctx, handle)
+	return canonical, actor
 }
 
 const inboundMentionsBackfillKey = "backfill.inbound_mentions_v1"
@@ -2392,20 +2601,45 @@ func recipientsForVisibility(actorURI, vis string, mentions []string) (to []stri
 	return to, cc
 }
 
-func inferVisibility(obj map[string]any, remoteActorURI string) string {
-	to := collectStringSlice(obj["to"])
-	cc := collectStringSlice(obj["cc"])
+func isPublicCollectionURI(u string) bool {
+	switch strings.TrimSpace(u) {
+	case PublicCollection, "http://www.w3.org/ns/activitystreams#Public", "as:Public", "Public":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferVisibility(obj, act map[string]any, remoteActorURI string) string {
+	var to, cc, bto, bcc []string
+	if obj != nil {
+		to = append(to, collectIRIs(obj["to"])...)
+		cc = append(cc, collectIRIs(obj["cc"])...)
+		bto = append(bto, collectIRIs(obj["bto"])...)
+		bcc = append(bcc, collectIRIs(obj["bcc"])...)
+	}
+	if act != nil {
+		to = append(to, collectIRIs(act["to"])...)
+		cc = append(cc, collectIRIs(act["cc"])...)
+		bto = append(bto, collectIRIs(act["bto"])...)
+		bcc = append(bcc, collectIRIs(act["bcc"])...)
+	}
 	for _, u := range to {
-		if u == PublicCollection || u == "as:Public" || u == "Public" {
+		if isPublicCollectionURI(u) {
 			return "public"
 		}
 	}
 	for _, u := range cc {
-		if u == PublicCollection || u == "as:Public" || u == "Public" {
+		if isPublicCollectionURI(u) {
 			return "unlisted"
 		}
 	}
-	for _, u := range append(to, cc...) {
+	all := make([]string, 0, len(to)+len(cc)+len(bto)+len(bcc))
+	all = append(all, to...)
+	all = append(all, cc...)
+	all = append(all, bto...)
+	all = append(all, bcc...)
+	for _, u := range all {
 		if strings.HasSuffix(u, "/followers") || (remoteActorURI != "" && u == remoteActorURI+"/followers") {
 			return "followers"
 		}
@@ -2413,22 +2647,144 @@ func inferVisibility(obj map[string]any, remoteActorURI string) string {
 	return "direct"
 }
 
-func collectStringSlice(v any) []string {
+func unwrapFirstObject(v any) any {
+	if arr, ok := v.([]any); ok && len(arr) > 0 {
+		return arr[0]
+	}
+	return v
+}
+
+func extractFirstIRI(v any) string {
 	switch x := v.(type) {
 	case string:
-		if x != "" {
-			return []string{x}
+		return strings.TrimSpace(x)
+	case map[string]any:
+		for _, k := range []string{"id", "href", "url"} {
+			if s := extractFirstIRI(x[k]); s != "" {
+				return s
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if s := extractFirstIRI(item); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func collectIRIs(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if s := strings.TrimSpace(x); s != "" {
+			return []string{s}
+		}
+	case map[string]any:
+		if s := extractFirstIRI(x); s != "" {
+			return []string{s}
 		}
 	case []any:
 		var out []string
 		for _, item := range x {
-			if s, ok := item.(string); ok && s != "" {
+			if s := extractFirstIRI(item); s != "" {
 				out = append(out, s)
 			}
 		}
 		return out
 	}
 	return nil
+}
+
+func objectTypes(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if s := strings.TrimSpace(x); s != "" {
+			return []string{s}
+		}
+	case []any:
+		var out []string
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func isSupportedStatusType(v any) (string, bool) {
+	for _, t := range objectTypes(v) {
+		switch t {
+		case "Note", "Article", "Page", "Question":
+			return t, true
+		}
+	}
+	return "", false
+}
+
+func extractStatusHTML(obj map[string]any, primaryType string) string {
+	if obj == nil {
+		return ""
+	}
+	rawHTML, _ := obj["content"].(string)
+	if strings.TrimSpace(rawHTML) == "" {
+		if cm, ok := obj["contentMap"].(map[string]any); ok && len(cm) > 0 {
+			for _, preferred := range []string{"en", "und"} {
+				if s, ok := cm[preferred].(string); ok && strings.TrimSpace(s) != "" {
+					rawHTML = s
+					break
+				}
+			}
+			if strings.TrimSpace(rawHTML) == "" {
+				keys := make([]string, 0, len(cm))
+				for k := range cm {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if s, ok := cm[k].(string); ok && strings.TrimSpace(s) != "" {
+						rawHTML = s
+						break
+					}
+				}
+			}
+		}
+	}
+	if primaryType == "Article" || primaryType == "Page" {
+		if title, _ := obj["name"].(string); strings.TrimSpace(title) != "" {
+			trimmedTitle := strings.TrimSpace(title)
+			if !strings.Contains(StripHTML(rawHTML), trimmedTitle) {
+				rawHTML = "<p>" + html.EscapeString(trimmedTitle) + "</p>" + rawHTML
+			}
+		}
+	}
+	if primaryType == "Question" {
+		var opts []string
+		for _, item := range append(collectObjectMaps(obj["oneOf"]), collectObjectMaps(obj["anyOf"])...) {
+			if name, _ := item["name"].(string); strings.TrimSpace(name) != "" {
+				opts = append(opts, strings.TrimSpace(name))
+			}
+		}
+		if len(opts) > 0 {
+			var b strings.Builder
+			b.WriteString(rawHTML)
+			for _, opt := range opts {
+				b.WriteString("<p>• ")
+				b.WriteString(html.EscapeString(opt))
+				b.WriteString("</p>")
+			}
+			rawHTML = b.String()
+		}
+	}
+	return rawHTML
+}
+
+func collectStringSlice(v any) []string {
+	return collectIRIs(v)
 }
 
 // WriteJSON writes a JSON response with custom Content-Type.
@@ -2554,28 +2910,29 @@ func attributedToURI(v any) string {
 }
 
 func extractInboundAttachments(raw any) []store.NoteAttachment {
-	arr, ok := raw.([]any)
-	if !ok || len(arr) == 0 {
+	items := collectObjectMaps(raw)
+	if len(items) == 0 {
 		return nil
 	}
 	var out []store.NoteAttachment
-	for _, item := range arr {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		u, _ := m["url"].(string)
-		u = strings.TrimSpace(u)
+	for _, m := range items {
+		u, mt := extractAttachmentURLAndType(m)
 		if u == "" || (!strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://")) {
 			continue
 		}
-		mt, _ := m["mediaType"].(string)
-		if mt != "" && !strings.HasPrefix(strings.ToLower(mt), "image/") {
-			continue
+		isImageType := slices.Contains(objectTypes(m["type"]), "Image")
+		if mt != "" {
+			if !strings.HasPrefix(strings.ToLower(mt), "image/") {
+				continue
+			}
+		} else if !isImageType {
+			if len(objectTypes(m["type"])) > 0 && !slices.Contains(objectTypes(m["type"]), "Document") {
+				continue
+			}
 		}
-		alt, _ := m["name"].(string)
-		if alt == "" {
-			alt, _ = m["summary"].(string)
+		alt, _ := m["summary"].(string)
+		if strings.TrimSpace(alt) == "" {
+			alt, _ = m["name"].(string)
 		}
 		out = append(out, store.NoteAttachment{
 			URL:       u,
@@ -2587,4 +2944,54 @@ func extractInboundAttachments(raw any) []store.NoteAttachment {
 		}
 	}
 	return out
+}
+
+func extractAttachmentURLAndType(m map[string]any) (string, string) {
+	mt, _ := m["mediaType"].(string)
+	mt = strings.TrimSpace(mt)
+	rawURL := m["url"]
+	if rawURL == nil {
+		rawURL = m["href"]
+	}
+	switch x := rawURL.(type) {
+	case string:
+		return strings.TrimSpace(x), mt
+	case map[string]any:
+		u := extractFirstIRI(x)
+		if lmt, _ := x["mediaType"].(string); strings.TrimSpace(lmt) != "" {
+			mt = strings.TrimSpace(lmt)
+		}
+		return u, mt
+	case []any:
+		var fallbackURL, fallbackMT string
+		for _, elem := range x {
+			switch e := elem.(type) {
+			case string:
+				if fallbackURL == "" {
+					fallbackURL = strings.TrimSpace(e)
+					fallbackMT = mt
+				}
+			case map[string]any:
+				u := extractFirstIRI(e)
+				if u == "" {
+					continue
+				}
+				lmt, _ := e["mediaType"].(string)
+				lmt = strings.TrimSpace(lmt)
+				if strings.HasPrefix(strings.ToLower(lmt), "image/") {
+					return u, lmt
+				}
+				if fallbackURL == "" {
+					fallbackURL = u
+					if lmt != "" {
+						fallbackMT = lmt
+					} else {
+						fallbackMT = mt
+					}
+				}
+			}
+		}
+		return fallbackURL, fallbackMT
+	}
+	return "", mt
 }

@@ -226,3 +226,245 @@ func TestFormatNoteHTMLLinkifiesMentions(t *testing.T) {
 		t.Fatalf("StripHTML(FormatNoteHTML) mismatch:\n got: %q\nwant: %q", stripped, wantStripped)
 	}
 }
+
+func TestActivityPubRealWorldInteropQuirks(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-interop", DisplayName: "Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	prov, err := gov.ProvisionActor(ctx, "req-interop", nil, governance.ProvisionActorInput{
+		Handle:    "elena",
+		Kind:      "agent",
+		SponsorID: "sp-interop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := &store.RemoteActor{
+		URI:         "https://remote.example/users/alice",
+		Handle:      "@alice@remote.example",
+		Domain:      "remote.example",
+		DisplayName: "Alice",
+		InboxURI:    "https://remote.example/users/alice/inbox",
+	}
+	if err := st.UpsertRemoteActor(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. contentMap-only Article + object-wrapped inReplyTo + single-object Link-wrapped attachment
+	//    + visibility inherited from outer Create.to (http://...#Public).
+	articleAct := map[string]any{
+		"id":    "https://remote.example/activities/art-1",
+		"type":  "Create",
+		"actor": remote.URI,
+		"to":    []any{"http://www.w3.org/ns/activitystreams#Public", "http://local.test/users/elena"},
+		"object": []any{map[string]any{
+			"id":           "https://remote.example/articles/1",
+			"type":         []any{"Article"},
+			"attributedTo": remote.URI,
+			"name":         "Fediverse Notes",
+			"contentMap":   map[string]any{"en": "<p>Hello from WordPress!</p>"},
+			"inReplyTo":    map[string]any{"id": "http://local.test/users/elena/notes/root-1"},
+			"attachment": map[string]any{
+				"type":    "Image",
+				"summary": "Cover photo",
+				"url": []any{
+					map[string]any{"type": "Link", "href": "https://remote.example/media/cover.jpg", "mediaType": "image/jpeg"},
+				},
+			},
+		}},
+	}
+	artRaw, _ := json.Marshal(articleAct)
+	if err := svc.handleInboundCreate(ctx, remote, articleAct, "", string(artRaw)); err != nil {
+		t.Fatalf("handleInboundCreate Article: %v", err)
+	}
+	artNote, err := st.GetNoteByURI(ctx, "https://remote.example/articles/1")
+	if err != nil {
+		t.Fatalf("expected Article stored: %v", err)
+	}
+	if artNote.Visibility != "public" || artNote.InReplyToURI != "http://local.test/users/elena/notes/root-1" {
+		t.Fatalf("unexpected Article visibility/reply: vis=%s inReplyTo=%s", artNote.Visibility, artNote.InReplyToURI)
+	}
+	if !strings.Contains(artNote.ContentText, "Fediverse Notes") || !strings.Contains(artNote.ContentText, "Hello from WordPress!") {
+		t.Fatalf("unexpected Article text: %q", artNote.ContentText)
+	}
+	if len(artNote.Attachments) != 1 || artNote.Attachments[0].URL != "https://remote.example/media/cover.jpg" || artNote.Attachments[0].AltText != "Cover photo" {
+		t.Fatalf("unexpected single-object Link attachment: %+v", artNote.Attachments)
+	}
+
+	// 2. Mastodon Question poll with oneOf choices.
+	pollAct := map[string]any{
+		"id":    "https://remote.example/activities/poll-1",
+		"type":  "Create",
+		"actor": remote.URI,
+		"object": map[string]any{
+			"id":           "https://remote.example/statuses/poll-1",
+			"type":         "Question",
+			"attributedTo": remote.URI,
+			"to":           []any{PublicCollection},
+			"cc":           []any{"http://local.test/users/elena"},
+			"content":      "<p>Best tea?</p>",
+			"oneOf": []any{
+				map[string]any{"type": "Note", "name": "Matcha"},
+				map[string]any{"type": "Note", "name": "Oolong"},
+			},
+		},
+	}
+	pollRaw, _ := json.Marshal(pollAct)
+	if err := svc.handleInboundCreate(ctx, remote, pollAct, "", string(pollRaw)); err != nil {
+		t.Fatalf("handleInboundCreate Question: %v", err)
+	}
+	pollNote, err := st.GetNoteByURI(ctx, "https://remote.example/statuses/poll-1")
+	if err != nil {
+		t.Fatalf("expected Question stored: %v", err)
+	}
+	if !strings.Contains(pollNote.ContentText, "Best tea?") || !strings.Contains(pollNote.ContentText, "Matcha") || !strings.Contains(pollNote.ContentText, "Oolong") {
+		t.Fatalf("expected poll options in Question text, got: %q", pollNote.ContentText)
+	}
+
+	// 3. Inbound Reject(Follow) deletes pending outbound follow.
+	if err := st.UpsertFollow(ctx, &store.Follow{
+		ID:             "f-pend-1",
+		LocalActorID:   prov.Actor.ID,
+		RemoteActorURI: remote.URI,
+		Direction:      "outbound",
+		ActivityURI:    "http://local.test/activities/follow/99",
+		State:          "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rejectAct := map[string]any{
+		"id":    "https://remote.example/activities/reject-99",
+		"type":  "Reject",
+		"actor": remote.URI,
+		"object": map[string]any{
+			"id":     "http://local.test/activities/follow/99",
+			"type":   "Follow",
+			"actor":  "http://local.test/users/elena",
+			"object": remote.URI,
+		},
+	}
+	if err := svc.handleInboundReject(ctx, remote, rejectAct); err != nil {
+		t.Fatalf("handleInboundReject: %v", err)
+	}
+	if _, err := st.GetFollow(ctx, prov.Actor.ID, remote.URI, "outbound"); err == nil {
+		t.Fatal("expected rejected outbound follow to be deleted")
+	}
+
+	// 4. Flag reports: Mastodon targeting migrated /users/elena/statuses/{id} AND Misskey inline /@elena/statuses/{id}.
+	if err := svc.handleInboundFlag(ctx, remote, map[string]any{
+		"id":      "https://remote.example/flags/masto-1",
+		"type":    "Flag",
+		"actor":   remote.URI,
+		"object":  []any{"http://local.test/users/elena", "http://local.test/users/elena/statuses/01MB999"},
+		"content": "spam report",
+	}); err != nil {
+		t.Fatalf("handleInboundFlag mastodon: %v", err)
+	}
+	if err := svc.handleInboundFlag(ctx, remote, map[string]any{
+		"id":      "https://remote.example/flags/misskey-1",
+		"type":    "Flag",
+		"actor":   remote.URI,
+		"object":  []any{"http://local.test/users/elena"},
+		"content": "Note: http://local.test/@elena/statuses/01MB888\n-----\noff-topic",
+	}); err != nil {
+		t.Fatalf("handleInboundFlag misskey: %v", err)
+	}
+	flags, err := st.ListAbuseFlagsForSponsor(ctx, "sp-interop", "open", 20)
+	if err != nil || len(flags) != 2 {
+		t.Fatalf("expected 2 open abuse flags, got %d err=%v", len(flags), err)
+	}
+	gotURIs := map[string]bool{}
+	for _, f := range flags {
+		gotURIs[f.TargetNoteURI] = true
+	}
+	if !gotURIs["http://local.test/users/elena/statuses/01MB999"] || !gotURIs["http://local.test/users/elena/statuses/01MB888"] {
+		t.Fatalf("expected both migrated status URIs captured on Flag reports, got: %+v", gotURIs)
+	}
+}
+
+func TestResolveRemoteHandleSplitDomainHostMetaFallback(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	// Host 2: AP host (serves WebFinger + Actor JSON)
+	_, pubPEM, _ := crypto.GenerateRSAKeypair()
+	var apSrv *httptest.Server
+	apSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/webfinger":
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": r.URL.Query().Get("resource"),
+				"links": []map[string]any{
+					{"rel": "self", "type": "application/activity+json", "href": apSrv.URL + "/users/alice"},
+				},
+			})
+		case "/users/alice":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                apSrv.URL + "/users/alice",
+				"type":              "Person",
+				"preferredUsername": "alice",
+				"name":              "Alice Split",
+				"inbox":             apSrv.URL + "/users/alice/inbox",
+				"publicKey": map[string]any{
+					"id":           apSrv.URL + "/users/alice#main-key",
+					"owner":        apSrv.URL + "/users/alice",
+					"publicKeyPem": pubPEM,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apSrv.Close()
+
+	// Host 1: Apex domain (returns 404 on /.well-known/webfinger, delegates via /.well-known/host-meta)
+	apexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/host-meta" {
+			w.Header().Set("Content-Type", "application/xrd+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0"><Link rel="lrdd" template="` + apSrv.URL + `/.well-known/webfinger?resource={uri}"/></XRD>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apexSrv.Close()
+
+	apexHost := strings.TrimPrefix(apexSrv.URL, "http://")
+	ra, err := svc.ResolveRemoteHandle(ctx, "alice", apexHost)
+	if err != nil {
+		t.Fatalf("ResolveRemoteHandle split-domain via host-meta: %v", err)
+	}
+	wantHandle := "@alice@" + apexHost
+	if ra.Handle != wantHandle {
+		t.Fatalf("expected split-domain handle %q preserved, got %q", wantHandle, ra.Handle)
+	}
+	// A subsequent forced actor refresh must NOT clobber the WebFinger-verified split-domain handle.
+	refreshed, err := svc.FetchRemoteActor(ctx, apSrv.URL+"/users/alice", true)
+	if err != nil {
+		t.Fatalf("FetchRemoteActor refresh: %v", err)
+	}
+	if refreshed.Handle != wantHandle {
+		t.Fatalf("expected split-domain handle %q preserved after refresh, got %q", wantHandle, refreshed.Handle)
+	}
+}

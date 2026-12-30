@@ -1082,6 +1082,17 @@ func (s *Store) AcceptOutboundFollowByActivity(ctx context.Context, activityURI,
 	return res.RowsAffected()
 }
 
+// DeleteOutboundFollowByActivity removes an outbound follow matching the original Follow activity URI.
+func (s *Store) DeleteOutboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`DELETE FROM follows WHERE activity_uri = ? AND remote_actor_uri = ? AND direction = 'outbound'`),
+		activityURI, remoteActorURI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // DeleteInboundFollowByActivity removes an inbound follow, matching the original Follow activity URI.
 func (s *Store) DeleteInboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(

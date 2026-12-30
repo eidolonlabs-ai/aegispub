@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,7 +14,7 @@ import (
 	"time"
 )
 
-const MaxSignatureClockSkew = 5 * time.Minute
+const MaxSignatureClockSkew = 15 * time.Minute
 
 // SignRequest signs an outbound HTTP request with draft-cavage-http-signatures-12 (rsa-sha256),
 // the widely supported ActivityPub signing scheme. RFC 9421 is intentionally not
@@ -46,7 +47,7 @@ func SignRequest(req *http.Request, body []byte, keyID string, privKey *rsa.Priv
 		signedHeaders = append(signedHeaders, "digest")
 	}
 
-	signingString := buildCavageSigningString(req, signedHeaders)
+	signingString := buildCavageSigningString(req, signedHeaders, false)
 	hashed := sha256.Sum256([]byte(signingString))
 	sigBytes, err := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, hashed[:])
 	if err != nil {
@@ -72,9 +73,30 @@ type ParsedSignature struct {
 	Signature []byte
 }
 
-// ParseCavageSignature parses the HTTP Signature header.
+// ExtractSignatureHeader returns the raw Cavage HTTP Signature parameters from either the
+// Signature header or an Authorization: Signature ... header (used by Pleroma, Akkoma, and
+// some httpsig clients). Non-Signature Authorization schemes (such as Bearer) are ignored.
+func ExtractSignatureHeader(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if sig := strings.TrimSpace(r.Header.Get("Signature")); sig != "" {
+		return sig
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) >= 10 && strings.EqualFold(auth[:10], "Signature ") {
+		return strings.TrimSpace(auth[10:])
+	}
+	return ""
+}
+
+// ParseCavageSignature parses the HTTP Signature header (or Authorization: Signature value).
 func ParseCavageSignature(header string) (*ParsedSignature, error) {
-	if strings.TrimSpace(header) == "" {
+	trimmed := strings.TrimSpace(header)
+	if len(trimmed) >= 10 && strings.EqualFold(trimmed[:10], "Signature ") {
+		trimmed = strings.TrimSpace(trimmed[10:])
+	}
+	if trimmed == "" {
 		return nil, errors.New("missing Signature header")
 	}
 	params := map[string]string{}
@@ -82,7 +104,7 @@ func ParseCavageSignature(header string) (*ParsedSignature, error) {
 	var parts []string
 	var cur strings.Builder
 	inQuotes := false
-	for _, ch := range header {
+	for _, ch := range trimmed {
 		switch ch {
 		case '"':
 			inQuotes = !inQuotes
@@ -185,7 +207,13 @@ func VerifyRequestSignature(req *http.Request, body []byte, parsed *ParsedSignat
 		}
 	}
 
-	if parsed.Algorithm != "rsa-sha256" && parsed.Algorithm != "hs2019" {
+	var hashAlg crypto.Hash
+	switch parsed.Algorithm {
+	case "rsa-sha256", "hs2019":
+		hashAlg = crypto.SHA256
+	case "rsa-sha512":
+		hashAlg = crypto.SHA512
+	default:
 		return fmt.Errorf("unsupported signature algorithm %q", parsed.Algorithm)
 	}
 
@@ -201,41 +229,81 @@ func VerifyRequestSignature(req *http.Request, body []byte, parsed *ParsedSignat
 		}
 	}
 
-	signingString := buildCavageSigningString(req, parsed.Headers)
-	hashed := sha256.Sum256([]byte(signingString))
-	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, hashed[:], parsed.Signature); err != nil {
+	verifyWith := func(omitQuery bool) error {
+		signingString := buildCavageSigningString(req, parsed.Headers, omitQuery)
+		var digest []byte
+		if hashAlg == crypto.SHA512 {
+			sum := sha512.Sum512([]byte(signingString))
+			digest = sum[:]
+		} else {
+			sum := sha256.Sum256([]byte(signingString))
+			digest = sum[:]
+		}
+		return rsa.VerifyPKCS1v15(pubKey, hashAlg, digest, parsed.Signature)
+	}
+
+	if err := verifyWith(false); err != nil {
+		// Some Fediverse implementations omit query strings from (request-target).
+		if req.URL != nil && req.URL.RawQuery != "" {
+			if retryErr := verifyWith(true); retryErr == nil {
+				return nil
+			}
+		}
 		return fmt.Errorf("signature verification failed: %w", err)
 	}
 	return nil
 }
 
-// VerifyDigest verifies a SHA-256 Digest header ("SHA-256=<b64>").
+// VerifyDigest verifies a SHA-256 or SHA-512 Digest header ("SHA-256=<b64>", "SHA-512=<b64>").
 func VerifyDigest(digestHeader string, body []byte) error {
-	sum := sha256.Sum256(body)
-	expected := base64.StdEncoding.EncodeToString(sum[:])
+	sum256 := sha256.Sum256(body)
+	expected256 := base64.StdEncoding.EncodeToString(sum256[:])
+	sum512 := sha512.Sum512(body)
+	expected512 := base64.StdEncoding.EncodeToString(sum512[:])
+
+	verifiedAny := false
 	for _, part := range strings.Split(digestHeader, ",") {
 		part = strings.TrimSpace(part)
 		alg, val, ok := strings.Cut(part, "=")
 		if !ok {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(alg), "sha-256") {
-			if strings.TrimSpace(val) == expected {
-				return nil
+		alg = strings.ToLower(strings.TrimSpace(alg))
+		val = strings.TrimSpace(val)
+		switch alg {
+		case "sha-256":
+			if val != expected256 {
+				return errors.New("SHA-256 Digest mismatch")
 			}
-			return errors.New("SHA-256 Digest mismatch")
+			verifiedAny = true
+		case "sha-512":
+			if val != expected512 {
+				return errors.New("SHA-512 Digest mismatch")
+			}
+			verifiedAny = true
 		}
 	}
-	return errors.New("Digest header missing SHA-256 algorithm")
+	if !verifiedAny {
+		return errors.New("Digest header missing supported SHA-256 or SHA-512 algorithm")
+	}
+	return nil
 }
 
-func buildCavageSigningString(req *http.Request, headers []string) string {
+func buildCavageSigningString(req *http.Request, headers []string, omitQuery bool) string {
 	lines := make([]string, 0, len(headers))
 	for _, h := range headers {
 		h = strings.ToLower(strings.TrimSpace(h))
 		switch h {
 		case "(request-target)":
-			target := req.URL.RequestURI()
+			var target string
+			if omitQuery && req.URL != nil {
+				target = req.URL.EscapedPath()
+				if target == "" {
+					target = "/"
+				}
+			} else {
+				target = req.URL.RequestURI()
+			}
 			lines = append(lines, fmt.Sprintf("(request-target): %s %s", strings.ToLower(req.Method), target))
 		case "host":
 			host := req.Host
