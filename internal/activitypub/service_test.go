@@ -19,12 +19,12 @@ func TestFetchRemoteActorRejectsForeignID(t *testing.T) {
 	ctx := context.Background()
 	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":    "https://mastodon.social/users/victim",
+			"id":    "https://remote.example/users/victim",
 			"type":  "Person",
-			"inbox": "https://mastodon.social/users/victim/inbox",
+			"inbox": "https://remote.example/users/victim/inbox",
 			"publicKey": map[string]any{
-				"id":           "https://mastodon.social/users/victim#main-key",
-				"owner":        "https://mastodon.social/users/victim",
+				"id":           "https://remote.example/users/victim#main-key",
+				"owner":        "https://remote.example/users/victim",
 				"publicKeyPem": "attacker-key",
 			},
 		})
@@ -44,7 +44,7 @@ func TestFetchRemoteActorRejectsForeignID(t *testing.T) {
 	if _, err := svc.FetchRemoteActor(ctx, evil.URL+"/users/x", true); err == nil {
 		t.Fatal("expected host mismatch error")
 	}
-	if _, err := st.GetRemoteActorByURI(ctx, "https://mastodon.social/users/victim"); err == nil {
+	if _, err := st.GetRemoteActorByURI(ctx, "https://remote.example/users/victim"); err == nil {
 		t.Fatal("foreign actor id was cached")
 	}
 }

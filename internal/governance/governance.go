@@ -593,7 +593,7 @@ type OutboundCheckRequest struct {
 	ContentText  string
 	SummaryCW    string
 	InReplyToURI string
-	Mentions     []string // e.g. ["@alice@mastodon.social"]
+	Mentions     []string // e.g. ["@alice@remote.example"]
 	BotHopCount  int
 	SkipApproval bool // set true when publishing a sponsor-approved draft
 }

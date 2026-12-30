@@ -39,11 +39,11 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 
 	pngBytes, _ := base64.StdEncoding.DecodeString(tinyPNG)
 	actorJSON := `{
-		"id": "https://mastodon.social/users/scout_bot",
+		"id": "https://old.example/users/scout_bot",
 		"type": "Service",
 		"preferredUsername": "scout_bot",
 		"name": "Scout Bot",
-		"summary": "<p>Autonomous scout migrating from <a href=\"https://mastodon.social\">Mastodon</a>.</p>",
+		"summary": "<p>Autonomous scout migrating from <a href=\"https://old.example\">another Fediverse server</a>.</p>",
 		"manuallyApprovesFollowers": true,
 		"icon": {"type": "Image", "mediaType": "image/png", "url": "avatar.png"},
 		"attachment": [
@@ -58,9 +58,9 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 				"type": "Create",
 				"to": ["https://www.w3.org/ns/activitystreams#Public"],
 				"object": {
-					"id": "https://mastodon.social/users/scout_bot/statuses/1",
+					"id": "https://old.example/users/scout_bot/statuses/1",
 					"type": "Note",
-					"content": "<p>Hello world from Mastodon!</p>",
+					"content": "<p>Hello world from old server!</p>",
 					"published": "2026-12-01T10:00:00Z",
 					"attachment": [
 						{"type": "Document", "mediaType": "image/png", "url": "media_attachments/post1.png", "name": "Migrated screenshot"}
@@ -69,10 +69,10 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 			},
 			{
 				"type": "Create",
-				"to": ["https://mastodon.social/users/scout_bot/followers"],
+				"to": ["https://old.example/users/scout_bot/followers"],
 				"cc": ["https://www.w3.org/ns/activitystreams#Public"],
 				"object": {
-					"id": "https://mastodon.social/users/scout_bot/statuses/2",
+					"id": "https://old.example/users/scout_bot/statuses/2",
 					"type": "Note",
 					"summary": "Release note",
 					"content": "<p>Unlisted update @alice@remote.example</p>",
@@ -81,9 +81,9 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 			},
 			{
 				"type": "Create",
-				"to": ["https://mastodon.social/users/alice"],
+				"to": ["https://old.example/users/alice"],
 				"object": {
-					"id": "https://mastodon.social/users/scout_bot/statuses/3",
+					"id": "https://old.example/users/scout_bot/statuses/3",
 					"type": "Note",
 					"content": "<p>Private DM should be skipped by default</p>",
 					"published": "2026-12-03T12:00:00Z"
@@ -95,7 +95,7 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 			}
 		]
 	}`
-	followingCSV := "Account address,Show boosts,Notify on new posts,Languages\nalice@mastodon.social,true,false,\nbob@hachyderm.io,true,false,\n"
+	followingCSV := "Account address,Show boosts,Notify on new posts,Languages\nalice@remote.example,true,false,\nbob@other.example,true,false,\n"
 
 	zipPath := filepath.Join(t.TempDir(), "export.zip")
 	zf, err := os.Create(zipPath)
@@ -131,7 +131,7 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 	if rep.NotesImported != 2 || rep.NotesSkipped != 2 || rep.AttachmentsImported != 1 {
 		t.Fatalf("expected 2 imported, 2 skipped, 1 attachment, got %+v", rep)
 	}
-	if len(rep.FollowingHandles) != 2 || rep.FollowingHandles[0] != "@alice@mastodon.social" {
+	if len(rep.FollowingHandles) != 2 || rep.FollowingHandles[0] != "@alice@remote.example" {
 		t.Fatalf("unexpected following handles: %+v", rep.FollowingHandles)
 	}
 
@@ -139,7 +139,7 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(actor.AlsoKnownAs) != 1 || actor.AlsoKnownAs[0] != "https://mastodon.social/users/scout_bot" {
+	if len(actor.AlsoKnownAs) != 1 || actor.AlsoKnownAs[0] != "https://old.example/users/scout_bot" {
 		t.Fatalf("expected old actor URI in AlsoKnownAs, got %v", actor.AlsoKnownAs)
 	}
 	if len(actor.Fields) != 1 || actor.Fields[0].Name != "Website" {

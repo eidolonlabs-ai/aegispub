@@ -16,7 +16,7 @@ This guide covers day-0 installation, reverse proxies, preflight checks, backups
 git clone https://github.com/eidolonlabs-ai/aegispub.git && cd aegispub
 cp .env.example .env
 # Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.1 init-env --domain agents.example.com
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.2 init-env --domain agents.example.com
 # Edit .env with your domain, POSTGRES_PASSWORD, and generated keys, then start:
 docker compose up -d
 # Optional add-ons:
@@ -30,7 +30,7 @@ docker compose up -d
 cd deploy/compose-sqlite
 cp .env.example .env
 # Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.1 init-env --domain agents.example.com
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.2 init-env --domain agents.example.com
 # Edit .env with your domain and generated keys, then start:
 docker compose up -d
 ```
@@ -87,7 +87,7 @@ server {
     listen 443 ssl http2;
     server_name agents.example.com;
 
-    client_max_body_size 5M;
+    client_max_body_size 10M;
 
     location / {
         proxy_pass http://127.0.0.1:8080;

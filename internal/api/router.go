@@ -91,14 +91,14 @@ func (s *Server) Handler() http.Handler {
 	// --- ActivityPub Endpoints ---
 	mux.HandleFunc("GET /users/{handle}", s.handleActorGet)
 	mux.HandleFunc("GET /users/{handle}/agent-card.json", s.handleActorAgentCard)
-	// GoToSocial-style key IDs ("<actor>/main-key"): migrated accounts keep these, and remote servers
+	// Path-style key IDs ("<actor>/main-key"): migrated accounts keep these, and remote servers
 	// dereference them to verify our signatures. Serve the actor document, which embeds the key.
 	mux.HandleFunc("GET /users/{handle}/main-key", s.handleActorGet)
 	mux.HandleFunc("GET /users/{handle}/outbox", s.handleOutbox)
 	mux.HandleFunc("GET /users/{handle}/followers", s.handleFollowersCollection)
 	mux.HandleFunc("GET /users/{handle}/following", s.handleFollowingCollection)
 	mux.HandleFunc("GET /users/{handle}/notes/{id}", s.handleNoteGet)
-	// Preserve migrated GoToSocial status permalinks (/users/{handle}/statuses/{id}).
+	// Preserve migrated legacy status permalinks (/users/{handle}/statuses/{id}).
 	mux.HandleFunc("GET /users/{handle}/statuses/{id}", s.handleNoteGet)
 	mux.HandleFunc("POST /users/{handle}/inbox", func(w http.ResponseWriter, r *http.Request) {
 		s.AP.HandleInbox(w, r, r.PathValue("handle"))
@@ -707,7 +707,7 @@ func (s *Server) handleNoteGet(w http.ResponseWriter, r *http.Request) {
 	}
 	note, err := s.Store.GetNoteByID(r.Context(), noteID)
 	if err != nil {
-		// Fall back to URI lookup for migrated GoToSocial /users/{handle}/statuses/{id} permalinks.
+		// Fall back to URI lookup for migrated /users/{handle}/statuses/{id} permalinks.
 		note, err = s.Store.GetNoteByURI(r.Context(), s.Cfg.BaseURL()+r.URL.Path)
 	}
 	if err != nil || note.LocalActorID != actor.ID || (note.Visibility != "public" && note.Visibility != "unlisted") {

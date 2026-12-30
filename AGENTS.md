@@ -16,7 +16,7 @@ AegisPub is currently **pre-1.0 / beta (`0.x.y`)**. Do not rush minor or major b
 
 ## Development & Verification
 
-- **Language / Toolchain:** Go 1.24+, CGO-free (`CGO_ENABLED=0`), SQLite (`modernc.org/sqlite`) + PostgreSQL (`pgx/v5`).
+- **Language / Toolchain:** Go 1.27+, CGO-free (`CGO_ENABLED=0`), SQLite (`modernc.org/sqlite`) + PostgreSQL (`pgx/v5`).
 - **Always run before committing Go changes:**
   ```bash
   go vet ./... && go test -race -count=1 ./...

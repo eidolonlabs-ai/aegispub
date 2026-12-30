@@ -396,7 +396,7 @@ func (s *Service) BuildTombstoneDocument(rh *store.RetiredHandle) map[string]any
 }
 
 // BuildNoteObject converts a stored Note into an ActivityStreams Note JSON-LD object.
-// Mentions become Mention tags with href (required by Mastodon to notify) and actor URIs in to/cc.
+// Mentions become Mention tags with href (required by remote ActivityPub servers to notify) and actor URIs in to/cc.
 func (s *Service) BuildNoteObject(ctx context.Context, actor *store.Actor, n *store.Note) map[string]any {
 	actorURI := s.Cfg.ActorURI(actor.Handle)
 	tags := make([]map[string]any, 0, len(n.Mentions))
@@ -939,7 +939,7 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	actActor, _ := activity["actor"].(string)
 
 	// Fast-path for Fediverse Delete tombstones from unknown remote actors:
-	// Large servers (e.g. mastodon.social) broadcast Delete(Actor) to every peer whenever they ban/delete
+	// Large remote servers broadcast Delete(Actor) to every peer whenever they ban/delete
 	// an account. If we have zero cached records for the actor or signing key, we have nothing to delete
 	// locally and fetching the already-deleted actor would only hit 410 Gone and trigger remote retries.
 	if actType == "Delete" && actActor != "" && sameHost(parsedSig.KeyID, actActor) == nil {
@@ -1115,7 +1115,7 @@ func (s *Service) handleInboundFollow(ctx context.Context, remote *store.RemoteA
 func (s *Service) handleInboundUndo(ctx context.Context, remote *store.RemoteActor, act map[string]any) error {
 	switch obj := act["object"].(type) {
 	case string:
-		// Mastodon/GoToSocial may reference the original Follow by URI only.
+		// Remote ActivityPub servers may reference the original Follow by URI only.
 		_, err := s.Store.DeleteInboundFollowByActivity(ctx, obj, remote.URI)
 		return err
 	case map[string]any:
@@ -1520,8 +1520,8 @@ func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefres
 	if idx := strings.Index(keyDocURI, "#"); idx > 0 {
 		keyDocURI = keyDocURI[:idx]
 	}
-	// Mastodon key IDs are "<actor>#main-key" (serving the full actor document with "inbox");
-	// GoToSocial uses "<actor>/main-key" (which may serve a standalone key document whose owner is the actor).
+	// Fragment-style key IDs are "<actor>#main-key" (serving the full actor document with "inbox");
+	// path-style key IDs are "<actor>/main-key" (which may serve a standalone key document whose owner is the actor).
 	doc, finalURL, err := s.fetchJSON(ctx, keyDocURI)
 	if err != nil {
 		return nil, err
@@ -1785,7 +1785,7 @@ func ReadBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 // fetchJSON GETs an ActivityPub JSON document (signed with a local actor's RSA key when available,
-// required by Authorized-Fetch servers like mastodon.social) and returns it with the final URL after redirects.
+// required by Authorized-Fetch servers) and returns it with the final URL after redirects.
 func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
@@ -1814,7 +1814,7 @@ func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, st
 }
 
 // signOutboundGet signs an outbound ActivityPub GET request using a cached active local actor's RSA key
-// so servers running Authorized Fetch (e.g. mastodon.social) accept the request.
+// so servers running Authorized Fetch accept the request.
 func (s *Service) signOutboundGet(ctx context.Context, req *http.Request) {
 	if s.Sealer == nil || s.Store == nil {
 		return

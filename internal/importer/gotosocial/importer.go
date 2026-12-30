@@ -1,7 +1,6 @@
 package gotosocial
 
-// Importer for GoToSocial (verified against the production schema on 2026-12-28 and GoToSocial
-// source at commit 35f86af, internal/gtsmodel/account.go):
+// PostgreSQL database importer (based on observed PostgreSQL table schema):
 //
 //   - accounts.actor_type is a smallint enum: 0 Unknown, 1 Application (the instance actor),
 //     2 Group, 3 Organization, 4 Person, 5 Service (bot).

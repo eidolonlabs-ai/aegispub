@@ -16,7 +16,7 @@ import (
 const MaxSignatureClockSkew = 5 * time.Minute
 
 // SignRequest signs an outbound HTTP request with draft-cavage-http-signatures-12 (rsa-sha256),
-// the scheme Mastodon, GoToSocial, Pleroma and Misskey all accept. RFC 9421 is intentionally not
+// the widely supported ActivityPub signing scheme. RFC 9421 is intentionally not
 // emitted: sending Signature-Input next to a Cavage Signature header makes RFC 9421-aware servers
 // try to parse the Cavage header as an RFC 9421 dictionary and reject the request. Proper RFC 9421
 // support needs "double-knock" (retry with the other scheme) and is tracked separately.

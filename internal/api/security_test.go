@@ -254,8 +254,8 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 	signedPost(t, inbox, mallory.PublicKeyURI, priv, map[string]any{
 		"id": malloryURI + "/act/1", "type": "Create", "actor": malloryURI,
 		"object": map[string]any{
-			"id": "https://mastodon.social/users/victim/statuses/1", "type": "Note",
-			"attributedTo": "https://mastodon.social/users/victim",
+			"id": "https://remote.example/users/victim/statuses/1", "type": "Note",
+			"attributedTo": "https://remote.example/users/victim",
 			"content":      "<p>I am the victim, honest</p>", "to": []string{ariaURI},
 		},
 	})
@@ -304,8 +304,8 @@ func TestSecurity_InboundSpoofingAndForeignDelete(t *testing.T) {
 	}
 }
 
-// Migrated GoToSocial accounts keep "<actor>/main-key" key IDs; remote servers must be able to fetch them.
-func TestGoToSocialStyleKeyIDIsServed(t *testing.T) {
+// Migrated accounts using "<actor>/main-key" key IDs must be resolvable by remote servers.
+func TestPathStyleMainKeyIDIsServed(t *testing.T) {
 	inst := newTestInstance(t, "", "")
 	defer inst.cleanup()
 	provision(t, inst, map[string]any{"handle": "keyholder", "kind": "human"})

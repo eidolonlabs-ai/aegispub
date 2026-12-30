@@ -1,7 +1,6 @@
 package archive
 
-// Universal ActivityPub Archive importer supporting standard data exports from
-// Mastodon, Pleroma, Akkoma, Misskey, Sharkey, and GoToSocial.
+// Universal ActivityPub Archive importer supporting standard ActivityPub data exports.
 //
 // Accepts either an extracted directory, a .zip archive, or a .tar.gz / .tgz archive containing:
 //   - actor.json (profile metadata, original actor URI for alsoKnownAs / Account Move, avatar path)
@@ -317,7 +316,7 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 		}
 	}
 
-	// Parse following_accounts.csv (Mastodon) or following.json (generic) for optional follow migration.
+	// Parse following_accounts.csv or following.json for optional follow migration.
 	rep.FollowingHandles = parseFollowing(ar)
 
 	if oldURI != "" {

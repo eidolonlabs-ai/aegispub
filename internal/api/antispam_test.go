@@ -106,23 +106,23 @@ func TestAdminDomainPoliciesAndBlockedActorsCRUD(t *testing.T) {
 	// Blocked remote actor: upsert -> IsRemoteActorBlocked (with and without leading @) -> list -> delete
 	resp, body = doJSON(t, "POST", inst.srv.URL+"/api/v1/admin/blocked-actors", inst.admin, map[string]any{
 		"actor_uri": "",
-		"handle":    "@troll@mastodon.social",
+		"handle":    "@troll@remote.example",
 		"reason":    "mention spam",
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("upsert blocked actor: %d %s", resp.StatusCode, string(body))
 	}
-	for _, h := range []string{"@troll@mastodon.social", "troll@mastodon.social", "@TROLL@Mastodon.Social"} {
-		blocked, err := inst.store.IsRemoteActorBlocked(context.Background(), "https://mastodon.social/ap/users/999", h)
+	for _, h := range []string{"@troll@remote.example", "troll@remote.example", "@TROLL@Remote.Example"} {
+		blocked, err := inst.store.IsRemoteActorBlocked(context.Background(), "https://remote.example/ap/users/999", h)
 		if err != nil || !blocked {
 			t.Fatalf("expected handle %q to match blocklist, got blocked=%v err=%v", h, blocked, err)
 		}
 	}
 	resp, body = doJSON(t, "GET", inst.srv.URL+"/api/v1/admin/blocked-actors", inst.admin, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "troll@mastodon.social") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "troll@remote.example") {
 		t.Fatalf("list blocked actors: %d %s", resp.StatusCode, string(body))
 	}
-	resp, body = doJSON(t, "DELETE", inst.srv.URL+"/api/v1/admin/blocked-actors?actor_uri="+url.QueryEscape("@troll@mastodon.social"), inst.admin, nil)
+	resp, body = doJSON(t, "DELETE", inst.srv.URL+"/api/v1/admin/blocked-actors?actor_uri="+url.QueryEscape("@troll@remote.example"), inst.admin, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("delete blocked actor: %d %s", resp.StatusCode, string(body))
 	}
