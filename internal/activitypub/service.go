@@ -593,19 +593,25 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	// Resolve recipients outside the DB transaction so remote WebFinger/Actor HTTP calls never hold DB locks.
 	targetInboxes := map[string]bool{}
 	localRecipients := make([]*store.Actor, 0, len(mentions))
+	mentionHrefs := make(map[string]string, len(mentions))
 
 	for _, m := range mentions {
 		uHandle, domain := splitHandle(m)
 		if uHandle == "" || domain == "" {
 			continue
 		}
+		canon := strings.ToLower("@" + uHandle + "@" + domain)
 		if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
+			mentionHrefs[canon] = s.Cfg.ActorURI(uHandle)
 			if recip, err := s.Store.GetActorByHandle(ctx, uHandle); err == nil && recip.ID != actor.ID && recip.Status == "active" {
 				localRecipients = append(localRecipients, recip)
 			}
 			continue
 		}
 		if ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain); err == nil && ra != nil {
+			if ra.URI != "" {
+				mentionHrefs[canon] = ra.URI
+			}
 			if dp, dErr := s.Store.GetDomainPolicy(ctx, ra.Domain); dErr == nil && dp.Action == "block" {
 				continue
 			}
@@ -686,7 +692,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 			Direction:         "outbound",
 			Visibility:        vis,
 			InReplyToURI:      in.InReplyToURI,
-			ContentHTML:       FormatPlainTextAsHTML(text),
+			ContentHTML:       FormatNoteHTML(text, mentionHrefs),
 			ContentText:       text,
 			SummaryCW:         in.SummaryCW,
 			Mentions:          mentions,
@@ -2156,9 +2162,62 @@ func HandleBlockedOrSandboxed(local *store.Actor, remote *store.RemoteActor) boo
 // --- Helpers ---
 
 func FormatPlainTextAsHTML(text string) string {
-	escaped := html.EscapeString(strings.TrimSpace(text))
-	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
-	return "<p>" + escaped + "</p>"
+	return FormatNoteHTML(text, nil)
+}
+
+// FormatNoteHTML converts plain text into Mastodon/ActivityPub-compatible HTML, wrapping any
+// resolved @user@domain mentions in standard h-card microformat links so remote Fediverse clients
+// render clickable @username mentions instead of raw plain text.
+func FormatNoteHTML(text string, mentionHrefs map[string]string) string {
+	trimmed := strings.TrimSpace(text)
+	escapeChunk := func(chunk string) string {
+		return strings.ReplaceAll(html.EscapeString(chunk), "\n", "<br/>")
+	}
+	if len(mentionHrefs) == 0 {
+		return "<p>" + escapeChunk(trimmed) + "</p>"
+	}
+
+	matches := mentionRE.FindAllStringSubmatchIndex(trimmed, -1)
+	if len(matches) == 0 {
+		return "<p>" + escapeChunk(trimmed) + "</p>"
+	}
+
+	var b strings.Builder
+	b.Grow(len(trimmed) + 64)
+	b.WriteString("<p>")
+	last := 0
+	for _, idx := range matches {
+		if len(idx) < 4 {
+			continue
+		}
+		mStart, mEnd := idx[2], idx[3]
+		if mStart < last {
+			continue
+		}
+		// Avoid rewriting mentions embedded inside URL paths like https://host/@user@domain.
+		if mStart > 0 && trimmed[mStart-1] == '/' {
+			continue
+		}
+		rawMention := trimmed[mStart:mEnd]
+		ph, err := governance.ParseFediverseHandle(rawMention)
+		if err != nil {
+			continue
+		}
+		href := strings.TrimSpace(mentionHrefs[ph.Canonical()])
+		if href == "" || (!strings.HasPrefix(href, "https://") && !strings.HasPrefix(href, "http://")) {
+			continue
+		}
+		b.WriteString(escapeChunk(trimmed[last:mStart]))
+		b.WriteString(`<span class="h-card" translate="no"><a href="`)
+		b.WriteString(html.EscapeString(href))
+		b.WriteString(`" class="u-url mention">@<span>`)
+		b.WriteString(html.EscapeString(ph.User))
+		b.WriteString(`</span></a></span>`)
+		last = mEnd
+	}
+	b.WriteString(escapeChunk(trimmed[last:]))
+	b.WriteString("</p>")
+	return b.String()
 }
 
 // StripHTML converts sanitized ActivityPub HTML into normalized plain text, inserting spaces at

@@ -203,3 +203,26 @@ func TestStripHTMLInboundMentionsAndRepairBackfill(t *testing.T) {
 		t.Fatalf("expected idempotent second RepairInboundNotes run (0, nil), got (%d, %v)", again, err)
 	}
 }
+
+func TestFormatNoteHTMLLinkifiesMentions(t *testing.T) {
+	hrefs := map[string]string{
+		"@samantha@social.eidolonlabs.ai": "https://social.eidolonlabs.ai/users/samantha",
+		"@elena@social.eidolonlabs.ai":    "https://social.eidolonlabs.ai/users/elena",
+	}
+
+	got := FormatNoteHTML(
+		"@samantha@social.eidolonlabs.ai Thanks & hi to @elena@social.eidolonlabs.ai and @unknown@nowhere.test!\nSee https://example.com/@samantha@social.eidolonlabs.ai <ok>",
+		hrefs,
+	)
+	want := `<p><span class="h-card" translate="no"><a href="https://social.eidolonlabs.ai/users/samantha" class="u-url mention">@<span>samantha</span></a></span> Thanks &amp; hi to <span class="h-card" translate="no"><a href="https://social.eidolonlabs.ai/users/elena" class="u-url mention">@<span>elena</span></a></span> and @unknown@nowhere.test!<br/>See https://example.com/@samantha@social.eidolonlabs.ai &lt;ok&gt;</p>`
+	if got != want {
+		t.Fatalf("FormatNoteHTML mismatch:\n got: %s\nwant: %s", got, want)
+	}
+
+	// Round-tripping through StripHTML must not introduce a space between "@" and the handle.
+	stripped := StripHTML(got)
+	wantStripped := `@samantha Thanks & hi to @elena and @unknown@nowhere.test! See https://example.com/@samantha@social.eidolonlabs.ai <ok>`
+	if stripped != wantStripped {
+		t.Fatalf("StripHTML(FormatNoteHTML) mismatch:\n got: %q\nwant: %q", stripped, wantStripped)
+	}
+}
