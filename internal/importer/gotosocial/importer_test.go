@@ -72,26 +72,26 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	// Service (bot) companion, Person admin, Application instance actor, suspended bot, remote follower.
-	exec(ins, "G1", "elena", nil, "https://social.eidolonlabs.ai/users/elena", "Elena", "<p>Companion &amp; friend</p>", "Companion & friend",
-		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://social.eidolonlabs.ai/users/elena/main-key",
+	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "<p>Companion &amp; friend</p>", "Companion & friend",
+		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
 		nil, nil, "{https://old.example/users/elena}", nil)
-	exec(ins, "G2", "admin", nil, "https://social.eidolonlabs.ai/users/admin", "", "", "", 4, true,
-		gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://social.eidolonlabs.ai/users/admin/main-key", nil, nil, nil, nil)
-	exec(ins, "G3", "social.eidolonlabs.ai", nil, "https://social.eidolonlabs.ai/users/social.eidolonlabs.ai", "", "", "", 1, false,
-		gtsKeyJSON(t, instKey), gtsKeyJSON(t, &instKey.PublicKey), "https://social.eidolonlabs.ai/users/social.eidolonlabs.ai/main-key", nil, nil, nil, nil)
-	exec(ins, "G4", "oldbot", nil, "https://social.eidolonlabs.ai/users/oldbot", "", "", "", 5, false,
-		gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://social.eidolonlabs.ai/users/oldbot/main-key", nil, nil, nil, time.Now().UTC())
-	exec(ins, "R1", "GlassReef", "mastodon.social", "https://mastodon.social/users/GlassReef", "GlassReef", "", "", 4, false,
-		nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://mastodon.social/users/GlassReef#main-key",
-		"https://mastodon.social/users/GlassReef/inbox", "https://mastodon.social/inbox", nil, nil)
-	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F1', 'https://mastodon.social/follows/1', 'R1', 'G1')`)
+	exec(ins, "G2", "admin", nil, "https://agents.example.com/users/admin", "", "", "", 4, true,
+		gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key", nil, nil, nil, nil)
+	exec(ins, "G3", "agents.example.com", nil, "https://agents.example.com/users/agents.example.com", "", "", "", 1, false,
+		gtsKeyJSON(t, instKey), gtsKeyJSON(t, &instKey.PublicKey), "https://agents.example.com/users/agents.example.com/main-key", nil, nil, nil, nil)
+	exec(ins, "G4", "oldbot", nil, "https://agents.example.com/users/oldbot", "", "", "", 5, false,
+		gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/oldbot/main-key", nil, nil, nil, time.Now().UTC())
+	exec(ins, "R1", "Alex", "remote.example", "https://remote.example/users/Alex", "Alex", "", "", 4, false,
+		nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/Alex#main-key",
+		"https://remote.example/users/Alex/inbox", "https://remote.example/inbox", nil, nil)
+	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F1', 'https://remote.example/follows/1', 'R1', 'G1')`)
 	// Local-to-local follow (admin follows elena) must be preserved on both ends (inbound + outbound).
-	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F2', 'https://social.eidolonlabs.ai/follows/2', 'G2', 'G1')`)
-	// Local status without a `local` column (GoToSocial 0.22.6 schema) + a remote status that must be ignored.
+	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F2', 'https://agents.example.com/follows/2', 'G2', 'G1')`)
+	// Local status without a `local` column + a remote status that must be ignored.
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S1', 'G1', 'https://social.eidolonlabs.ai/users/elena/statuses/S1', 'https://social.eidolonlabs.ai/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, ?)`, time.Now().UTC())
+		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, ?)`, time.Now().UTC())
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S2', 'R1', 'https://mastodon.social/users/GlassReef/statuses/S2', 'https://mastodon.social/users/GlassReef', '', '', '<p>Remote</p>', 'Remote', '', 1, ?)`, time.Now().UTC())
+		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Remote</p>', 'Remote', '', 1, ?)`, time.Now().UTC())
 
 	dst, err := storetest.Open(ctx, t)
 	if err != nil {
@@ -99,9 +99,9 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	defer dst.Close()
 	sealer, _ := crypto.NewSealer(make([]byte, 32))
-	cfg := &config.Config{Scheme: "https", HostDomain: "social.eidolonlabs.ai", AccountDomain: "social.eidolonlabs.ai"}
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
 
-	rep, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-eidolon")
+	rep, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-import")
 	if err != nil {
 		t.Fatalf("ImportFromDB: %v", err)
 	}
@@ -115,10 +115,10 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elena.Kind != "agent" || elena.SponsorID != "sponsor-eidolon" || elena.Bio != "Companion & friend" {
+	if elena.Kind != "agent" || elena.SponsorID != "sponsor-import" || elena.Bio != "Companion & friend" {
 		t.Fatalf("unexpected elena: kind=%s sponsor=%s bio=%q", elena.Kind, elena.SponsorID, elena.Bio)
 	}
-	if elena.PublicKeyURI != "https://social.eidolonlabs.ai/users/elena/main-key" {
+	if elena.PublicKeyURI != "https://agents.example.com/users/elena/main-key" {
 		t.Fatalf("public key URI must be preserved for federation continuity, got %s", elena.PublicKeyURI)
 	}
 	if len(elena.AlsoKnownAs) != 1 || elena.AlsoKnownAs[0] != "https://old.example/users/elena" {
@@ -146,14 +146,14 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	if admin, err := dst.GetActorByHandle(ctx, "admin"); err != nil || admin.Kind != "human" || !admin.ManuallyApprovesFollowers {
 		t.Fatalf("admin import wrong: %+v err=%v", admin, err)
 	}
-	if _, err := dst.GetActorByHandle(ctx, "social.eidolonlabs.ai"); err == nil {
+	if _, err := dst.GetActorByHandle(ctx, "agents.example.com"); err == nil {
 		t.Fatal("instance actor must not be imported")
 	}
 	if _, err := dst.GetRetiredHandle(ctx, "oldbot"); err != nil {
 		t.Fatalf("expected oldbot retired: %v", err)
 	}
-	ra, err := dst.GetRemoteActorByURI(ctx, "https://mastodon.social/users/GlassReef")
-	if err != nil || ra.Handle != "@glassreef@mastodon.social" {
+	ra, err := dst.GetRemoteActorByURI(ctx, "https://remote.example/users/Alex")
+	if err != nil || ra.Handle != "@alex@remote.example" {
 		t.Fatalf("remote actor import wrong: %+v err=%v", ra, err)
 	}
 	follows, err := dst.ListFollows(ctx, elena.ID, "inbound", "accepted")
@@ -165,14 +165,14 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	adminFollowing, err := dst.ListFollows(ctx, admin.ID, "outbound", "accepted")
-	if err != nil || len(adminFollowing) != 1 || adminFollowing[0].RemoteActorURI != "https://social.eidolonlabs.ai/users/elena" {
+	if err != nil || len(adminFollowing) != 1 || adminFollowing[0].RemoteActorURI != "https://agents.example.com/users/elena" {
 		t.Fatalf("expected local-to-local outbound follow preserved, got %+v err=%v", adminFollowing, err)
 	}
-	note, err := dst.GetNoteByURI(ctx, "https://social.eidolonlabs.ai/users/elena/statuses/S1")
+	note, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S1")
 	if err != nil || note.ContentText != "Hello world" || note.LocalActorID != elena.ID {
 		t.Fatalf("expected local status S1 imported, got %+v err=%v", note, err)
 	}
-	if _, err := dst.GetNoteByURI(ctx, "https://mastodon.social/users/GlassReef/statuses/S2"); err == nil {
+	if _, err := dst.GetNoteByURI(ctx, "https://remote.example/users/Alex/statuses/S2"); err == nil {
 		t.Fatal("remote status S2 must not be imported as local")
 	}
 }

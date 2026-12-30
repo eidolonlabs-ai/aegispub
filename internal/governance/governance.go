@@ -27,9 +27,9 @@ var validHandleRE = regexp.MustCompile(`^[a-z0-9_]{3,24}$`)
 var reservedHandles = map[string]bool{
 	"admin": true, "administrator": true, "support": true, "safety": true,
 	"root": true, "api": true, "mcp": true, "gateway": true, "rooms": true,
-	"social": true, "matrix": true, "eidolon": true, "aegis": true, "aegispub": true,
+	"social": true, "matrix": true, "aegis": true, "aegispub": true,
 	"postmaster": true, "abuse": true, "system": true, "help": true,
-	"conduit": true, "tuwunel": true, "well-known": true, "inbox": true, "outbox": true,
+	"well-known": true, "inbox": true, "outbox": true,
 }
 
 var (

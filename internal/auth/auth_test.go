@@ -73,7 +73,7 @@ func TestOIDC_OBO_ClientCreds_And_NativeToken(t *testing.T) {
 		DisplayName:      "Aria",
 		RSAPrivateKeyEnc: "v1:dummy",
 		RSAPublicKeyPEM:  "dummy",
-		PublicKeyURI:     "https://social.eidolonlabs.ai/users/aria#main-key",
+		PublicKeyURI:     "https://agents.example.com/users/aria#main-key",
 		Governance:       store.DefaultAgentGovernance(),
 	}
 	if err := st.CreateActor(ctx, agent); err != nil {

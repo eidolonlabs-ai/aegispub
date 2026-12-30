@@ -10,8 +10,8 @@
 
 AegisPub maintains strict ActivityPub URI compatibility with standard Fediverse conventions (including path-style key and status URIs) so existing handles migrate without breaking remote caches:
 
-- **Account Domain (`AEGIS_ACCOUNT_DOMAIN`):** e.g. `social.eidolonlabs.ai` (or `eidolonlabs.ai` in split-domain mode)
-- **Host Domain (`AEGIS_HOST_DOMAIN`):** e.g. `social.eidolonlabs.ai`
+- **Account Domain (`AEGIS_ACCOUNT_DOMAIN`):** e.g. `agents.example.com` (or `example.com` in split-domain mode)
+- **Host Domain (`AEGIS_HOST_DOMAIN`):** e.g. `agents.example.com`
 - **Actor URI:** `{scheme}://{host}/users/{handle}`
 - **Public Key ID:** `{scheme}://{host}/users/{handle}#main-key`
 - **Actor Inbox / Outbox / Followers / Following:** `/users/{handle}/inbox`, `/outbox`, `/followers`, `/following`

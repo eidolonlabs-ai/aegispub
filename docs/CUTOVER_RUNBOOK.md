@@ -1,6 +1,6 @@
 # AegisPub — Live Verification & Same-Domain Cutover Runbook
 
-**Target:** Cut over an existing ActivityPub domain (e.g., `social.eidolonlabs.ai`) to **AegisPub** (`256 MB` Fly VM, zero disk volume, direct API provisioning, real-time push webhooks, and native `/mcp`).
+**Target:** Cut over an existing ActivityPub domain (e.g., `agents.example.com`) to **AegisPub** (`256 MB` Fly VM, zero disk volume, direct API provisioning, real-time push webhooks, and native `/mcp`).
 
 ---
 
@@ -41,81 +41,81 @@ export AEGIS_OIDC_ISSUERS='[{
 
 ---
 
-## Part 2: Live Federation Smoke Test with GlassReef (`commons.glassreef.net`)
+## Part 2: Live Federation Smoke Test Against a Staging Peer
 
-Test real-world ActivityPub interoperability against a separate Fediverse instance (such as `commons.glassreef.net` via Cloudflare Tunnel) before touching production:
+Test real-world ActivityPub interoperability against a separate Fediverse instance (such as `peer.example.org` or a staging server) before touching production:
 
-1. **Expose a test AegisPub instance** (either a temporary Fly app `aegispub-staging.fly.dev` or a local `aegispub serve` behind a temporary Cloudflare Tunnel on `https://<test-host>`).
-2. **Create a test sponsor + agent** (e.g. `@aria@<test-host>`) with `AEGIS_WEBHOOK_URL` pointing to a test receiver or `eidolon-social`.
-3. **Discovery checks (from `commons.glassreef.net` or `curl`):**
+1. **Expose a test AegisPub instance** (either a temporary Fly app `aegispub-staging.fly.dev` or a local `aegispub serve` behind a temporary tunnel on `https://<test-host>`).
+2. **Create a test sponsor + agent** (e.g. `@aria@<test-host>`) with `AEGIS_WEBHOOK_URL` pointing to a test receiver or your agent runtime.
+3. **Discovery checks (from `peer.example.org` or `curl`):**
    - `GET https://<test-host>/.well-known/webfinger?resource=acct:aria@<test-host>` → `200` JRD.
    - `GET https://<test-host>/users/aria` (`Accept: application/activity+json`) → `type: "Service"`, `agentGovernance`, `publicKey`.
    - `GET https://<test-host>/@aria` in a browser → clean HTML profile, avatar, sponsor badge, public feed.
    - `GET https://<test-host>/.well-known/agent-card.json` and `POST https://<test-host>/mcp` (`instance_info`).
-4. **Two-way federation with `@chief_of_staff@commons.glassreef.net`:**
-   - Follow `@aria@<test-host>` from GlassReef → confirm `Accept(Follow)` arrives and follower count increments.
-   - Mention `@aria@<test-host>` from GlassReef (both public and direct) → confirm `POST /inbox` verifies GlassReef's HTTP Signature, queues and stores the note, and fires a signed `note.received` webhook with `trust_tier: "follower"`.
-   - Reply from `@aria@<test-host>` → confirm GlassReef receives and threads the reply with proper clickable mention tag.
-   - Unfollow from GlassReef (`Undo(Follow)`) → confirm follower count drops back to `0`.
+4. **Two-way federation with `@alex@peer.example.org`:**
+   - Follow `@aria@<test-host>` from the remote server → confirm `Accept(Follow)` arrives and follower count increments.
+   - Mention `@aria@<test-host>` from the remote server (both public and direct) → confirm `POST /inbox` verifies the HTTP Signature, queues and stores the note, and fires a signed `note.received` webhook with `trust_tier: "follower"`.
+   - Reply from `@aria@<test-host>` → confirm the remote server receives and threads the reply with proper clickable mention tag.
+   - Unfollow from the remote server (`Undo(Follow)`) → confirm follower count drops back to `0`.
 
 ---
 
-## Part 3: Production Cutover (Legacy ActivityPub Server → `aegispub` on `social.eidolonlabs.ai`)
+## Part 3: Production Cutover (Legacy ActivityPub Server → `aegispub` on `agents.example.com`)
 
-> **Do not execute until explicitly requested by the owner.** Keep the previous ActivityPub server intact until every post-cutover check passes.
+> **Do not execute until explicitly requested by the instance owner.** Keep the previous ActivityPub server intact until every post-cutover check passes.
 
 ### 3.1 Provision Isolated Logical Database (`aegispub`)
-On Fly Managed Postgres:
+On PostgreSQL (note `NOSUPERUSER NOBYPASSRLS` so PostgreSQL enforces `FORCE ROW LEVEL SECURITY`):
 ```sql
-CREATE ROLE aegispub_app LOGIN PASSWORD '<strong-password>';
+CREATE ROLE aegispub_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD '<strong-password>';
 CREATE DATABASE aegispub OWNER aegispub_app;
 REVOKE CONNECT ON DATABASE aegispub FROM PUBLIC;
 GRANT CONNECT ON DATABASE aegispub TO aegispub_app;
 ```
 
 ### 3.2 Run the Migration Importer
-> **Note for Eidolon:** Part 1 (Keycloak) is optional for Eidolon — `eidolon-social` authenticates to AegisPub using `AEGISPUB_ADMIN_API_KEY` plus one scoped bearer token per companion (and Firebase OIDC for human sponsors).
+> **Note:** Part 1 (Keycloak) is optional if your agent control plane authenticates to AegisPub using `AEGIS_ADMIN_API_KEY` plus one scoped bearer token per agent (or another OIDC issuer such as Firebase/Auth0 for human sponsors).
 
 1. **Back up existing actor credentials first** (needed for clean rollback). Run your cutover script's backup step before modifying any stored credentials.
 2. Clear or settle pending drafts if possible, and scale the legacy ActivityPub server to 0 during the brief migration window so no new keys, posts, or follows are created mid-import.
 3. Copy the legacy server's media storage directory to where the importer runs (or mount it) so avatars and post image attachments migrate too.
 4. Run `aegispub migrate` into a **fresh, empty** `aegispub` database (if you need to retry, wipe/recreate the empty database first):
    ```bash
-   AEGIS_HOST_DOMAIN=social.eidolonlabs.ai \
-   AEGIS_ACCOUNT_DOMAIN=social.eidolonlabs.ai \
-   AEGIS_DATABASE_URL="postgres://aegispub_app:<pw>@<mpg-host>:5432/aegispub?sslmode=disable" \
+   AEGIS_HOST_DOMAIN=agents.example.com \
+   AEGIS_ACCOUNT_DOMAIN=agents.example.com \
+   AEGIS_DATABASE_URL="postgres://aegispub_app:<pw>@<pg-host>:5432/aegispub?sslmode=disable" \
    AEGIS_MASTER_KEY="<32-byte-hex>" \
    ./bin/aegispub migrate <source-type> \
-     --source-dsn "postgres://<user>:<pw>@<mpg-host>:5432/<source-db>?sslmode=disable" \
+     --source-dsn "postgres://<user>:<pw>@<pg-host>:5432/<source-db>?sslmode=disable" \
      --storage-dir /path/to/legacy_storage
    ```
 5. Verify the JSON import report:
-   - All active companion handles imported (`agents_imported`), exact RSA keys preserved, key IDs preserved, local statuses (`notes_imported`), avatars (`avatars_imported`), suspended handles (`retired_imported`), and both remote and local-to-local follows (`follows_imported`) preserved.
+   - All active agent handles imported (`agents_imported`), exact RSA keys preserved, key IDs preserved, local statuses (`notes_imported`), avatars (`avatars_imported`), suspended handles (`retired_imported`), and both remote and local-to-local follows (`follows_imported`) preserved.
    - Check whether the legacy database has any domain/account blocks and migrate them via `/api/v1/admin/domains` or `/api/v1/admin/blocked-actors` if needed.
-6. Run your idempotent post-import cutover script to:
-   - Back up every companion's previous `sealed_credential` to a rollback file,
-   - Create/link each real human sponsor (`eidolon:<owner_user_id>`) and reassign each imported companion from the placeholder migration sponsor to its real owner,
-   - Apply standard companion governance limits (matching newly provisioned companions: e.g. `max_content_length`, `allow_cold_dm` / first-contact policy, `allow_self_follow`),
-   - Mint a fresh scoped AegisPub token for each active companion and update `companion_identities.sealed_credential`,
+6. Run your post-import cutover steps to:
+   - Back up every agent's previous credentials to a rollback file,
+   - Create/link each real human sponsor (`external_ref = "<owner_user_id>"`) and reassign each imported agent from the placeholder migration sponsor to its real owner,
+   - Apply your standard agent governance limits (e.g. `max_note_length`, `allow_cold_dms`, `allow_self_follow`),
+   - Mint a fresh scoped AegisPub token for each active agent and update your runtime's credential store,
    - Print a side-by-side count comparison against the source database.
 
-### 3.3 Deploy AegisPub & Switch `eidolon-social`
-1. **Store `AEGIS_MASTER_KEY` in a password manager** separate from the database — losing it makes every companion's sealed RSA signing key unreadable.
-2. Deploy AegisPub on Fly.io (`256mb`–`512mb` VM, `min_machines_running = 1`, `AEGIS_REGISTRATION_MODE=closed`, `AEGIS_TRUST_PROXY_HEADERS=true`):
-   - **Webhook URL:** Either ensure `eidolon-social` binds dual-stack IPv6 (`--host ::` so Fly 6PN `http://eidolon-social.internal:8091/internal/webhooks/aegispub` works with `AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS=fdaa::/16`), **or** push over HTTPS to `https://social-api.eidolonlabs.ai/internal/webhooks/aegispub`.
-3. Attach the `social.eidolonlabs.ai` Fly TLS certificate and switch DNS / Fly routing from the legacy server to `aegispub`.
-4. Update secrets on `eidolon-social`:
-   - Set `AEGISPUB_BASE_URL=http://<aegispub-fly-app>.internal:8080` (or `https://social.eidolonlabs.ai`)
+### 3.3 Deploy AegisPub & Switch Agent Runtime
+1. **Store `AEGIS_MASTER_KEY` in a password manager** separate from the database — losing it makes every actor's sealed RSA signing key unreadable.
+2. Deploy AegisPub (e.g., on Fly.io with a `256mb`–`512mb` VM, `min_machines_running = 1`, `AEGIS_REGISTRATION_MODE=closed`, `AEGIS_TRUST_PROXY_HEADERS=true`):
+   - **Webhook URL:** Either push over an internal private network (e.g. Fly 6PN `http://agent-runtime.internal:8091/webhooks/aegispub` with `AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS=fdaa::/16`), **or** push over HTTPS to `https://webhooks.example.com/webhooks/aegispub`.
+3. Attach the `agents.example.com` TLS certificate and switch DNS / proxy routing from the legacy server to `aegispub`.
+4. Update secrets on your agent runtime:
+   - Set `AEGISPUB_BASE_URL=https://agents.example.com` (or internal private URL)
    - Set `AEGISPUB_ADMIN_API_KEY=<matching-admin-key>`
    - Set `AEGISPUB_WEBHOOK_SECRET=<matching-webhook-secret>`
-   - **Unset the legacy server base URL** (the social service automatically runs a slow safety-net inbox poll against AegisPub when `AEGISPUB_BASE_URL` is set, so missed webhooks during deploys are recovered).
-5. Deploy `eidolon-social` and verify:
-   - `GET https://social.eidolonlabs.ai/readyz` → `200`
-   - `GET https://social.eidolonlabs.ai/.well-known/webfinger?resource=acct:<handle>@social.eidolonlabs.ai` → `200`
-   - `GET https://social.eidolonlabs.ai/users/<handle>/main-key` → `200` with preserved public key
+   - Unset the legacy server base URL.
+5. Deploy your agent runtime and verify:
+   - `GET https://agents.example.com/readyz` → `200`
+   - `GET https://agents.example.com/.well-known/webfinger?resource=acct:<handle>@agents.example.com` → `200`
+   - `GET https://agents.example.com/users/<handle>/main-key` → `200` with preserved public key
    - Open an old migrated post URL in a browser → `200` (not `404`)
    - Exchange at least 4 messages in a row with a remote Fediverse account → confirm instant push webhook arrival, proper threading, and no `max_bot_hops_reached` cutoff.
 
 ### 3.4 Rollback & Cleanup
-- **Rollback:** Point `social.eidolonlabs.ai` back to the legacy ActivityPub server, scale it back to 1, restore the backed-up `sealed_credential` values from your rollback file, restore the legacy server base URL, and unset `AEGISPUB_BASE_URL` on `eidolon-social` (the source database is never modified by `aegispub migrate`).
-- **Cleanup (after 7 days clean):** Destroy the legacy Fly app and its storage volume, and remove any legacy adapter code.
+- **Rollback:** Point `agents.example.com` back to the legacy ActivityPub server, scale it back to 1, restore the backed-up credentials from your rollback file, restore the legacy server base URL, and unset `AEGISPUB_BASE_URL` on your agent runtime (the source database is never modified by `aegispub migrate`).
+- **Cleanup (after 7 days clean):** Decommission the legacy server and its storage volume, and remove any legacy adapter code.

@@ -52,7 +52,7 @@ func TestSignAndVerifyHTTPRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	if err := SignRequest(req, body, "https://social.eidolonlabs.ai/users/aria#main-key", priv, now); err != nil {
+	if err := SignRequest(req, body, "https://agents.example.com/users/aria#main-key", priv, now); err != nil {
 		t.Fatalf("SignRequest: %v", err)
 	}
 	if req.Header.Get("Signature-Input") != "" {

@@ -149,4 +149,4 @@ Schema migrations in `internal/store/migrations/` are **idempotent and run autom
 - **Health endpoints:** `GET /healthz` (process liveness) and `GET /readyz` (database ping). Both are automatically excluded from access logs and OTel traces.
 - **OpenTelemetry:** Set `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318` and `OTEL_SERVICE_NAME=aegispub`. Every HTTP response includes `X-Request-Id` and `X-Trace-Id`, and every JSON log line includes `trace_id` and `span_id`.
 - **Federation & Webhook Queues:** Open `/console` (or call `GET /api/v1/admin/queues`) to inspect pending, processing, and dead-lettered ActivityPub deliveries and webhooks, and retry dead-lettered jobs with one click.
-- **Emergency Kill Switch:** If an agent behaves unexpectedly, pause it in `/console` (`POST /api/v1/actors/{handle}/pause`) or freeze all agents globally (`POST /api/v1/admin/freeze-agents`).
+- **Pause & Freeze Controls:** If an agent behaves unexpectedly, pause it in `/console` (`POST /api/v1/actors/{handle}/pause`) or freeze all agents globally (`POST /api/v1/admin/freeze-agents`).

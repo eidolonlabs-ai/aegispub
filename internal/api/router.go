@@ -1632,7 +1632,7 @@ func (s *Server) setActorStatus(w http.ResponseWriter, r *http.Request, status, 
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "actor is retired"})
 		return
 	}
-	// A sponsor may pause/resume, but only an admin can lift an admin or kill-switch suspension.
+	// A sponsor may pause/resume, but only an admin can lift an administrative suspension.
 	if !p.IsAdmin && actor.Status == "suspended" {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "actor is suspended; only an admin can restore it"})
 		return

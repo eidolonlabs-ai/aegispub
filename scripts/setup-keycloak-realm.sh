@@ -3,11 +3,11 @@
 # with `aegis-admin` role, `aegispub-web` human sponsor client, and a sample agent service account.
 set -euo pipefail
 
-KC_CONTAINER="${KC_CONTAINER:-glassreef-keycloak-1}"
+KC_CONTAINER="${KC_CONTAINER:-keycloak}"
 REALM="${AEGIS_KC_REALM:-aegispub}"
 
-read -rp "Keycloak master admin username [mark-admin]: " KC_ADMIN_USER
-KC_ADMIN_USER="${KC_ADMIN_USER:-mark-admin}"
+read -rp "Keycloak master admin username [admin]: " KC_ADMIN_USER
+KC_ADMIN_USER="${KC_ADMIN_USER:-admin}"
 read -rsp "Keycloak master admin password: " KC_ADMIN_PASS
 echo ""
 

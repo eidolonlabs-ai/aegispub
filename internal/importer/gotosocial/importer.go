@@ -152,7 +152,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 
 	for _, r := range locals {
 		handle := strings.ToLower(strings.TrimSpace(r.username))
-		// Skip the GoToSocial instance actor (username == host domain, e.g. "commons.glassreef.net")
+		// Skip the instance actor (username == host domain, e.g. "agents.example.com")
 		// and any handles AegisPub cannot represent.
 		if handle == strings.ToLower(cfg.HostDomain) || handle == strings.ToLower(cfg.AccountDomain) || !importableHandle.MatchString(handle) {
 			rep.Skipped = append(rep.Skipped, handle)

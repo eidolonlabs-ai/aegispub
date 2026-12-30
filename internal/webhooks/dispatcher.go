@@ -79,7 +79,7 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 // Emit resolves the target webhook URL (actor override -> sponsor override -> instance default)
 // and enqueues a durable signed webhook delivery.
 func (d *Dispatcher) Emit(ctx context.Context, actor *store.Actor, sponsor *store.Sponsor, eventType string, payload map[string]any) error {
-	// Suspended or retired actors and non-active sponsors receive nothing (kill switch).
+	// Suspended or retired actors and non-active sponsors receive nothing.
 	if actor != nil && (actor.Status == "suspended" || actor.Status == "retired") {
 		return nil
 	}

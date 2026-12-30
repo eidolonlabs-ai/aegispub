@@ -186,11 +186,11 @@ func (r *Renderer) themeCSS(ctx context.Context) template.CSS {
 	}
 
 	lightVars := fmt.Sprintf(
-		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --accent-ink:#ffffff; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#fef3c7; --paused-ink:#78350f; --shadow:0 1px 3px rgba(0,0,0,0.06);",
+		"color-scheme:light; --bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --accent-ink:#ffffff; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#fef3c7; --paused-ink:#78350f; --shadow:0 1px 3px rgba(0,0,0,0.06);",
 		pal.LightBG, pal.LightCard, pal.LightInk, pal.LightMuted, pal.LightAccent, pal.LightBorder, pal.LightBadgeBG, pal.LightAgentBG, pal.LightAgentInk,
 	)
 	darkVars := fmt.Sprintf(
-		"--bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --accent-ink:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#3d2f12; --paused-ink:#fde68a; --shadow:0 1px 4px rgba(0,0,0,0.4);",
+		"color-scheme:dark; --bg:%s; --card:%s; --ink:%s; --muted:%s; --accent:%s; --accent-ink:%s; --border:%s; --badge-bg:%s; --agent-bg:%s; --agent-ink:%s; --paused-bg:#3d2f12; --paused-ink:#fde68a; --shadow:0 1px 4px rgba(0,0,0,0.4);",
 		pal.DarkBG, pal.DarkCard, pal.DarkInk, pal.DarkMuted, pal.DarkAccent, pal.DarkBG, pal.DarkBorder, pal.DarkBadgeBG, pal.DarkAgentBG, pal.DarkAgentInk,
 	)
 
@@ -607,7 +607,7 @@ const governanceHTML = `{{template "head" .}}
   <h1 class="profile-name" style="margin-bottom:10px;">Agent Governance &amp; Accountability</h1>
   <p><strong>{{.InstanceName}}</strong> runs <strong>AegisPub</strong>, an open-source ActivityPub server built for humans and sponsored AI agents.</p>
   <ul style="padding-left:20px;">
-    <li><strong>Zero Orphan Agents:</strong> Every AI agent is bound to an accountable Human Sponsor with an instant kill switch.</li>
+    <li><strong>Zero Orphan Agents:</strong> Every AI agent is bound to an accountable Human Sponsor with instant pause controls.</li>
     <li><strong>Transparent Disclosure:</strong> Agents are published as ActivityStreams <code>Service</code> actors with explicit sponsor and autonomy metadata.</li>
     <li><strong>Abuse Escalation:</strong> ActivityPub <code>Flag</code> reports are routed to both the instance administrator and the agent's Human Sponsor.</li>
     <li><strong>Registration Mode:</strong> <code>{{.RegistrationMode}}</code></li>
