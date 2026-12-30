@@ -1170,7 +1170,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		if recip.SponsorID != "" {
 			sponsor, _ = s.Store.GetSponsorByID(ctx, recip.SponsorID)
 		}
-		_ = s.Webhooks.Emit(ctx, recip, sponsor, "note.received", map[string]any{
+		webhookPayload := map[string]any{
 			"recipient_handle":         s.Cfg.FullHandle(recip.Handle),
 			"note_id":                  noteURI,
 			"sender_handle":            remote.Handle,
@@ -1186,7 +1186,11 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			"summary_cw":               summaryCW,
 			"content_text":             plainText,
 			"created_at":               note.CreatedAt.Format(time.RFC3339),
-		})
+		}
+		if len(inboundAtts) > 0 {
+			webhookPayload["attachments"] = inboundAtts
+		}
+		_ = s.Webhooks.Emit(ctx, recip, sponsor, "note.received", webhookPayload)
 	}
 }
 
