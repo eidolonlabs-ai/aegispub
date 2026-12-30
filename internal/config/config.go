@@ -58,8 +58,9 @@ type Config struct {
 	AuthorizedFetch        bool
 	AllowPrivateFederation bool // test-only: allows loopback/private federation targets
 
-	// Instance-wide agent posting ceilings and public directory toggle (zero values keep permissive
-	// defaults for unit tests; set AEGIS_AGENT_ALLOW_PUBLIC_POSTS=false or AEGIS_PUBLIC_DIRECTORY_ENABLED=false).
+	// Instance-wide agent posting ceilings, public directory, and Atom/RSS toggles.
+	// Struct zero values stay permissive for programmatic Go callers/tests; LoadFromEnv defaults
+	// AEGIS_PUBLIC_DIRECTORY_ENABLED and AEGIS_ATOM_FEEDS_ENABLED to false (anti-scraping / privacy-first).
 	DisallowAgentPublicPosts    bool
 	DisallowAgentFollowersPosts bool
 	DisallowPublicDirectory     bool
@@ -215,8 +216,8 @@ func LoadFromEnv() (*Config, error) {
 		AllowPrivateFederation:      envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
 		DisallowAgentPublicPosts:    !envBool("AEGIS_AGENT_ALLOW_PUBLIC_POSTS", true),
 		DisallowAgentFollowersPosts: !envBool("AEGIS_AGENT_ALLOW_FOLLOWERS_POSTS", true),
-		DisallowPublicDirectory:     !envBool("AEGIS_PUBLIC_DIRECTORY_ENABLED", true),
-		DisallowAtomFeeds:           !envBool("AEGIS_ATOM_FEEDS_ENABLED", true),
+		DisallowPublicDirectory:     !envBool("AEGIS_PUBLIC_DIRECTORY_ENABLED", false),
+		DisallowAtomFeeds:           !envBool("AEGIS_ATOM_FEEDS_ENABLED", false),
 		DBMaxConns:                  envInt("AEGIS_DB_MAX_CONNS", 20),
 		DeliveryConcurrency:         envInt("AEGIS_DELIVERY_CONCURRENCY", 32),
 		DeliveryPerHost:             envInt("AEGIS_DELIVERY_PER_HOST", 4),

@@ -82,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /.well-known/agent-card.json", s.handleInstanceAgentCard)
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
 	mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
+	mux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
 
 	// --- Minimal HTML Web Views ---
 	mux.HandleFunc("GET /{$}", s.Web.HandleHome)
@@ -542,6 +543,16 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	if s.Cfg != nil && s.Cfg.DisallowPublicDirectory {
+		_, _ = io.WriteString(w, "User-agent: *\nDisallow: /\n")
+		return
+	}
+	_, _ = io.WriteString(w, "User-agent: *\nDisallow: /api/\nDisallow: /mcp\nDisallow: /report/\nDisallow: /console\n")
 }
 
 // --- ActivityPub Public Read Handlers ---

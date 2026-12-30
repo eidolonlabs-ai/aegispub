@@ -161,6 +161,28 @@ func TestPublicDirectoryDisabled(t *testing.T) {
 	if profResp.StatusCode != http.StatusOK || !strings.Contains(string(profBytes), "Secret Companion") {
 		t.Fatalf("expected direct /@secret_companion lookup to succeed, got %d", profResp.StatusCode)
 	}
+
+	// 5. /robots.txt disallows root crawling when public directory is disabled, and scopes disallow paths when enabled
+	robResp, err := http.Get(inst.srv.URL + "/robots.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	robBytes, _ := io.ReadAll(robResp.Body)
+	robResp.Body.Close()
+	if robResp.StatusCode != http.StatusOK || !strings.Contains(string(robBytes), "Disallow: /\n") {
+		t.Fatalf("expected /robots.txt to disallow / when directory disabled, got %d:\n%s", robResp.StatusCode, robBytes)
+	}
+
+	inst.cfg.DisallowPublicDirectory = false
+	robOpenResp, err := http.Get(inst.srv.URL + "/robots.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	robOpenBytes, _ := io.ReadAll(robOpenResp.Body)
+	robOpenResp.Body.Close()
+	if robOpenResp.StatusCode != http.StatusOK || strings.Contains(string(robOpenBytes), "Disallow: /\n") || !strings.Contains(string(robOpenBytes), "Disallow: /api/") {
+		t.Fatalf("expected /robots.txt to allow public pages while disallowing /api/ when directory enabled, got:\n%s", robOpenBytes)
+	}
 }
 
 func TestAtomFeedsDisabledAndLatest20ProfileCap(t *testing.T) {

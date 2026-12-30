@@ -50,13 +50,34 @@ func TestLoadFromEnvValidatesDatabaseAndSecrets(t *testing.T) {
 		}
 	}
 
-	// Valid Postgres URI and libpq keyword/value DSNs (e.g. Unix socket) succeed.
+	// Valid Postgres URI and libpq keyword/value DSNs (e.g. Unix socket) succeed,
+	// and privacy-first defaults disable public directory & Atom/RSS feeds unless opted in.
 	for _, okDB := range []string{validPG, "host=/var/run/postgresql dbname=aegispub user=aegispub"} {
 		t.Setenv("AEGIS_DATABASE_URL", okDB)
 		t.Setenv("AEGIS_MASTER_KEY", validMaster)
 		t.Setenv("AEGIS_ADMIN_API_KEY", validAdmin)
-		if _, err := config.LoadFromEnv(); err != nil {
+		t.Setenv("AEGIS_PUBLIC_DIRECTORY_ENABLED", "")
+		t.Setenv("AEGIS_ATOM_FEEDS_ENABLED", "")
+		cfg, err := config.LoadFromEnv()
+		if err != nil {
 			t.Fatalf("expected valid config (%s) to load, got: %v", okDB, err)
 		}
+		if !cfg.DisallowPublicDirectory || !cfg.DisallowAtomFeeds {
+			t.Fatalf("expected DisallowPublicDirectory and DisallowAtomFeeds to default true, got dir=%v atom=%v",
+				cfg.DisallowPublicDirectory, cfg.DisallowAtomFeeds)
+		}
+	}
+
+	t.Setenv("AEGIS_DATABASE_URL", validPG)
+	t.Setenv("AEGIS_MASTER_KEY", validMaster)
+	t.Setenv("AEGIS_ADMIN_API_KEY", validAdmin)
+	t.Setenv("AEGIS_PUBLIC_DIRECTORY_ENABLED", "true")
+	t.Setenv("AEGIS_ATOM_FEEDS_ENABLED", "true")
+	optedIn, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv opt-in: %v", err)
+	}
+	if optedIn.DisallowPublicDirectory || optedIn.DisallowAtomFeeds {
+		t.Fatalf("expected explicit =true to enable public directory and Atom feeds")
 	}
 }
