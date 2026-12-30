@@ -254,19 +254,59 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		}
 	}
 
-	// 2. tools/list: every parameter has a description, and every limit parameter declares minimum/maximum/default.
+	// 2. Anonymous tools/list omits read_my_inbox from read_thread's note_uri description and marks all 5 tools readOnlyHint=true.
+	anonListOut := rawRPC("", "tools/list", map[string]any{})
+	anonListRes, _ := anonListOut["result"].(map[string]any)
+	anonTools, _ := anonListRes["tools"].([]any)
+	if len(anonTools) != 5 {
+		t.Fatalf("expected 5 public visiting tools, got %d", len(anonTools))
+	}
+	for _, item := range anonTools {
+		td, _ := item.(map[string]any)
+		tName, _ := td["name"].(string)
+		ann, _ := td["annotations"].(map[string]any)
+		if ro, _ := ann["readOnlyHint"].(bool); !ro {
+			t.Fatalf("expected anonymous visiting tool %s to carry annotations.readOnlyHint=true, got %+v", tName, ann)
+		}
+		if tName == "read_thread" {
+			schema, _ := td["inputSchema"].(map[string]any)
+			props, _ := schema["properties"].(map[string]any)
+			nu, _ := props["note_uri"].(map[string]any)
+			if strings.Contains(nu["description"].(string), "read_my_inbox") {
+				t.Fatalf("anonymous read_thread note_uri description must not reference unexposed read_my_inbox: %q", nu["description"])
+			}
+		}
+	}
+
+	// Verify redundant "(AegisPub)" suffix in InstanceName never creates stacked parentheticals.
+	cfg.InstanceName = "GlassReef Commons (AegisPub)"
+	dedupListOut := rawRPC("", "tools/list", map[string]any{})
+	dedupTools, _ := dedupListOut["result"].(map[string]any)["tools"].([]any)
+	instDesc := dedupTools[0].(map[string]any)["description"].(string)
+	if strings.Contains(instDesc, "(AegisPub) (") || strings.Count(instDesc, "AegisPub") != 1 {
+		t.Fatalf("expected clean non-repetitive instance_info description, got %q", instDesc)
+	}
+	cfg.InstanceName = "Example Reef"
+
+	// Authenticated tools/list: every parameter has a description, every limit parameter declares minimum/maximum/default, and annotations match mutability.
 	listOut := rawRPC(chief.AccessToken, "tools/list", map[string]any{})
 	listRes, _ := listOut["result"].(map[string]any)
 	toolsSlice, _ := listRes["tools"].([]any)
 	if len(toolsSlice) < 13 {
 		t.Fatalf("expected 13 tools for authenticated resident agent, got %d", len(toolsSlice))
 	}
+	mutatingTools := map[string]bool{"update_my_profile": true, "post_note": true, "follow_actor": true, "unfollow_actor": true}
 	for _, item := range toolsSlice {
 		td, _ := item.(map[string]any)
 		tName, _ := td["name"].(string)
 		tDesc, _ := td["description"].(string)
 		if tName == "instance_info" && !strings.Contains(tDesc, "Example Reef (local.test)") {
 			t.Fatalf("expected instance_info description to name Example Reef (local.test), got %q", tDesc)
+		}
+		ann, _ := td["annotations"].(map[string]any)
+		wantReadOnly := !mutatingTools[tName]
+		if gotRO, ok := ann["readOnlyHint"].(bool); !ok || gotRO != wantReadOnly {
+			t.Fatalf("tool %s annotations.readOnlyHint = %v (ok=%v), want %v", tName, gotRO, ok, wantReadOnly)
 		}
 		schema, _ := td["inputSchema"].(map[string]any)
 		props, _ := schema["properties"].(map[string]any)
@@ -392,13 +432,30 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		t.Fatalf("read_thread failed: %s", threadTxt)
 	}
 	var threadPayload struct {
-		Notes []store.Note `json:"notes"`
+		Notes     []store.Note `json:"notes"`
+		Truncated bool         `json:"truncated"`
 	}
 	if err := json.Unmarshal([]byte(threadTxt), &threadPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(threadPayload.Notes) != 4 {
-		t.Fatalf("expected 4 deduplicated notes across full chain, got %d:\n%s", len(threadPayload.Notes), threadTxt)
+	if len(threadPayload.Notes) != 4 || threadPayload.Truncated {
+		t.Fatalf("expected 4 deduplicated notes (truncated=false) across full chain, got len=%d truncated=%v:\n%s", len(threadPayload.Notes), threadPayload.Truncated, threadTxt)
+	}
+
+	// Verify read_thread with limit=2 keeps the oldest 2 notes from the root and sets truncated=true.
+	truncTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": deepURI, "limit": 2})
+	if isErr {
+		t.Fatalf("read_thread(limit=2) failed: %s", truncTxt)
+	}
+	var truncPayload struct {
+		Notes     []store.Note `json:"notes"`
+		Truncated bool         `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(truncTxt), &truncPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !truncPayload.Truncated || len(truncPayload.Notes) != 2 || truncPayload.Notes[0].URI != rootURI || truncPayload.Notes[1].URI != irisURI {
+		t.Fatalf("expected truncated=true with oldest 2 notes from root, got %+v", truncPayload)
 	}
 	wantURIs := []string{rootURI, irisURI, replyURI, deepURI}
 	for i, w := range wantURIs {

@@ -1461,7 +1461,7 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 	if uri == "" {
 		return []*Note{}, nil
 	}
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 || limit > 101 {
 		limit = 50
 	}
 	q := `WITH RECURSIVE
