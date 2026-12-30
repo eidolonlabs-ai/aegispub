@@ -1328,11 +1328,12 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var (
-		sp     *store.Sponsor
-		agents []*store.Actor
-		drafts []*store.DraftNote
-		flags  []*store.AbuseFlag
-		audit  []*store.AuditEvent
+		sp          *store.Sponsor
+		agents      []*store.Actor
+		drafts      []*store.DraftNote
+		flags       []*store.AbuseFlag
+		closedFlags []*store.AbuseFlag
+		audit       []*store.AuditEvent
 	)
 	if err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
 		var err error
@@ -1346,6 +1347,9 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 			return err
 		}
 		if flags, err = s.Store.ListAbuseFlagsForSponsor(ctx, sp.ID, "open", 50); err != nil {
+			return err
+		}
+		if closedFlags, err = s.Store.ListAbuseFlagsForSponsor(ctx, sp.ID, "closed", 25); err != nil {
 			return err
 		}
 		if audit, err = s.Store.ListAuditEvents(ctx, sp.ID, "", 50); err != nil {
@@ -1382,6 +1386,9 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 	if flags == nil {
 		flags = []*store.AbuseFlag{}
 	}
+	if closedFlags == nil {
+		closedFlags = []*store.AbuseFlag{}
+	}
 	if audit == nil {
 		audit = []*store.AuditEvent{}
 	}
@@ -1395,6 +1402,7 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 		"agents":                        agents,
 		"pending_drafts":                drafts,
 		"open_flags":                    flags,
+		"closed_flags":                  closedFlags,
 		"recent_audit_events":           audit,
 	}
 	if p.IsAdmin {
@@ -1469,7 +1477,10 @@ func (s *Server) handleResolveFlag(w http.ResponseWriter, r *http.Request) {
 		if err := s.Store.UpdateAbuseFlagStatus(ctx, flag.ID, req.Status); err != nil {
 			return http.StatusInternalServerError, err
 		}
-		s.Governance.RecordAudit(ctx, r.Header.Get("X-Request-Id"), p, "flag."+req.Status, "flag", flag.ID, "allowed", "", nil)
+		s.Governance.RecordAudit(ctx, r.Header.Get("X-Request-Id"), p, "flag."+req.Status, "flag", flag.ID, "allowed", flag.Content, map[string]any{
+			"target_actor_id": flag.TargetActorID,
+			"reporter":        flag.ReporterActorURI,
+		})
 		return http.StatusOK, nil
 	}
 	var (

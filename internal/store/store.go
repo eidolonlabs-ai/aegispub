@@ -2110,7 +2110,9 @@ func (s *Store) ListAbuseFlagsForSponsor(ctx context.Context, sponsorID, status 
 		q += " AND a.sponsor_id = ?"
 		args = append(args, sponsorID)
 	}
-	if status != "" {
+	if status == "closed" {
+		q += " AND f.status IN ('resolved', 'dismissed')"
+	} else if status != "" {
 		q += " AND f.status = ?"
 		args = append(args, status)
 	}

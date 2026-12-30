@@ -317,6 +317,29 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 		delegationChain = p.DelegationChain
 		delegationSub = p.Subject
 	}
+	// Resolve sponsor_id from the target when called anonymously (e.g., public report / federation Flag)
+	// or via an admin API key (whose principal has empty SponsorID) so sponsor dashboards always see
+	// governance and escalation events for their sponsored agents.
+	if sponsorID == "" && targetID != "" && e.Store != nil {
+		switch targetType {
+		case "sponsor":
+			sponsorID = targetID
+		case "actor":
+			if a, err := e.Store.GetActorByID(ctx, targetID); err == nil && a != nil {
+				sponsorID = a.SponsorID
+			}
+		case "flag":
+			if f, err := e.Store.GetAbuseFlag(ctx, targetID); err == nil && f != nil && f.TargetActorID != "" {
+				if a, err := e.Store.GetActorByID(ctx, f.TargetActorID); err == nil && a != nil {
+					sponsorID = a.SponsorID
+				}
+			}
+		case "draft":
+			if d, err := e.Store.GetDraftNote(ctx, targetID); err == nil && d != nil {
+				sponsorID = d.SponsorID
+			}
+		}
+	}
 	var diffRaw json.RawMessage
 	if diff != nil {
 		if b, err := json.Marshal(diff); err == nil {
