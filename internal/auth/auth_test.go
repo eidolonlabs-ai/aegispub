@@ -366,13 +366,14 @@ func TestOIDCHardening_Cooldown_FirebaseAdmin_AZP_And_BadKeys(t *testing.T) {
 		t.Fatalf("expected JWKS refresh cooldown to cap outbound JWKS refetches to <=1, got %d", delta)
 	}
 
-	// 4. Firebase boolean admin_claim ({"admin": true}) and Keycloak resource_access.<client>.roles.
+	// 4. Firebase boolean admin_claim ({"admin": true}) and scoped Keycloak resource_access.<admin_client_id>.roles.
 	fbAuth := NewAuthenticator(st, "", []config.OIDCIssuerConfig{{
-		Name:       "firebase-and-kc",
-		IssuerURL:  idpSrv.URL,
-		Audience:   "aegispub",
-		AdminClaim: "admin",
-		AdminRole:  "console-admin",
+		Name:          "firebase-and-kc",
+		IssuerURL:     idpSrv.URL,
+		Audience:      "aegispub",
+		AdminClaim:    "admin",
+		AdminRole:     "console-admin",
+		AdminClientID: "aegispub-console",
 	}}, idpSrv.Client())
 
 	fbTok := signWithKid("valid-rsa", jwt.MapClaims{"sub": "fb-uid-1", "admin": true})
@@ -390,6 +391,18 @@ func TestOIDCHardening_Cooldown_FirebaseAdmin_AZP_And_BadKeys(t *testing.T) {
 	p, err = fbAuth.Authenticate(ctx, "Bearer "+kcClientRoleTok)
 	if err != nil || !p.IsAdmin || p.Mode != ModeAdmin {
 		t.Fatalf("expected Keycloak resource_access client role to grant admin, got p=%+v err=%v", p, err)
+	}
+
+	// Unrelated Keycloak client role with the same role name MUST NOT grant AegisPub admin.
+	unrelatedClientRoleTok := signWithKid("valid-rsa", jwt.MapClaims{
+		"sub": "kc-uid-3",
+		"resource_access": map[string]any{
+			"unrelated-grafana": map[string]any{"roles": []string{"console-admin"}},
+		},
+	})
+	p, err = fbAuth.Authenticate(ctx, "Bearer "+unrelatedClientRoleTok)
+	if err != nil || p.IsAdmin {
+		t.Fatalf("expected unrelated Keycloak client role NOT to grant admin, got p=%+v err=%v", p, err)
 	}
 
 	// 5. Cold-start concurrent unknown-kid burst must NOT stampede JWKS endpoint after fetchMu serializes.

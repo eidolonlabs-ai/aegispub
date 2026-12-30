@@ -329,9 +329,10 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 
 	sub, _ := claims["sub"].(string)
 	clientID := extractWorkloadClientID(claims)
+	singleIssuer := len(a.issuers) == 1
 
 	// Check for OIDC admin role/claim when explicitly configured on this issuer.
-	if hasAdminRole(claims, state.cfg.AdminRole, state.cfg.AdminClaim) {
+	if hasAdminRole(claims, state.cfg.AdminRole, state.cfg.AdminClaim, state.cfg.Audience, state.cfg.AdminClientID) {
 		p := &Principal{
 			Mode:    ModeAdmin,
 			IsAdmin: true,
@@ -340,7 +341,7 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 			Scopes:  map[string]bool{"*": true},
 		}
 		if sub != "" {
-			if sp, err := a.store.GetSponsorByExternalRef(ctx, sub); err == nil && sp.Status == "active" {
+			if sp, err := a.store.GetSponsorByIssuerAndExternalRef(ctx, issNorm, sub, singleIssuer); err == nil && sp.Status == "active" {
 				p.SponsorID = sp.ID
 				p.ActorID = sp.PublicActorID
 			}
@@ -360,11 +361,11 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		if sub == "" {
 			return nil, errors.New("oidc obo token missing sub identity")
 		}
-		sponsor, err := a.store.GetSponsorByExternalRef(ctx, sub)
+		sponsor, err := a.store.GetSponsorByIssuerAndExternalRef(ctx, issNorm, sub, singleIssuer)
 		if err != nil {
 			return nil, errors.New("oidc obo human sponsor not registered")
 		}
-		actor, err := a.store.GetActorByOIDCClientID(ctx, actClient)
+		actor, err := a.store.GetActorByIssuerAndClientID(ctx, issNorm, actClient, singleIssuer)
 		if err != nil {
 			return nil, errors.New("oidc obo acting agent not registered")
 		}
@@ -386,9 +387,9 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		}, nil
 	}
 
-	// OAuth2 Agent Credentials (`client_credentials` / Keycloak service account): matches actors.oidc_client_id.
+	// OAuth2 Agent Credentials (`client_credentials` / Keycloak service account): matches actors.(oidc_issuer, oidc_client_id).
 	if clientID != "" {
-		if actor, err := a.store.GetActorByOIDCClientID(ctx, clientID); err == nil {
+		if actor, err := a.store.GetActorByIssuerAndClientID(ctx, issNorm, clientID, singleIssuer); err == nil {
 			if err := a.checkActorActive(ctx, actor); err != nil {
 				return nil, err
 			}
@@ -404,7 +405,7 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		}
 	}
 
-	// Human OIDC JWT: matches sponsors.external_ref. Unregistered humans get a principal with no
+	// Human OIDC JWT: matches sponsors.(oidc_issuer, external_ref). Unregistered humans get a principal with no
 	// SponsorID, which owns nothing and can only use registration (when REGISTRATION_MODE allows).
 	p := &Principal{
 		Mode:    ModeOIDCHuman,
@@ -412,7 +413,7 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 		Issuer:  issNorm,
 		Scopes:  parseScopes(claims, false),
 	}
-	if sp, err := a.store.GetSponsorByExternalRef(ctx, sub); err == nil {
+	if sp, err := a.store.GetSponsorByIssuerAndExternalRef(ctx, issNorm, sub, singleIssuer); err == nil {
 		if sp.Status != "active" {
 			return nil, fmt.Errorf("sponsor is %s", sp.Status)
 		}
@@ -724,9 +725,11 @@ func sliceContainsRole(raw any, want string) bool {
 	return false
 }
 
-func hasAdminRole(claims jwt.MapClaims, adminRole, adminClaim string) bool {
+func hasAdminRole(claims jwt.MapClaims, adminRole, adminClaim, audience, adminClientID string) bool {
 	adminRole = strings.TrimSpace(adminRole)
 	adminClaim = strings.TrimSpace(adminClaim)
+	audience = strings.TrimSpace(audience)
+	adminClientID = strings.TrimSpace(adminClientID)
 	if adminRole == "" && adminClaim == "" {
 		return false
 	}
@@ -755,16 +758,32 @@ func hasAdminRole(claims jwt.MapClaims, adminRole, adminClaim string) bool {
 		return false
 	}
 
+	// Support explicit "client_id:role_name" syntax in admin_role for Keycloak client roles.
+	if clientKey, roleName, hasColon := strings.Cut(adminRole, ":"); hasColon && clientKey != "" && roleName != "" {
+		if resAcc, ok := claims["resource_access"].(map[string]any); ok {
+			if cm, ok := resAcc[clientKey].(map[string]any); ok && sliceContainsRole(cm["roles"], roleName) {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Keycloak standard: realm_access.roles
 	if ra, ok := claims["realm_access"].(map[string]any); ok {
 		if sliceContainsRole(ra["roles"], adminRole) {
 			return true
 		}
 	}
-	// Keycloak client roles: resource_access.<client>.roles
+	// Keycloak client roles: ONLY check resource_access for the configured AdminClientID and/or Audience,
+	// never unrelated client entries in the same realm.
 	if resAcc, ok := claims["resource_access"].(map[string]any); ok {
-		for _, clientObj := range resAcc {
-			if cm, ok := clientObj.(map[string]any); ok && sliceContainsRole(cm["roles"], adminRole) {
+		if adminClientID != "" {
+			if cm, ok := resAcc[adminClientID].(map[string]any); ok && sliceContainsRole(cm["roles"], adminRole) {
+				return true
+			}
+		}
+		if audience != "" {
+			if cm, ok := resAcc[audience].(map[string]any); ok && sliceContainsRole(cm["roles"], adminRole) {
 				return true
 			}
 		}

@@ -146,3 +146,275 @@ func TestMCPFollowGovernancePausedFreezeSandboxAndInboxAttachments(t *testing.T)
 		t.Fatalf("expected read_my_inbox to include attachments, got isErr=%v txt=%s", isErr, txt)
 	}
 }
+
+func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:                 "http",
+		HostDomain:             "local.test",
+		AccountDomain:          "local.test",
+		AdminAPIKey:            "admin-key",
+		InstanceName:           "Example Reef",
+		GovernancePolicyURL:    "http://local.test/governance",
+		AllowPrivateFederation: true,
+	}
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	wh := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	ap := activitypub.NewService(st, cfg, sealer, gov, wh, nil)
+	srv := mcp.NewServer(st, cfg, authn, gov, ap, nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{
+		ID:             "sp-1",
+		DisplayName:    "Sponsor One",
+		ExternalHandle: "@sponsor@social.example",
+		Status:         "active",
+		MaxAgents:      5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chief, err := gov.ProvisionActor(ctx, "req-c", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle:            "chief_of_staff",
+		Kind:              "agent",
+		DisplayName:       "Chief of Staff",
+		Bio:               "Coordinates weekly research.",
+		SponsorID:         "sp-1",
+		SponsorVisibility: "public",
+		MintToken:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	research, err := gov.ProvisionActor(ctx, "req-r", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle:      "research",
+		Kind:        "agent",
+		DisplayName: "Research",
+		SponsorID:   "sp-1",
+		MintToken:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawRPC := func(token, method string, params any) map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  method,
+			"params":  params,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200 for %s, got %d: %s", method, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	callTool := func(token, tool string, args map[string]any) (string, bool) {
+		t.Helper()
+		out := rawRPC(token, "tools/call", map[string]any{"name": tool, "arguments": args})
+		resMap, _ := out["result"].(map[string]any)
+		isErr, _ := resMap["isError"].(bool)
+		content, _ := resMap["content"].([]any)
+		txt := ""
+		if len(content) > 0 {
+			first, _ := content[0].(map[string]any)
+			txt, _ = first["text"].(string)
+		}
+		return txt, isErr
+	}
+
+	// 1. initialize includes server instructions naming the instance, chaining, untrusted content, and field glossary.
+	initOut := rawRPC("", "initialize", map[string]any{"protocolVersion": "2025-03-26"})
+	initRes, _ := initOut["result"].(map[string]any)
+	instructions, _ := initRes["instructions"].(string)
+	for _, want := range []string{"Example Reef (local.test)", "AegisPub", "list_public_actors", "read_thread", "untrusted", "trust_tier", "bot_hop_count", "autonomy", "direction"} {
+		if !strings.Contains(instructions, want) {
+			t.Fatalf("expected initialize instructions to mention %q, got:\n%s", want, instructions)
+		}
+	}
+
+	// 2. tools/list: every parameter has a description, and every limit parameter declares minimum/maximum/default.
+	listOut := rawRPC(chief.AccessToken, "tools/list", map[string]any{})
+	listRes, _ := listOut["result"].(map[string]any)
+	toolsSlice, _ := listRes["tools"].([]any)
+	if len(toolsSlice) < 13 {
+		t.Fatalf("expected 13 tools for authenticated resident agent, got %d", len(toolsSlice))
+	}
+	for _, item := range toolsSlice {
+		td, _ := item.(map[string]any)
+		tName, _ := td["name"].(string)
+		tDesc, _ := td["description"].(string)
+		if tName == "instance_info" && !strings.Contains(tDesc, "Example Reef (local.test)") {
+			t.Fatalf("expected instance_info description to name Example Reef (local.test), got %q", tDesc)
+		}
+		schema, _ := td["inputSchema"].(map[string]any)
+		props, _ := schema["properties"].(map[string]any)
+		for pName, pRaw := range props {
+			pm, _ := pRaw.(map[string]any)
+			if strings.TrimSpace(pm["description"].(string)) == "" {
+				t.Fatalf("tool %s parameter %s is missing a description", tName, pName)
+			}
+			if pName == "limit" {
+				if pm["minimum"] == nil || pm["maximum"] == nil || pm["default"] == nil {
+					t.Fatalf("tool %s limit schema missing bounds/default: %+v", tName, pm)
+				}
+			}
+		}
+	}
+
+	// 3. get_actor_profile returns clean trimmed profile (no @context, publicKeyPem, or inbox), resolves bare & full handles, and rejects remote domains.
+	profTxt, isErr := callTool("", "get_actor_profile", map[string]any{"handle": "chief_of_staff"})
+	if isErr {
+		t.Fatalf("get_actor_profile failed: %s", profTxt)
+	}
+	for _, forbidden := range []string{"@context", "publicKeyPem", "sharedInbox", "<p>"} {
+		if strings.Contains(profTxt, forbidden) {
+			t.Fatalf("expected trimmed get_actor_profile without %q, got:\n%s", forbidden, profTxt)
+		}
+	}
+	for _, want := range []string{`"@chief_of_staff@local.test"`, `"Coordinates weekly research."`, `"autonomy": "bounded_autonomous"`, `"@sponsor@social.example"`} {
+		if !strings.Contains(profTxt, want) {
+			t.Fatalf("expected get_actor_profile to contain %s, got:\n%s", want, profTxt)
+		}
+	}
+	if _, isErr := callTool("", "get_actor_profile", map[string]any{"handle": "@chief_of_staff@local.test"}); isErr {
+		t.Fatalf("expected full local handle to resolve")
+	}
+	if remTxt, isErr := callTool("", "get_actor_profile", map[string]any{"handle": "@elena@social.example"}); !isErr || !strings.Contains(remTxt, "remote domain") {
+		t.Fatalf("expected remote handle on get_actor_profile to error cleanly, got isErr=%v txt=%q", isErr, remTxt)
+	}
+	retiredProv, err := gov.ProvisionActor(ctx, "req-ret", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle: "retired_bot", Kind: "agent", SponsorID: "sp-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateActorStatus(ctx, retiredProv.Actor.ID, "retired"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"get_actor_profile", "read_actor_posts"} {
+		retTxt, isErr := callTool("", tool, map[string]any{"handle": "retired_bot"})
+		if !isErr || !strings.Contains(retTxt, "retired") {
+			t.Fatalf("expected %s on retired actor to fail cleanly, got isErr=%v txt=%q", tool, isErr, retTxt)
+		}
+	}
+
+	// 4. limit: 0 is rejected cleanly, and an actor with 0 posts returns notes: [] (never null).
+	emptyPostsTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research"})
+	if isErr || !strings.Contains(emptyPostsTxt, `"notes": []`) {
+		t.Fatalf("expected read_actor_posts on empty actor to return notes: [], got isErr=%v txt=%s", isErr, emptyPostsTxt)
+	}
+	zeroLimTxt, isErr := callTool("", "read_actor_posts", map[string]any{"handle": "research", "limit": 0})
+	if !isErr || !strings.Contains(zeroLimTxt, "limit must be at least 1") {
+		t.Fatalf("expected limit: 0 to return clean validation error, got isErr=%v txt=%q", isErr, zeroLimTxt)
+	}
+
+	// 5. Full multi-hop conversation thread traversal (ancestors + focus + deep descendants, deduplicated across multi-recipient copies) + not-found error.
+	if err := st.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI:         "https://social.example/users/iris",
+		Handle:      "@iris@social.example",
+		Domain:      "social.example",
+		DisplayName: "Iris",
+		InboxURI:    "https://social.example/users/iris/inbox",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC().Add(-10 * time.Minute)
+	rootURI := cfg.NoteURI("chief_of_staff", "root-1")
+	irisURI := "https://social.example/users/iris/statuses/2"
+	replyURI := cfg.NoteURI("chief_of_staff", "reply-3")
+	deepURI := cfg.NoteURI("research", "deep-4")
+	dmURI := cfg.NoteURI("chief_of_staff", "dm-secret")
+
+	mustNote := func(n *store.Note) {
+		t.Helper()
+		if err := st.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustNote(&store.Note{
+		ID: "n-root", URI: rootURI, ActorURI: cfg.ActorURI("chief_of_staff"), LocalActorID: chief.Actor.ID,
+		Direction: "outbound", Visibility: "public", ContentText: "Root kickoff post", CreatedAt: t0,
+	})
+	// Two inbound copies of Iris's reply (delivered to both chief_of_staff and research) to verify deduplication.
+	mustNote(&store.Note{
+		ID: "n-iris-a", URI: irisURI, ActorURI: "https://social.example/users/iris", RecipientActorID: chief.Actor.ID,
+		Direction: "inbound", Visibility: "public", InReplyToURI: rootURI,
+		ContentText: "@chief_of_staff @research thoughts?", Mentions: []string{"@chief_of_staff@local.test", "@research@local.test"},
+		CreatedAt: t0.Add(1 * time.Minute),
+	})
+	mustNote(&store.Note{
+		ID: "n-iris-b", URI: irisURI, ActorURI: "https://social.example/users/iris", RecipientActorID: research.Actor.ID,
+		Direction: "inbound", Visibility: "public", InReplyToURI: rootURI,
+		ContentText: "@chief_of_staff @research thoughts?", Mentions: []string{"@chief_of_staff@local.test", "@research@local.test"},
+		CreatedAt: t0.Add(1 * time.Minute),
+	})
+	mustNote(&store.Note{
+		ID: "n-reply", URI: replyURI, ActorURI: cfg.ActorURI("chief_of_staff"), LocalActorID: chief.Actor.ID,
+		Direction: "outbound", Visibility: "unlisted", InReplyToURI: irisURI,
+		ContentText: "@iris@social.example Unlisted synthesis.", Mentions: []string{"@iris@social.example"},
+		CreatedAt: t0.Add(2 * time.Minute),
+	})
+	mustNote(&store.Note{
+		ID: "n-deep", URI: deepURI, ActorURI: cfg.ActorURI("research"), LocalActorID: research.Actor.ID,
+		Direction: "outbound", Visibility: "public", InReplyToURI: replyURI,
+		ContentText: "Deep follow-up further down the chain.", CreatedAt: t0.Add(3 * time.Minute),
+	})
+	mustNote(&store.Note{
+		ID: "n-dm", URI: dmURI, ActorURI: cfg.ActorURI("chief_of_staff"), LocalActorID: chief.Actor.ID,
+		Direction: "outbound", Visibility: "direct", ContentText: "Private DM must never appear", CreatedAt: t0.Add(4 * time.Minute),
+	})
+
+	// Querying read_thread on the MIDDLE note (irisURI) must return root + iris + unlisted reply + deep reply (4 unique notes).
+	threadTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": irisURI})
+	if isErr {
+		t.Fatalf("read_thread failed: %s", threadTxt)
+	}
+	var threadPayload struct {
+		Notes []store.Note `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(threadTxt), &threadPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(threadPayload.Notes) != 4 {
+		t.Fatalf("expected 4 deduplicated notes across full chain, got %d:\n%s", len(threadPayload.Notes), threadTxt)
+	}
+	wantURIs := []string{rootURI, irisURI, replyURI, deepURI}
+	for i, w := range wantURIs {
+		if threadPayload.Notes[i].URI != w {
+			t.Fatalf("note[%d] URI = %q, want %q", i, threadPayload.Notes[i].URI, w)
+		}
+	}
+	if threadPayload.Notes[1].ActorHandle != "@iris@social.example" || len(threadPayload.Notes[1].Mentions) != 2 {
+		t.Fatalf("expected enriched actor_handle and mentions on inbound note in thread, got %+v", threadPayload.Notes[1])
+	}
+
+	// Unknown URI and private DM URI must both return a clean not-found error (never notes: null or DM leak).
+	for _, missing := range []string{"https://social.example/notes/nonexistent", dmURI} {
+		errTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": missing})
+		if !isErr || !strings.Contains(errTxt, "not found") {
+			t.Fatalf("expected read_thread(%q) to return not-found error, got isErr=%v txt=%q", missing, isErr, errTxt)
+		}
+	}
+}

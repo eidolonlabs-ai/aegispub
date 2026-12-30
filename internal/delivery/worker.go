@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -72,7 +73,9 @@ func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *
 		Deferred: func(ctx context.Context, j *store.DeliveryJob, until time.Time) {
 			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
-			_ = st.DeferDeliveryJob(dbCtx, j.ID, until)
+			if dErr := st.DeferDeliveryJob(dbCtx, j.ID, until); dErr != nil {
+				slog.ErrorContext(dbCtx, "defer delivery job failed", "job_id", j.ID, "error", dErr.Error())
+			}
 		},
 	}
 	return w
@@ -95,12 +98,22 @@ func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 
+	if errors.Is(err, errDeferDelivery) {
+		if dErr := w.Store.DeferDeliveryJob(dbCtx, job.ID, time.Now().UTC().Add(15*time.Second)); dErr != nil {
+			slog.ErrorContext(dbCtx, "defer delivery job failed", "job_id", job.ID, "error", dErr.Error())
+		}
+		return
+	}
 	if err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		_ = w.Store.DeferDeliveryJob(dbCtx, job.ID, time.Now().UTC())
+		if dErr := w.Store.DeferDeliveryJob(dbCtx, job.ID, time.Now().UTC()); dErr != nil {
+			slog.ErrorContext(dbCtx, "defer delivery job on cancel failed", "job_id", job.ID, "error", dErr.Error())
+		}
 		return
 	}
 	if err == nil {
-		_ = w.Store.CompleteDeliveryJob(dbCtx, job.ID)
+		if cErr := w.Store.CompleteDeliveryJob(dbCtx, job.ID); cErr != nil {
+			slog.ErrorContext(dbCtx, "complete delivery job failed", "job_id", job.ID, "error", cErr.Error())
+		}
 		if w.Telemetry != nil && w.Telemetry.Metrics != nil {
 			w.Telemetry.Metrics.OutboundDelivered.Add(dbCtx, 1)
 		}
@@ -114,7 +127,9 @@ func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
 	next := job.Attempt + 1
 	if jobs.IsPermanent(err) || next >= job.MaxAttempts {
 		slog.ErrorContext(dbCtx, "delivery dead-lettered", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "error", err.Error())
-		_ = w.Store.FailDeliveryJob(dbCtx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		if fErr := w.Store.FailDeliveryJob(dbCtx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error()); fErr != nil {
+			slog.ErrorContext(dbCtx, "fail delivery job (dead_letter) update failed", "job_id", job.ID, "error", fErr.Error())
+		}
 		return
 	}
 	backoff := time.Duration(10*(1<<min(next, 10))) * time.Second
@@ -122,7 +137,9 @@ func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
 		backoff = 6 * time.Hour
 	}
 	slog.WarnContext(dbCtx, "delivery failed, will retry", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
-	_ = w.Store.FailDeliveryJob(dbCtx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
+	if fErr := w.Store.FailDeliveryJob(dbCtx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error()); fErr != nil {
+		slog.ErrorContext(dbCtx, "fail delivery job (retry) update failed", "job_id", job.ID, "error", fErr.Error())
+	}
 }
 
 func (w *Worker) privateKey(ctx context.Context, actorID string) (string, *rsa.PrivateKey, error) {
@@ -154,6 +171,69 @@ func (w *Worker) tracer() trace.Tracer {
 	return otel.Tracer("aegispub")
 }
 
+var errDeferDelivery = errors.New("delivery deferred")
+
+func isLifecycleTombstoneActivity(activityJSON string) bool {
+	var act struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(activityJSON), &act); err != nil {
+		return false
+	}
+	switch act.Type {
+	case "Delete", "Move", "Undo", "Reject":
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Worker) checkOutboundPermitted(ctx context.Context, job *store.DeliveryJob) error {
+	if targetHost := hostOf(job.TargetInbox); targetHost != "" {
+		if dp, err := w.Store.GetDomainPolicy(ctx, targetHost); err == nil && dp.Action == "block" {
+			return jobs.Permanent(fmt.Errorf("target domain %s blocked by instance policy", targetHost))
+		}
+	}
+	actor, err := w.Store.GetActorByID(ctx, job.LocalActorID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return jobs.Permanent(fmt.Errorf("local actor %s not found", job.LocalActorID))
+		}
+		return errDeferDelivery
+	}
+	// Lifecycle tombstones and cancellations (Delete, Move, Undo, Reject) must still deliver
+	// after an actor is paused, suspended, or retired.
+	if isLifecycleTombstoneActivity(job.ActivityJSON) {
+		return nil
+	}
+	if actor.Status != "active" {
+		return jobs.Permanent(fmt.Errorf("outbound delivery cancelled: actor %s is %s", actor.Handle, actor.Status))
+	}
+	if actor.Kind == "agent" {
+		frozenVal, err := w.Store.GetInstanceState(ctx, "agents_frozen")
+		if err != nil {
+			// Fail closed on transient DB failure without tripping remote host circuit breaker.
+			return errDeferDelivery
+		}
+		if frozenVal == "true" {
+			return jobs.Permanent(errors.New("outbound delivery cancelled: global agent freeze active"))
+		}
+		if actor.SponsorID != "" {
+			sp, err := w.Store.GetSponsorByID(ctx, actor.SponsorID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return jobs.Permanent(errors.New("outbound delivery cancelled: sponsor not found"))
+				}
+				return errDeferDelivery
+			}
+			if sp.Status != "active" {
+				return jobs.Permanent(fmt.Errorf("outbound delivery cancelled: sponsor is %s", sp.Status))
+			}
+		}
+	}
+	return nil
+}
+
 func (w *Worker) handleJob(ctx context.Context, job *store.DeliveryJob) error {
 	ctx, span := w.tracer().Start(ctx, "aegispub.delivery", trace.WithAttributes(
 		attribute.String("aegis.job_id", job.ID),
@@ -164,6 +244,10 @@ func (w *Worker) handleJob(ctx context.Context, job *store.DeliveryJob) error {
 	defer span.End()
 
 	err := w.deliverOne(ctx, job)
+	if errors.Is(err, errDeferDelivery) {
+		w.done(ctx, job, err)
+		return nil
+	}
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -173,6 +257,9 @@ func (w *Worker) handleJob(ctx context.Context, job *store.DeliveryJob) error {
 }
 
 func (w *Worker) deliverOne(ctx context.Context, job *store.DeliveryJob) error {
+	if err := w.checkOutboundPermitted(ctx, job); err != nil {
+		return err
+	}
 	keyID, privKey, err := w.privateKey(ctx, job.LocalActorID)
 	if err != nil {
 		return jobs.Permanent(err)

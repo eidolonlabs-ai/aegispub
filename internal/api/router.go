@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -155,6 +156,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/actors/{handle}/pin/{noteId}", s.handleUnpinNote)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/followers/approve", s.handleApproveFollowerAPI)
+	mux.HandleFunc("POST /api/v1/actors/{handle}/followers/reject", s.handleRejectFollowerAPI)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/following", s.handleListFollowingAPI)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/follow", s.handleFollowAPI)
 	mux.HandleFunc("DELETE /api/v1/actors/{handle}/follow", s.handleUnfollowAPI)
@@ -254,10 +257,22 @@ func (s *Server) withPublicRateLimit(next http.Handler) http.Handler {
 func (s *Server) clientIP(r *http.Request) string {
 	if s.Cfg.TrustProxyHeaders {
 		if ip := strings.TrimSpace(r.Header.Get("Fly-Client-IP")); ip != "" {
-			return ip
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				return addr.String()
+			}
 		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			return strings.TrimSpace(strings.Split(xff, ",")[0])
+		// Walk X-Forwarded-For from right to left so client-spoofed leftmost entries cannot
+		// bypass per-IP rate limits when a single trusted reverse proxy appends the peer IP.
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			for i := len(vals) - 1; i >= 0; i-- {
+				parts := strings.Split(vals[i], ",")
+				for j := len(parts) - 1; j >= 0; j-- {
+					cand := strings.TrimSpace(parts[j])
+					if addr, err := netip.ParseAddr(cand); err == nil {
+						return addr.String()
+					}
+				}
+			}
 		}
 	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
@@ -437,9 +452,11 @@ func (s *Server) handleNodeInfo20(w http.ResponseWriter, r *http.Request) {
 		},
 		"openRegistrations": s.Cfg.RegistrationMode == "open",
 		"metadata": map[string]any{
-			"nodeName":            s.Cfg.InstanceName,
-			"nodeDescription":     s.Cfg.InstanceDescription,
-			"governancePolicyUrl": s.Cfg.GovernancePolicyURL,
+			"nodeName":                   s.Cfg.InstanceName,
+			"nodeDescription":            s.Cfg.InstanceDescription,
+			"governancePolicyUrl":        s.Cfg.GovernancePolicyURL,
+			"agentPublicPostsAllowed":    !s.Cfg.DisallowAgentPublicPosts,
+			"agentFollowersPostsAllowed": !s.Cfg.DisallowAgentFollowersPosts,
 		},
 	})
 }
@@ -459,10 +476,12 @@ func (s *Server) handleInstanceAgentCard(w http.ResponseWriter, r *http.Request)
 		"governance_policy_url": s.Cfg.GovernancePolicyURL,
 		"oidc_issuers":          issuers,
 		"capabilities": map[string]any{
-			"visiting_agent_mcp": true,
-			"resident_agent_mcp": true,
-			"human_sponsors":     true,
-			"rfc8693_obo":        true,
+			"visiting_agent_mcp":            true,
+			"resident_agent_mcp":            true,
+			"human_sponsors":                true,
+			"rfc8693_obo":                   true,
+			"agent_public_posts_allowed":    !s.Cfg.DisallowAgentPublicPosts,
+			"agent_followers_posts_allowed": !s.Cfg.DisallowAgentFollowersPosts,
 		},
 	})
 }
@@ -773,8 +792,13 @@ func (s *Server) handlePinNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor.PinnedNoteIDs = append([]string{noteID}, actor.PinnedNoteIDs...)
-	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
+	if err := s.Store.UpdateActorPins(r.Context(), actor.ID, actor.PinnedNoteIDs, requireActive); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrActorNotActive) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.pin_note", "actor", actor.ID, "allowed", "", map[string]any{"note_id": noteID})
@@ -807,8 +831,13 @@ func (s *Server) handleUnpinNote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	actor.PinnedNoteIDs = filtered
-	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
+	if err := s.Store.UpdateActorPins(r.Context(), actor.ID, actor.PinnedNoteIDs, requireActive); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrActorNotActive) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.unpin_note", "actor", actor.ID, "allowed", "", map[string]any{"note_id": noteID})
@@ -1092,6 +1121,7 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		OIDCIssuer       string `json:"oidc_issuer"`
 		ExternalRef      string `json:"external_ref"`
 		DisplayName      string `json:"display_name"`
 		Email            string `json:"email"`
@@ -1107,8 +1137,17 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	extRef := strings.TrimSpace(req.ExternalRef)
+	oidcIssuer := strings.TrimRight(strings.TrimSpace(req.OIDCIssuer), "/")
+	if extRef != "" {
+		var issErr error
+		oidcIssuer, issErr = s.Cfg.ResolveOIDCIssuer(oidcIssuer, p.Issuer)
+		if issErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": issErr.Error()})
+			return
+		}
+	}
 	if req.Upsert && extRef != "" {
-		if existing, err := s.Store.GetSponsorByExternalRef(r.Context(), extRef); err == nil {
+		if existing, err := s.Store.GetSponsorByIssuerAndExternalRef(r.Context(), oidcIssuer, extRef, len(s.Cfg.OIDCIssuers) <= 1); err == nil {
 			writeJSON(w, http.StatusOK, existing)
 			return
 		}
@@ -1141,7 +1180,8 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 	}
 	sp := &store.Sponsor{
 		ID:               id,
-		ExternalRef:      strings.TrimSpace(req.ExternalRef),
+		OIDCIssuer:       oidcIssuer,
+		ExternalRef:      extRef,
 		DisplayName:      strings.TrimSpace(req.DisplayName),
 		Email:            strings.TrimSpace(req.Email),
 		ExternalHandle:   strings.TrimSpace(req.ExternalHandle),
@@ -1346,14 +1386,16 @@ func (s *Server) handleSponsorDashboard(w http.ResponseWriter, r *http.Request) 
 		audit = []*store.AuditEvent{}
 	}
 	resp := map[string]any{
-		"sponsor":             sp,
-		"is_admin":            p.IsAdmin,
-		"agents_frozen":       frozenStr == "true",
-		"theme":               map[string]string{"preset": themePreset, "mode": themeMode, "accent": themeAccent},
-		"agents":              agents,
-		"pending_drafts":      drafts,
-		"open_flags":          flags,
-		"recent_audit_events": audit,
+		"sponsor":                       sp,
+		"is_admin":                      p.IsAdmin,
+		"agents_frozen":                 frozenStr == "true",
+		"agent_public_posts_allowed":    !s.Cfg.DisallowAgentPublicPosts,
+		"agent_followers_posts_allowed": !s.Cfg.DisallowAgentFollowersPosts,
+		"theme":                         map[string]string{"preset": themePreset, "mode": themeMode, "accent": themeAccent},
+		"agents":                        agents,
+		"pending_drafts":                drafts,
+		"open_flags":                    flags,
+		"recent_audit_events":           audit,
 	}
 	if p.IsAdmin {
 		dps, _ := s.Store.ListDomainPolicies(r.Context())
@@ -1520,6 +1562,7 @@ func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
 		Kind                      string               `json:"kind"`
 		SponsorID                 string               `json:"sponsor_id"`
 		SponsorVisibility         string               `json:"sponsor_visibility"`
+		OIDCIssuer                string               `json:"oidc_issuer"`
 		OIDCClientID              string               `json:"oidc_client_id"`
 		DisplayName               string               `json:"display_name"`
 		Bio                       string               `json:"bio"`
@@ -1552,6 +1595,7 @@ func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
 		Kind:                      req.Kind,
 		SponsorID:                 sponsorID,
 		SponsorVisibility:         req.SponsorVisibility,
+		OIDCIssuer:                req.OIDCIssuer,
 		OIDCClientID:              req.OIDCClientID,
 		DisplayName:               req.DisplayName,
 		Bio:                       req.Bio,
@@ -1670,10 +1714,25 @@ func (s *Server) handleUpdateActorAPI(w http.ResponseWriter, r *http.Request) {
 	if req.AlsoKnownAs != nil && (p.IsAdmin || p.IsSponsorOf(actor.SponsorID)) {
 		actor.AlsoKnownAs = req.AlsoKnownAs
 	}
-	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
+	if err := s.Store.UpdateActorProfile(r.Context(), actor, requireActive); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrActorNotActive) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
+	if req.SponsorID != nil && p.IsAdmin {
+		if err := s.Store.UpdateActorSponsor(r.Context(), actor.ID, actor.SponsorID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	if refreshed, err := s.Store.GetActorByID(r.Context(), actor.ID); err == nil {
+		actor = refreshed
+	}
+	s.AP.QueueUpdateActor(r.Context(), actor)
 	writeJSON(w, http.StatusOK, actor)
 }
 
@@ -1714,9 +1773,17 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	actor.AvatarContentType = ct
 	actor.AvatarETag = etag
-	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	requireActive := !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID)
+	if err := s.Store.UpdateActorAvatar(r.Context(), actor.ID, ct, etag, requireActive); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrActorNotActive) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
+	}
+	if refreshed, err := s.Store.GetActorByID(r.Context(), actor.ID); err == nil {
+		s.AP.QueueUpdateActor(r.Context(), refreshed)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"avatar_url": fmt.Sprintf("%s/media/avatars/%s", s.Cfg.BaseURL(), actor.Handle), "etag": actor.AvatarETag})
 }
@@ -1735,15 +1802,18 @@ func (s *Server) handleRetireActor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admin or human sponsor may retire an actor"})
 		return
 	}
-	s.AP.QueueDeleteActor(r.Context(), actor)
+	if err := s.Store.UpdateActorStatus(r.Context(), actor.ID, "retired"); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	actor.Status = "retired"
-	_ = s.Store.UpdateActor(r.Context(), actor)
 	_ = s.Store.RevokeActorTokens(r.Context(), actor.ID)
 	_ = s.Store.RetireHandle(r.Context(), &store.RetiredHandle{
 		Handle:   actor.Handle,
 		ActorURI: s.Cfg.ActorURI(actor.Handle),
 		Reason:   "retired_by_sponsor",
 	})
+	s.AP.QueueDeleteActor(r.Context(), actor)
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.retire", "actor", actor.ID, "allowed", "", map[string]any{"handle": actor.Handle})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "retired", "handle": actor.Handle})
 }
@@ -1779,11 +1849,11 @@ func (s *Server) setActorStatus(w http.ResponseWriter, r *http.Request, status, 
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "actor is suspended; only an admin can restore it"})
 		return
 	}
-	actor.Status = status
-	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+	if err := s.Store.UpdateActorStatus(r.Context(), actor.ID, status); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	actor.Status = status
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, action, "actor", actor.ID, "allowed", "", map[string]any{"status": status})
 	writeJSON(w, http.StatusOK, map[string]any{"handle": actor.Handle, "status": actor.Status})
 }
@@ -1811,11 +1881,11 @@ func (s *Server) handleTransferSponsor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prev := actor.SponsorID
-	actor.SponsorID = sp.ID
-	if err := s.Store.UpdateActor(r.Context(), actor); err != nil {
+	if err := s.Store.UpdateActorSponsor(r.Context(), actor.ID, sp.ID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	actor.SponsorID = sp.ID
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.transfer_sponsor", "actor", actor.ID, "allowed", "", map[string]any{
 		"before_sponsor_id": prev,
 		"after_sponsor_id":  sp.ID,
@@ -2100,13 +2170,80 @@ func (s *Server) handleListFollowersAPI(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "inbound", "accepted")
+	stateFilter := "accepted"
+	if reqState := strings.TrimSpace(r.URL.Query().Get("state")); reqState == "pending" || reqState == "all" {
+		if p, err := s.authenticateRequest(r); err == nil && p != nil && (p.IsAdmin || p.ActorID == actor.ID || p.IsSponsorOf(actor.SponsorID)) {
+			if reqState == "all" {
+				stateFilter = ""
+			} else {
+				stateFilter = "pending"
+			}
+		}
+	}
+	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "inbound", stateFilter)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	s.enrichFollowHandles(r.Context(), follows)
 	writeJSON(w, http.StatusOK, map[string]any{"followers": follows})
+}
+
+func (s *Server) handleApproveFollowerAPI(w http.ResponseWriter, r *http.Request) {
+	s.handleDecideFollowerAPI(w, r, true)
+}
+
+func (s *Server) handleRejectFollowerAPI(w http.ResponseWriter, r *http.Request) {
+	s.handleDecideFollowerAPI(w, r, false)
+}
+
+func (s *Server) handleDecideFollowerAPI(w http.ResponseWriter, r *http.Request, approve bool) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.resolveAPIActor(r, p)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if !p.IsAdmin && !p.IsSponsorOf(actor.SponsorID) && !p.HasScope("manage_follows") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_manage_follows_scope"})
+		return
+	}
+	var req struct {
+		Follower    string `json:"follower"`
+		FollowerURI string `json:"follower_uri"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	target := strings.TrimSpace(req.Follower)
+	if target == "" {
+		target = strings.TrimSpace(req.FollowerURI)
+	}
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "follower_required"})
+		return
+	}
+	follow, err := s.AP.DecideInboundFollow(r.Context(), actor, target, approve)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	action := "actor.reject_follower"
+	if approve {
+		action = "actor.approve_follower"
+	}
+	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, action, "actor", actor.ID, "allowed", "", map[string]any{
+		"follower_uri": follow.RemoteActorURI,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"state": follow.State, "follower_uri": follow.RemoteActorURI})
 }
 
 func (s *Server) handleListFollowingAPI(w http.ResponseWriter, r *http.Request) {
@@ -2410,6 +2547,7 @@ func (s *Server) handleHumanRegister(w http.ResponseWriter, r *http.Request) {
 		if sponsorID == "" {
 			sp := &store.Sponsor{
 				ID:          uuid.NewString(),
+				OIDCIssuer:  p.Issuer,
 				ExternalRef: p.Subject,
 				DisplayName: req.DisplayName,
 				Email:       req.Email,
@@ -2463,7 +2601,11 @@ func (s *Server) handleFreezeAgents(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
-	_ = s.Governance.SetGlobalAgentFreeze(r.Context(), r.Header.Get("X-Request-Id"), p, true, req.Reason)
+	if err := s.Governance.SetGlobalAgentFreeze(r.Context(), r.Header.Get("X-Request-Id"), p, true, req.Reason); err != nil {
+		slog.ErrorContext(r.Context(), "freeze agents db write failed", "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist global agent freeze: " + err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents_frozen": true, "reason": req.Reason})
 }
 
@@ -2472,7 +2614,11 @@ func (s *Server) handleUnfreezeAgents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_ = s.Governance.SetGlobalAgentFreeze(r.Context(), r.Header.Get("X-Request-Id"), p, false, "")
+	if err := s.Governance.SetGlobalAgentFreeze(r.Context(), r.Header.Get("X-Request-Id"), p, false, ""); err != nil {
+		slog.ErrorContext(r.Context(), "unfreeze agents db write failed", "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist global agent unfreeze: " + err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents_frozen": false})
 }
 

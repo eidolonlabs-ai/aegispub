@@ -70,7 +70,9 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 		Deferred: func(ctx context.Context, w *store.WebhookDelivery, until time.Time) {
 			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
-			_ = st.DeferWebhookDelivery(dbCtx, w.ID, until)
+			if dErr := st.DeferWebhookDelivery(dbCtx, w.ID, until); dErr != nil {
+				slog.ErrorContext(dbCtx, "defer webhook delivery failed", "delivery_id", w.ID, "error", dErr.Error())
+			}
 		},
 	}
 	return d
@@ -161,25 +163,33 @@ func (d *Dispatcher) done(ctx context.Context, job *store.WebhookDelivery, err e
 	defer cancel()
 
 	if err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		_ = d.Store.DeferWebhookDelivery(dbCtx, job.ID, time.Now().UTC())
+		if dErr := d.Store.DeferWebhookDelivery(dbCtx, job.ID, time.Now().UTC()); dErr != nil {
+			slog.ErrorContext(dbCtx, "defer webhook delivery on cancel failed", "delivery_id", job.ID, "error", dErr.Error())
+		}
 		return
 	}
 	if d.Telemetry != nil && d.Telemetry.Metrics != nil {
 		d.Telemetry.Metrics.WebhookDispatches.Add(dbCtx, 1)
 	}
 	if err == nil {
-		_ = d.Store.CompleteWebhookDelivery(dbCtx, job.ID)
+		if cErr := d.Store.CompleteWebhookDelivery(dbCtx, job.ID); cErr != nil {
+			slog.ErrorContext(dbCtx, "complete webhook delivery failed", "delivery_id", job.ID, "error", cErr.Error())
+		}
 		return
 	}
 	next := job.Attempt + 1
 	if jobs.IsPermanent(err) || next >= job.MaxAttempts {
 		slog.ErrorContext(dbCtx, "webhook dead-lettered", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "error", err.Error())
-		_ = d.Store.FailWebhookDelivery(dbCtx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		if fErr := d.Store.FailWebhookDelivery(dbCtx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error()); fErr != nil {
+			slog.ErrorContext(dbCtx, "fail webhook delivery (dead_letter) update failed", "delivery_id", job.ID, "error", fErr.Error())
+		}
 		return
 	}
 	backoff := time.Duration(10*(1<<min(next, 6))) * time.Second
 	slog.WarnContext(dbCtx, "webhook failed, will retry", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
-	_ = d.Store.FailWebhookDelivery(dbCtx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
+	if fErr := d.Store.FailWebhookDelivery(dbCtx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error()); fErr != nil {
+		slog.ErrorContext(dbCtx, "fail webhook delivery (retry) update failed", "delivery_id", job.ID, "error", fErr.Error())
+	}
 }
 
 func (d *Dispatcher) tracer() trace.Tracer {

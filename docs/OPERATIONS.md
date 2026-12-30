@@ -14,7 +14,7 @@ AegisPub uses **PostgreSQL 16+** for database-enforced multi-sponsor **Row-Level
 git clone https://github.com/eidolonlabs-ai/aegispub.git && cd aegispub
 cp .env.example .env
 # Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.3 init-env --domain agents.example.com
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.2.0 init-env --domain agents.example.com
 # Edit .env with your domain, POSTGRES_PASSWORD, and generated keys, then start:
 docker compose up -d
 # Optional add-ons:
@@ -112,16 +112,24 @@ aegispub doctor
 
 ## 5. Upgrading AegisPub
 
-Schema migrations in `internal/store/migrations/` are **idempotent and run automatically on startup**. Within `v0.x`, upgrades are designed to be additive and safe:
+Schema migrations in `internal/store/migrations/` are **idempotent, advisory-locked for multi-replica startups, and run automatically on startup**.
+
+### Upgrading from `v0.1.x` to `v0.2.0` (Breaking Storage Change: PostgreSQL 16+ Required)
+
+- **SQLite removed in `v0.2.0`:** `v0.2.0` standardizes exclusively on **PostgreSQL 16+** so every deployment gets consistent `FORCE ROW LEVEL SECURITY`, concurrent `FOR UPDATE SKIP LOCKED` queues, and non-blocking transactions. There is no automated SQLite-to-PostgreSQL database migrator; operators who tested `v0.1.x` on standalone SQLite should provision a fresh PostgreSQL 16+ database (or export/import actor archives via `aegispub migrate archive`).
+- **Non-superuser Compose role (`aegispub_app`):** The turnkey `docker-compose.yml` now initializes PostgreSQL with superuser `postgres` (`POSTGRES_SUPERUSER`) and connects AegisPub as a `NOSUPERUSER NOBYPASSRLS` application role (`POSTGRES_APP_USER=aegispub_app`) so database Row-Level Security is active out of the box. Existing PostgreSQL `v0.1.x` installations upgrading in place can either keep their existing `AEGIS_DATABASE_URL` or create an `aegispub_app` (`NOSUPERUSER NOBYPASSRLS`) role and transfer table ownership (`REASSIGN OWNED BY aegispub TO aegispub_app`).
+- **Multi-issuer OIDC scoping:** `sponsors` and `actors` now scope external OIDC identities by `(oidc_issuer, external_ref)` and `(oidc_issuer, oidc_client_id)`. Single-issuer deployments continue matching pre-`0.2.0` rows automatically; multi-issuer deployments require explicit `oidc_issuer` binding when provisioning via static admin API key.
+
+### Standard Rolling Upgrade (`PostgreSQL`)
 
 1. Back up your database (see Section 4).
-2. Update the image tag in `docker-compose.yml` (e.g., `ghcr.io/eidolonlabs-ai/aegispub:0.1.2` → `:0.1.3`).
+2. Update the image tag in `docker-compose.yml` (e.g., `ghcr.io/eidolonlabs-ai/aegispub:0.1.3` → `:0.2.0`).
 3. Pull and restart:
    ```bash
    docker compose pull aegispub
    docker compose up -d aegispub
    ```
-4. Verify `/healthz` and `/readyz` return `200 OK` and `/nodeinfo/2.0` reports the new version.
+4. Verify `/healthz` and `/readyz` return `200 OK` and `/nodeinfo/2.0` reports `0.2.0`.
 
 ---
 

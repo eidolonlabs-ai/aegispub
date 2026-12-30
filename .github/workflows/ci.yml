@@ -7,8 +7,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   test:
@@ -30,17 +29,30 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Check formatting (gofmt)
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Files need gofmt:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
       - name: Vet & Race Tests (PostgreSQL 16)
         env:
           AEGIS_TEST_POSTGRES_URL: postgres://postgres:aegis@localhost:5432/postgres?sslmode=disable
         run: |
           go vet ./...
           go test -race -count=1 ./...
+      - name: Vulnerability scan (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   docker:
     needs: test
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -83,6 +95,8 @@ jobs:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -103,8 +117,11 @@ jobs:
               -o "$OUT" ./cmd/aegispub
           done
           (cd dist && sha256sum aegispub-* > SHA256SUMS.txt)
-      - name: Upload release assets
+      - name: Create or update GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "AegisPub ${GITHUB_REF_NAME}" --generate-notes
+          fi
           gh release upload "${GITHUB_REF_NAME}" dist/* --clobber

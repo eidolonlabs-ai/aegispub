@@ -1,0 +1,15 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+bin/
+dist/
+*.dump
+*.sql.gz
+*.db
+*.sqlite
+*.sqlite3
+*.test
+coverage.out
+docs/screenshots/

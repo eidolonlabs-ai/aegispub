@@ -46,36 +46,36 @@ const (
 )
 
 var (
-	tagRE       = regexp.MustCompile(`<[^>]+>`)
-	blockTagRE  = regexp.MustCompile(`(?i)</?(?:p|div|br|li|blockquote|h[1-6])\b[^>]*>`)
-	multiSpace  = regexp.MustCompile(`[ \t\r\n]+`)
-	mentionRE   = regexp.MustCompile(`@([a-zA-Z0-9_.-]+)@([a-zA-Z0-9.-]+)`)
+	tagRE      = regexp.MustCompile(`<[^>]+>`)
+	blockTagRE = regexp.MustCompile(`(?i)</?(?:p|div|br|li|blockquote|h[1-6])\b[^>]*>`)
+	multiSpace = regexp.MustCompile(`[ \t\r\n]+`)
+	mentionRE  = regexp.MustCompile(`@([a-zA-Z0-9_.-]+)@([a-zA-Z0-9.-]+)`)
 )
 
 // Options configures an ActivityPub archive import.
 type Options struct {
-	Path             string // directory, .zip, or .tar.gz/.tgz archive
-	Handle           string // target local handle (defaults to actor.json preferredUsername)
-	Kind             string // "agent" (default) or "human"
-	SponsorID        string // required when Kind == "agent" (defaults to sponsor-archive-import)
-	IncludeDirect    bool   // include direct/DM posts from outbox.json (default false)
-	MaxNotes         int    // optional cap on imported notes (0 = all)
+	Path          string // directory, .zip, or .tar.gz/.tgz archive
+	Handle        string // target local handle (defaults to actor.json preferredUsername)
+	Kind          string // "agent" (default) or "human"
+	SponsorID     string // required when Kind == "agent" (defaults to sponsor-archive-import)
+	IncludeDirect bool   // include direct/DM posts from outbox.json (default false)
+	MaxNotes      int    // optional cap on imported notes (0 = all)
 }
 
 // Report summarizes the outcome of an ActivityPub archive import.
 type Report struct {
-	Handle           string   `json:"handle"`
-	ActorID          string   `json:"actor_id"`
-	Kind             string   `json:"kind"`
-	CreatedNewActor  bool     `json:"created_new_actor"`
-	OldActorURI      string   `json:"old_actor_uri,omitempty"`
-	AlsoKnownAs      []string `json:"also_known_as,omitempty"`
+	Handle              string   `json:"handle"`
+	ActorID             string   `json:"actor_id"`
+	Kind                string   `json:"kind"`
+	CreatedNewActor     bool     `json:"created_new_actor"`
+	OldActorURI         string   `json:"old_actor_uri,omitempty"`
+	AlsoKnownAs         []string `json:"also_known_as,omitempty"`
 	AvatarImported      bool     `json:"avatar_imported"`
 	NotesImported       int      `json:"notes_imported"`
 	AttachmentsImported int      `json:"attachments_imported"`
 	NotesSkipped        int      `json:"notes_skipped"`
-	FollowingHandles []string `json:"following_handles,omitempty"`
-	MoveHint         string   `json:"move_hint,omitempty"`
+	FollowingHandles    []string `json:"following_handles,omitempty"`
+	MoveHint            string   `json:"move_hint,omitempty"`
 }
 
 type archiveReader interface {

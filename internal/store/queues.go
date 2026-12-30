@@ -134,10 +134,26 @@ func (s *Store) completeJob(ctx context.Context, table, id string) error {
 	return err
 }
 
-func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next time.Time, status, lastErr string) error {
-	if len(lastErr) > 1000 {
-		lastErr = lastErr[:1000]
+// SanitizeQueueError cleans remote error strings so PostgreSQL TEXT updates never fail on NUL bytes,
+// invalid UTF-8 sequences, or mid-rune byte slicing.
+func SanitizeQueueError(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 1000
 	}
+	clean := strings.ToValidUTF8(raw, "\uFFFD")
+	clean = strings.ReplaceAll(clean, "\x00", "")
+	if len(clean) <= maxRunes {
+		return clean
+	}
+	runes := []rune(clean)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return clean
+}
+
+func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next time.Time, status, lastErr string) error {
+	lastErr = SanitizeQueueError(lastErr, 1000)
 	_, err := s.q(ctx).ExecContext(ctx, s.rebind(fmt.Sprintf(
 		`UPDATE %s SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
 		attempt, next, status, lastErr, time.Now().UTC(), id)

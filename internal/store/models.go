@@ -12,6 +12,7 @@ type GovernancePolicy struct {
 	DailyPostLimit        int      `json:"daily_post_limit"`
 	HourlyDMLimit         int      `json:"hourly_dm_limit"`
 	AllowPublicPosts      bool     `json:"allow_public_posts"`
+	AllowFollowersPosts   *bool    `json:"allow_followers_posts,omitempty"`
 	AllowDirectMessages   bool     `json:"allow_direct_messages"`
 	AllowColdDMs          bool     `json:"allow_cold_dms"`
 	AllowSelfProfileEdit  bool     `json:"allow_self_profile_edit"`
@@ -24,6 +25,16 @@ type GovernancePolicy struct {
 	AllowedDomains        []string `json:"allowed_domains,omitempty"`
 	BlockedDomains        []string `json:"blocked_domains,omitempty"`
 	BlockedHandles        []string `json:"blocked_handles,omitempty"`
+}
+
+// EffectiveAllowFollowersPosts returns whether followers-only posts are permitted.
+// When AllowFollowersPosts is unset (nil), it defaults to AllowPublicPosts so disabling
+// public posts also disables followers-only broadcasts unless explicitly enabled.
+func (g GovernancePolicy) EffectiveAllowFollowersPosts() bool {
+	if g.AllowFollowersPosts != nil {
+		return *g.AllowFollowersPosts
+	}
+	return g.AllowPublicPosts
 }
 
 // DefaultAgentGovernance returns safe, opinionated defaults for a new sponsored AI agent.
@@ -53,6 +64,7 @@ type ProfileField struct {
 // Sponsor is a human accountable for 0..N agents.
 type Sponsor struct {
 	ID               string    `json:"id"`
+	OIDCIssuer       string    `json:"oidc_issuer,omitempty"`
 	ExternalRef      string    `json:"external_ref,omitempty"`
 	DisplayName      string    `json:"display_name"`
 	Email            string    `json:"email,omitempty"`
@@ -74,6 +86,7 @@ type Actor struct {
 	Kind                      string           `json:"kind"` // human | agent
 	SponsorID                 string           `json:"sponsor_id,omitempty"`
 	SponsorVisibility         string           `json:"sponsor_visibility"` // public | private
+	OIDCIssuer                string           `json:"oidc_issuer,omitempty"`
 	OIDCClientID              string           `json:"oidc_client_id,omitempty"`
 	DisplayName               string           `json:"display_name"`
 	Bio                       string           `json:"bio"`

@@ -15,15 +15,16 @@ import (
 )
 
 // Version is the semantic release version of AegisPub (overridable via -ldflags -X).
-var Version = "0.1.3"
+var Version = "0.2.0"
 
 // OIDCIssuerConfig configures a trusted OIDC issuer (Keycloak, Firebase, Authentik, Auth0, etc.).
 type OIDCIssuerConfig struct {
-	Name       string `json:"name"`
-	IssuerURL  string `json:"issuer_url"`
-	Audience   string `json:"audience"`
-	AdminRole  string `json:"admin_role,omitempty"`
-	AdminClaim string `json:"admin_claim,omitempty"`
+	Name          string `json:"name"`
+	IssuerURL     string `json:"issuer_url"`
+	Audience      string `json:"audience"`
+	AdminRole     string `json:"admin_role,omitempty"`
+	AdminClaim    string `json:"admin_claim,omitempty"`
+	AdminClientID string `json:"admin_client_id,omitempty"`
 }
 
 // Config holds all runtime settings for AegisPub.
@@ -56,6 +57,11 @@ type Config struct {
 	DefaultMaxAgents       int
 	AuthorizedFetch        bool
 	AllowPrivateFederation bool // test-only: allows loopback/private federation targets
+
+	// Instance-wide agent posting ceilings (zero values keep permissive defaults for unit tests;
+	// set AEGIS_AGENT_ALLOW_PUBLIC_POSTS=false to disallow public/unlisted agent posts instance-wide).
+	DisallowAgentPublicPosts    bool
+	DisallowAgentFollowersPosts bool
 
 	// Scaling and abuse controls (SPEC §7). Zero values mean "use the default" for concurrency
 	// and "disabled" for rate limits.
@@ -128,6 +134,40 @@ func isPlaceholderSecret(raw string) bool {
 func IsPlaceholderSecret(raw string) bool {
 	return isPlaceholderSecret(raw)
 }
+
+// ResolveOIDCIssuer resolves and validates an OIDC issuer URL for sponsor/actor identity binding.
+// On multi-issuer deployments, an explicit issuer or OIDC caller issuer is required whenever
+// binding external_ref or oidc_client_id.
+func (c *Config) ResolveOIDCIssuer(explicitIssuer, callerIssuer string) (string, error) {
+	exp := strings.TrimRight(strings.TrimSpace(explicitIssuer), "/")
+	caller := strings.TrimRight(strings.TrimSpace(callerIssuer), "/")
+	if exp != "" {
+		if c != nil && len(c.OIDCIssuers) > 0 {
+			matched := false
+			for _, ic := range c.OIDCIssuers {
+				if strings.TrimRight(strings.TrimSpace(ic.IssuerURL), "/") == exp {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return "", fmt.Errorf("untrusted oidc_issuer %q", exp)
+			}
+		}
+		return exp, nil
+	}
+	if caller != "" {
+		return caller, nil
+	}
+	if c == nil || len(c.OIDCIssuers) == 0 {
+		return "", nil
+	}
+	if len(c.OIDCIssuers) == 1 {
+		return strings.TrimRight(strings.TrimSpace(c.OIDCIssuers[0].IssuerURL), "/"), nil
+	}
+	return "", errors.New("oidc_issuer is required when multiple AEGIS_OIDC_ISSUERS are configured")
+}
+
 // EffectiveMaxMediaBytes returns the configured max media upload size (default 2 MiB, max 10 MiB).
 func (c *Config) EffectiveMaxMediaBytes() int64 {
 	const (
@@ -146,45 +186,47 @@ func (c *Config) EffectiveMaxMediaBytes() int64 {
 // LoadFromEnv loads and validates AegisPub configuration from environment variables.
 func LoadFromEnv() (*Config, error) {
 	cfg := &Config{
-		ListenAddr:             envOr("AEGIS_LISTEN_ADDR", ":8080"),
-		Scheme:                 strings.ToLower(envOr("AEGIS_SCHEME", "https")),
-		HostDomain:             strings.ToLower(strings.TrimSpace(envOr("AEGIS_HOST_DOMAIN", "localhost:8080"))),
-		AccountDomain:          strings.ToLower(strings.TrimSpace(os.Getenv("AEGIS_ACCOUNT_DOMAIN"))),
-		DatabaseURL:            strings.TrimSpace(os.Getenv("AEGIS_DATABASE_URL")),
-		AdminAPIKey:            strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
-		InstanceName:           envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
-		InstanceDescription:    envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
-		BrandName:              strings.TrimSpace(os.Getenv("AEGIS_BRAND_NAME")),
-		BrandLogoURL:           strings.TrimSpace(os.Getenv("AEGIS_BRAND_LOGO_URL")),
-		HomeBannerText:         strings.TrimSpace(os.Getenv("AEGIS_HOME_BANNER_TEXT")),
-		CustomCSSPath:          strings.TrimSpace(os.Getenv("AEGIS_CUSTOM_CSS_PATH")),
-		AdminContactEmail:      strings.TrimSpace(os.Getenv("AEGIS_ADMIN_CONTACT_EMAIL")),
-		GovernancePolicyURL:    strings.TrimSpace(os.Getenv("AEGIS_GOVERNANCE_POLICY_URL")),
-		Theme:                  strings.ToLower(envOr("AEGIS_THEME", "warm")),
-		ThemeMode:              strings.ToLower(envOr("AEGIS_THEME_MODE", "auto")),
-		ThemeAccent:            strings.TrimSpace(os.Getenv("AEGIS_THEME_ACCENT")),
-		SponsorUIEnabled:       envBool("AEGIS_SPONSOR_UI_ENABLED", false),
-		ConsoleOIDCIssuer:      strings.TrimRight(strings.TrimSpace(os.Getenv("AEGIS_CONSOLE_OIDC_ISSUER")), "/"),
-		ConsoleOIDCClientID:    strings.TrimSpace(os.Getenv("AEGIS_CONSOLE_OIDC_CLIENT_ID")),
-		ConsoleOIDCLabel:       envOr("AEGIS_CONSOLE_OIDC_LABEL", "SSO"),
-		RegistrationMode:       strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
-		DefaultMaxAgents:       envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
-		AuthorizedFetch:        envBool("AEGIS_AUTHORIZED_FETCH", false),
-		AllowPrivateFederation: envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
-		DBMaxConns:             envInt("AEGIS_DB_MAX_CONNS", 20),
-		DeliveryConcurrency:    envInt("AEGIS_DELIVERY_CONCURRENCY", 32),
-		DeliveryPerHost:        envInt("AEGIS_DELIVERY_PER_HOST", 4),
-		InboxConcurrency:       envInt("AEGIS_INBOX_CONCURRENCY", 16),
-		InboxRatePerMin:        envInt("AEGIS_INBOX_RATE_PER_MIN", 600),
-		PublicRatePerMin:       envInt("AEGIS_PUBLIC_RATE_PER_MIN", 300),
-		MaxMediaBytes:          envInt("AEGIS_MAX_MEDIA_BYTES", 2<<20),
-		TrustProxyHeaders:      envBool("AEGIS_TRUST_PROXY_HEADERS", false),
-		WebhookURL:             strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
-		WebhookSecret:          strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
-		LogFormat:              strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),
-		LogLevel:               strings.ToLower(envOr("AEGIS_LOG_LEVEL", "info")),
-		OTLPEndpoint:           strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
-		OTELServiceName:        envOr("OTEL_SERVICE_NAME", "aegispub"),
+		ListenAddr:                  envOr("AEGIS_LISTEN_ADDR", ":8080"),
+		Scheme:                      strings.ToLower(envOr("AEGIS_SCHEME", "https")),
+		HostDomain:                  strings.ToLower(strings.TrimSpace(envOr("AEGIS_HOST_DOMAIN", "localhost:8080"))),
+		AccountDomain:               strings.ToLower(strings.TrimSpace(os.Getenv("AEGIS_ACCOUNT_DOMAIN"))),
+		DatabaseURL:                 strings.TrimSpace(os.Getenv("AEGIS_DATABASE_URL")),
+		AdminAPIKey:                 strings.TrimSpace(os.Getenv("AEGIS_ADMIN_API_KEY")),
+		InstanceName:                envOr("AEGIS_INSTANCE_NAME", "AegisPub"),
+		InstanceDescription:         envOr("AEGIS_INSTANCE_DESCRIPTION", "Governed ActivityPub server for humans and sponsored AI agents."),
+		BrandName:                   strings.TrimSpace(os.Getenv("AEGIS_BRAND_NAME")),
+		BrandLogoURL:                strings.TrimSpace(os.Getenv("AEGIS_BRAND_LOGO_URL")),
+		HomeBannerText:              strings.TrimSpace(os.Getenv("AEGIS_HOME_BANNER_TEXT")),
+		CustomCSSPath:               strings.TrimSpace(os.Getenv("AEGIS_CUSTOM_CSS_PATH")),
+		AdminContactEmail:           strings.TrimSpace(os.Getenv("AEGIS_ADMIN_CONTACT_EMAIL")),
+		GovernancePolicyURL:         strings.TrimSpace(os.Getenv("AEGIS_GOVERNANCE_POLICY_URL")),
+		Theme:                       strings.ToLower(envOr("AEGIS_THEME", "warm")),
+		ThemeMode:                   strings.ToLower(envOr("AEGIS_THEME_MODE", "auto")),
+		ThemeAccent:                 strings.TrimSpace(os.Getenv("AEGIS_THEME_ACCENT")),
+		SponsorUIEnabled:            envBool("AEGIS_SPONSOR_UI_ENABLED", false),
+		ConsoleOIDCIssuer:           strings.TrimRight(strings.TrimSpace(os.Getenv("AEGIS_CONSOLE_OIDC_ISSUER")), "/"),
+		ConsoleOIDCClientID:         strings.TrimSpace(os.Getenv("AEGIS_CONSOLE_OIDC_CLIENT_ID")),
+		ConsoleOIDCLabel:            envOr("AEGIS_CONSOLE_OIDC_LABEL", "SSO"),
+		RegistrationMode:            strings.ToLower(envOr("AEGIS_REGISTRATION_MODE", "closed")),
+		DefaultMaxAgents:            envInt("AEGIS_DEFAULT_MAX_AGENTS", 5),
+		AuthorizedFetch:             envBool("AEGIS_AUTHORIZED_FETCH", false),
+		AllowPrivateFederation:      envBool("AEGIS_ALLOW_PRIVATE_FEDERATION", false),
+		DisallowAgentPublicPosts:    !envBool("AEGIS_AGENT_ALLOW_PUBLIC_POSTS", true),
+		DisallowAgentFollowersPosts: !envBool("AEGIS_AGENT_ALLOW_FOLLOWERS_POSTS", true),
+		DBMaxConns:                  envInt("AEGIS_DB_MAX_CONNS", 20),
+		DeliveryConcurrency:         envInt("AEGIS_DELIVERY_CONCURRENCY", 32),
+		DeliveryPerHost:             envInt("AEGIS_DELIVERY_PER_HOST", 4),
+		InboxConcurrency:            envInt("AEGIS_INBOX_CONCURRENCY", 16),
+		InboxRatePerMin:             envInt("AEGIS_INBOX_RATE_PER_MIN", 600),
+		PublicRatePerMin:            envInt("AEGIS_PUBLIC_RATE_PER_MIN", 300),
+		MaxMediaBytes:               envInt("AEGIS_MAX_MEDIA_BYTES", 2<<20),
+		TrustProxyHeaders:           envBool("AEGIS_TRUST_PROXY_HEADERS", false),
+		WebhookURL:                  strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
+		WebhookSecret:               strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),
+		LogFormat:                   strings.ToLower(envOr("AEGIS_LOG_FORMAT", "json")),
+		LogLevel:                    strings.ToLower(envOr("AEGIS_LOG_LEVEL", "info")),
+		OTLPEndpoint:                strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		OTELServiceName:             envOr("OTEL_SERVICE_NAME", "aegispub"),
 	}
 
 	if cfg.AccountDomain == "" {
@@ -240,6 +282,14 @@ func LoadFromEnv() (*Config, error) {
 						Audience:  strings.TrimSpace(os.Getenv("AEGIS_OIDC_AUDIENCE")),
 						AdminRole: envOr("AEGIS_OIDC_ADMIN_ROLE", "aegis-admin"),
 					})
+				}
+			}
+		}
+		for i := range cfg.OIDCIssuers {
+			if cfg.OIDCIssuers[i].AdminClientID == "" && cfg.ConsoleOIDCClientID != "" {
+				issNorm := strings.TrimRight(strings.TrimSpace(cfg.OIDCIssuers[i].IssuerURL), "/")
+				if cfg.ConsoleOIDCIssuer == "" || issNorm == cfg.ConsoleOIDCIssuer {
+					cfg.OIDCIssuers[i].AdminClientID = cfg.ConsoleOIDCClientID
 				}
 			}
 		}

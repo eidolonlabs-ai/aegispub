@@ -20,7 +20,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"html"
 	"math/big"
 	"net/http"
 	"os"
@@ -32,6 +31,7 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
@@ -44,7 +44,6 @@ const (
 
 var (
 	importableHandle = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	tagRE            = regexp.MustCompile(`<[^>]+>`)
 )
 
 // Report summarizes the outcome of a GoToSocial -> AegisPub import.
@@ -184,7 +183,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 		bio := strings.TrimSpace(r.noteRaw)
 		if bio == "" {
-			bio = strings.TrimSpace(html.UnescapeString(tagRE.ReplaceAllString(r.noteHTML, " ")))
+			bio = activitypub.StripHTML(r.noteHTML)
 		}
 		pubKeyURI := r.pubKeyURI
 		if pubKeyURI == "" {
@@ -377,7 +376,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		vis := mapGTSVisibility(visInt)
 		plain := strings.TrimSpace(textRaw)
 		if plain == "" {
-			plain = strings.TrimSpace(html.UnescapeString(tagRE.ReplaceAllString(contentHTML, " ")))
+			plain = activitypub.StripHTML(contentHTML)
 		}
 		if plain == "" {
 			continue

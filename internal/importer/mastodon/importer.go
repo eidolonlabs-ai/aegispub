@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
@@ -33,7 +34,6 @@ import (
 
 var (
 	importableHandle = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	tagRE            = regexp.MustCompile(`<[^>]+>`)
 )
 
 // Options configures a Mastodon -> AegisPub same-domain migration.
@@ -170,7 +170,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		if displayName == "" {
 			displayName = handle
 		}
-		bio := strings.TrimSpace(html.UnescapeString(tagRE.ReplaceAllString(r.noteHTML, " ")))
+		bio := activitypub.StripHTML(r.noteHTML)
 		fields := parseMastodonFields(r.fieldsJSON)
 
 		actor := &store.Actor{
@@ -312,7 +312,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			if uri == "" {
 				uri = fmt.Sprintf("%s/users/%s/statuses/%s", cfg.BaseURL(), handle, stID)
 			}
-			plain := strings.TrimSpace(html.UnescapeString(tagRE.ReplaceAllString(text, " ")))
+			plain := activitypub.StripHTML(text)
 			if plain == "" {
 				continue
 			}
@@ -400,7 +400,7 @@ func parseMastodonFields(raw string) []store.ProfileField {
 	for _, it := range items {
 		out = append(out, store.ProfileField{
 			Name:  strings.TrimSpace(it.Name),
-			Value: strings.TrimSpace(html.UnescapeString(tagRE.ReplaceAllString(it.Value, " "))),
+			Value: activitypub.StripHTML(it.Value),
 		})
 	}
 	return governance.SanitizeFields(out)

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +24,11 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 )
 
-var validHandleRE = regexp.MustCompile(`^[a-z0-9_]{3,24}$`)
+var (
+	validHandleRE      = regexp.MustCompile(`^[a-z0-9_]{3,24}$`)
+	validRemoteUserRE  = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
+	validDomainLabelRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+)
 
 var reservedHandles = map[string]bool{
 	"admin": true, "administrator": true, "support": true, "safety": true,
@@ -75,11 +81,113 @@ func ValidAutonomyMode(mode string) bool {
 	return false
 }
 
-// DomainAllowed reports whether an agent's sandbox policy permits interacting with domain.
+// CanonicalDomain normalizes a domain or host:port for policy matching (lowercased, port stripped,
+// wildcard prefix stripped, and trailing DNS dot stripped).
+func CanonicalDomain(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimPrefix(s, ".")
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	}
+	s = strings.TrimRight(s, ".")
+	return s
+}
+
+// DomainMatches reports whether candidateHost matches pattern (exact domain or any subdomain of pattern).
+func DomainMatches(pattern, candidateHost string) bool {
+	p := CanonicalDomain(pattern)
+	c := CanonicalDomain(candidateHost)
+	if p == "" || c == "" {
+		return false
+	}
+	return c == p || strings.HasSuffix(c, "."+p)
+}
+
+// ParsedHandle holds a strictly validated, canonicalized Fediverse handle (@user@host[:port]).
+type ParsedHandle struct {
+	User     string // lowercase username without @
+	HostPort string // lowercase host[:port] without trailing dot (for WebFinger / local domain matching)
+	Host     string // lowercase host without port or trailing dot (for domain policy matching)
+}
+
+// Canonical returns "@user@host[:port]".
+func (h ParsedHandle) Canonical() string {
+	return "@" + h.User + "@" + h.HostPort
+}
+
+// CanonicalHostOnly returns "@user@host" (port stripped) for port-insensitive blocklist comparisons.
+func (h ParsedHandle) CanonicalHostOnly() string {
+	return "@" + h.User + "@" + h.Host
+}
+
+// ParseFediverseHandle strictly parses and validates "@user@domain[:port]" or "user@domain[:port]".
+// It rejects URLs, extra '@' characters, paths ('/'), queries ('?'), fragments ('#'), invalid ports,
+// and malformed DNS labels so governance and delivery always evaluate the exact same identity.
+func ParseFediverseHandle(raw string) (ParsedHandle, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ParsedHandle{}, errors.New("empty handle")
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.ContainsAny(low, "/?#\\ \t\r\n") {
+		return ParsedHandle{}, fmt.Errorf("invalid handle %q", raw)
+	}
+	low = strings.TrimPrefix(low, "@")
+	if strings.HasPrefix(low, "@") || strings.Count(low, "@") != 1 {
+		return ParsedHandle{}, fmt.Errorf("invalid handle %q", raw)
+	}
+	user, rawHost, _ := strings.Cut(low, "@")
+	if !validRemoteUserRE.MatchString(user) {
+		return ParsedHandle{}, fmt.Errorf("invalid handle username in %q", raw)
+	}
+	host := rawHost
+	port := ""
+	if strings.Contains(rawHost, ":") {
+		h, p, err := net.SplitHostPort(rawHost)
+		if err != nil || p == "" {
+			return ParsedHandle{}, fmt.Errorf("invalid handle host:port in %q", raw)
+		}
+		pn, err := strconv.Atoi(p)
+		if err != nil || pn < 1 || pn > 65535 || strconv.Itoa(pn) != p {
+			return ParsedHandle{}, fmt.Errorf("invalid handle port in %q", raw)
+		}
+		host = h
+		port = p
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || strings.Contains(host, "..") || strings.HasPrefix(host, ".") {
+		return ParsedHandle{}, fmt.Errorf("invalid handle domain in %q", raw)
+	}
+	if ip := net.ParseIP(host); ip == nil {
+		labels := strings.Split(host, ".")
+		for _, lbl := range labels {
+			if !validDomainLabelRE.MatchString(lbl) {
+				return ParsedHandle{}, fmt.Errorf("invalid handle domain label %q in %q", lbl, raw)
+			}
+		}
+	}
+	hostPort := host
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	}
+	return ParsedHandle{User: user, HostPort: hostPort, Host: host}, nil
+}
+
+// DomainAllowed reports whether an agent's sandbox policy permits interacting with domain
+// (matching exact domains, subdomains, ports, and trailing dots consistently).
 func DomainAllowed(gov store.GovernancePolicy, domain string) bool {
-	domain = strings.ToLower(strings.TrimSpace(domain))
+	canon := CanonicalDomain(domain)
+	if canon == "" {
+		return false
+	}
 	for _, bd := range gov.BlockedDomains {
-		if strings.EqualFold(strings.TrimSpace(bd), domain) {
+		if DomainMatches(bd, canon) {
 			return false
 		}
 	}
@@ -87,7 +195,7 @@ func DomainAllowed(gov store.GovernancePolicy, domain string) bool {
 		return true
 	}
 	for _, ad := range gov.AllowedDomains {
-		if strings.EqualFold(strings.TrimSpace(ad), domain) {
+		if DomainMatches(ad, canon) {
 			return true
 		}
 	}
@@ -96,12 +204,25 @@ func DomainAllowed(gov store.GovernancePolicy, domain string) bool {
 
 // HandleBlocked reports whether handle ("@user@domain" or "user@domain") is on the actor's blocklist.
 func HandleBlocked(gov store.GovernancePolicy, handle string) bool {
-	want := normalizeHandle(handle)
-	if want == "" {
+	parsed, err := ParseFediverseHandle(handle)
+	if err != nil {
+		want := normalizeHandle(handle)
+		if want == "" {
+			return false
+		}
+		for _, bh := range gov.BlockedHandles {
+			if normalizeHandle(bh) == want {
+				return true
+			}
+		}
 		return false
 	}
 	for _, bh := range gov.BlockedHandles {
-		if normalizeHandle(bh) == want {
+		if bParsed, err := ParseFediverseHandle(bh); err == nil {
+			if bParsed.Canonical() == parsed.Canonical() || bParsed.CanonicalHostOnly() == parsed.CanonicalHostOnly() {
+				return true
+			}
+		} else if normalizeHandle(bh) == strings.TrimPrefix(parsed.Canonical(), "@") {
 			return true
 		}
 	}
@@ -326,6 +447,7 @@ type ProvisionActorInput struct {
 	Kind                      string // human | agent
 	SponsorID                 string
 	SponsorVisibility         string // public | private
+	OIDCIssuer                string
 	OIDCClientID              string
 	DisplayName               string
 	Bio                       string
@@ -370,6 +492,13 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 	}
 
 	gov := store.DefaultAgentGovernance()
+	if kind == "agent" && e.Cfg != nil && e.Cfg.DisallowAgentPublicPosts {
+		gov.AllowPublicPosts = false
+	}
+	if kind == "agent" && e.Cfg != nil && e.Cfg.DisallowAgentFollowersPosts {
+		f := false
+		gov.AllowFollowersPosts = &f
+	}
 	if len(in.GovernanceRaw) > 0 {
 		gov, err = MergeGovernancePolicy(gov, in.GovernanceRaw)
 		if err != nil {
@@ -385,6 +514,27 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		}
 		if gov.MaxNoteLength <= 0 {
 			gov.MaxNoteLength = 500
+		}
+	}
+	if kind == "agent" && e.Cfg != nil {
+		if e.Cfg.DisallowAgentPublicPosts && gov.AllowPublicPosts {
+			return nil, fmt.Errorf("%w: agent public posts are disabled on this instance", ErrForbidden)
+		}
+		if e.Cfg.DisallowAgentFollowersPosts && gov.EffectiveAllowFollowersPosts() {
+			return nil, fmt.Errorf("%w: agent followers-only posts are disabled on this instance", ErrForbidden)
+		}
+	}
+
+	oidcClientID := strings.TrimSpace(in.OIDCClientID)
+	oidcIssuer := strings.TrimRight(strings.TrimSpace(in.OIDCIssuer), "/")
+	if oidcClientID != "" {
+		callerIssuer := ""
+		if p != nil {
+			callerIssuer = p.Issuer
+		}
+		oidcIssuer, err = e.Cfg.ResolveOIDCIssuer(oidcIssuer, callerIssuer)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -422,7 +572,8 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		Kind:                      kind,
 		SponsorID:                 in.SponsorID,
 		SponsorVisibility:         vis,
-		OIDCClientID:              strings.TrimSpace(in.OIDCClientID),
+		OIDCIssuer:                oidcIssuer,
+		OIDCClientID:              oidcClientID,
 		DisplayName:               displayName,
 		Bio:                       strings.TrimSpace(in.Bio),
 		Fields:                    SanitizeFields(in.Fields),
@@ -444,7 +595,8 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 			return fmt.Errorf("handle %q is permanently retired", handle)
 		}
 		if kind == "agent" {
-			sp, err := e.Store.GetSponsorByID(txCtx, in.SponsorID)
+			// Lock the sponsor row so concurrent agent creation requests cannot exceed max_agents.
+			sp, err := e.Store.LockSponsorForUpdate(txCtx, in.SponsorID)
 			if err != nil {
 				return fmt.Errorf("sponsor %q not found", in.SponsorID)
 			}
@@ -576,10 +728,20 @@ func (e *Engine) UpdateGovernance(ctx context.Context, reqID string, p *auth.Pri
 	if next.MaxNoteLength <= 0 {
 		next.MaxNoteLength = 500
 	}
-	actor.Governance = next
-	if err := e.Store.UpdateActor(ctx, actor); err != nil {
+	if actor.Kind == "agent" && e.Cfg != nil {
+		if e.Cfg.DisallowAgentPublicPosts && next.AllowPublicPosts {
+			e.RecordAudit(ctx, reqID, p, "actor.update_governance", "actor", actor.ID, "denied", "instance_agent_public_posts_disabled", nil)
+			return fmt.Errorf("%w: agent public posts are disabled on this instance", ErrForbidden)
+		}
+		if e.Cfg.DisallowAgentFollowersPosts && next.EffectiveAllowFollowersPosts() {
+			e.RecordAudit(ctx, reqID, p, "actor.update_governance", "actor", actor.ID, "denied", "instance_agent_followers_posts_disabled", nil)
+			return fmt.Errorf("%w: agent followers-only posts are disabled on this instance", ErrForbidden)
+		}
+	}
+	if err := e.Store.UpdateActorGovernance(ctx, actor.ID, next); err != nil {
 		return err
 	}
+	actor.Governance = next
 	e.RecordAudit(ctx, reqID, p, "actor.update_governance", "actor", actor.ID, "allowed", "", map[string]any{
 		"before": prev,
 		"after":  next,
@@ -617,6 +779,21 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		return deny("actor_status_" + actor.Status)
 	}
 
+	// Validate all mentions once using the canonical Fediverse handle parser and enforce instance domain blocks.
+	parsedMentions := make([]ParsedHandle, 0, len(req.Mentions))
+	for _, m := range req.Mentions {
+		ph, err := ParseFediverseHandle(m)
+		if err != nil {
+			return deny("invalid_mention_handle")
+		}
+		if !e.isLocalDomain(ph.HostPort) && !e.isLocalDomain(ph.Host) {
+			if dp, err := e.Store.GetDomainPolicy(ctx, ph.Host); err == nil && dp.Action == "block" {
+				return deny("target_domain_blocked_by_instance")
+			}
+		}
+		parsedMentions = append(parsedMentions, ph)
+	}
+
 	if actor.Kind == "agent" {
 		frozen, reason, err := e.CheckAgentsFrozen(ctx)
 		if err != nil {
@@ -636,35 +813,24 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		}
 
 		// Optional sponsor lease expiry (anti-zombie protection).
-		if actor.AttestationExpiresAt != nil && time.Now().UTC().After(*actor.AttestationExpiresAt) {
+		now := time.Now().UTC()
+		if actor.AttestationExpiresAt != nil && now.After(*actor.AttestationExpiresAt) {
 			actor.Status = "paused"
-			_ = e.Store.UpdateActor(ctx, actor)
+			_ = e.Store.ExpireActorAttestation(ctx, actor.ID, now)
 			return deny("sponsor_attestation_expired")
 		}
 
 		gov := actor.Governance
 
-		// Visibility permissions
-		switch req.Visibility {
-		case "public", "unlisted":
-			if !gov.AllowPublicPosts {
-				return deny("public_posts_disabled")
-			}
-		case "direct":
-			if !gov.AllowDirectMessages {
-				return deny("direct_messages_disabled")
-			}
-			lastInboundByMention := make([]time.Time, len(req.Mentions))
-			for idx, m := range req.Mentions {
-				targetURI := e.resolveHandleURI(ctx, m)
+		checkAuthorizedContacts := func(denialCode string) ([]time.Time, *OutboundDecision, error) {
+			lastInboundByMention := make([]time.Time, len(parsedMentions))
+			for idx, ph := range parsedMentions {
+				m := ph.Canonical()
+				targetURI := e.resolveParsedHandleURI(ctx, ph)
 				var lastInbound time.Time
 				if targetURI != "" {
 					lastInbound, _ = e.Store.LastInboundFrom(ctx, actor.ID, targetURI)
 				}
-				// Replying to a verified inbound note sent to this agent is never a cold DM
-				// to THAT sender, even when they do not follow the agent yet. Verify the current
-				// mention target actually matches parent.ActorURI so an agent cannot piggyback
-				// an unrelated stranger onto an inbound reply.
 				repliedToInbound := false
 				if req.InReplyToURI != "" {
 					if parent, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && parent != nil &&
@@ -678,25 +844,52 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 						}
 					}
 				}
-				// No cold DMs: the target must have written to this agent or follow it.
-				// A sponsor-approved draft may contact a stranger deliberately.
 				if !gov.AllowColdDMs && !req.SkipApproval && !repliedToInbound && lastInbound.IsZero() {
 					follows := false
 					if targetURI != "" {
 						follows, _ = e.Store.HasFollow(ctx, actor.ID, targetURI, "inbound")
 					}
 					if !follows {
-						return deny("cold_dm_to_stranger")
+						dec, dErr := deny(denialCode)
+						return nil, dec, dErr
 					}
 				}
 				lastInboundByMention[idx] = lastInbound
 			}
+			return lastInboundByMention, nil, nil
+		}
+
+		// Visibility permissions (fail closed on unknown visibility)
+		switch req.Visibility {
+		case "public", "unlisted":
+			if e.Cfg != nil && e.Cfg.DisallowAgentPublicPosts {
+				return deny("instance_agent_public_posts_disabled")
+			}
+			if !gov.AllowPublicPosts {
+				return deny("public_posts_disabled")
+			}
+		case "followers":
+			if e.Cfg != nil && e.Cfg.DisallowAgentFollowersPosts {
+				return deny("instance_agent_followers_posts_disabled")
+			}
+			if !gov.EffectiveAllowFollowersPosts() {
+				return deny("followers_posts_disabled")
+			}
+			if _, dec, dErr := checkAuthorizedContacts("cold_mention_to_non_follower"); dec != nil || dErr != nil {
+				return dec, dErr
+			}
+		case "direct":
+			if !gov.AllowDirectMessages {
+				return deny("direct_messages_disabled")
+			}
+			lastInboundByMention, dec, dErr := checkAuthorizedContacts("cold_dm_to_stranger")
+			if dec != nil || dErr != nil {
+				return dec, dErr
+			}
 			// Anti-pester: at most N direct messages to someone since they last replied.
-			// Checked after verifying all recipients are authorized contacts so cold-DM violations
-			// are never masked by earlier recipients' unanswered counts.
 			if gov.MaxUnansweredOutbound > 0 {
-				for idx, m := range req.Mentions {
-					n, err := e.Store.CountDirectMentionsSince(ctx, actor.ID, m, lastInboundByMention[idx])
+				for idx, ph := range parsedMentions {
+					n, err := e.Store.CountDirectMentionsSince(ctx, actor.ID, ph.Canonical(), lastInboundByMention[idx])
 					if err != nil {
 						return nil, fmt.Errorf("check unanswered outbound count: %w", err)
 					}
@@ -705,6 +898,8 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 					}
 				}
 			}
+		default:
+			return deny("invalid_visibility")
 		}
 
 		// Content guards
@@ -755,14 +950,13 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		}
 
 		// Per-agent sandbox domain & handle checks on mentions
-		for _, m := range req.Mentions {
-			if HandleBlocked(gov, m) {
+		for _, ph := range parsedMentions {
+			if HandleBlocked(gov, ph.Canonical()) {
 				return deny("target_handle_blocked")
 			}
-			domain := extractDomainFromHandle(m)
-			if domain != "" && !DomainAllowed(gov, domain) {
+			if !DomainAllowed(gov, ph.Host) {
 				for _, bd := range gov.BlockedDomains {
-					if strings.EqualFold(strings.TrimSpace(bd), domain) {
+					if DomainMatches(bd, ph.Host) {
 						return deny("target_domain_blocked")
 					}
 				}
@@ -841,6 +1035,15 @@ func (e *Engine) EvaluateFollow(ctx context.Context, reqID string, p *auth.Princ
 	if actor.Status != "active" {
 		return deny("actor_status_" + actor.Status)
 	}
+	parsedTarget, err := ParseFediverseHandle(targetHandle)
+	if err != nil {
+		return deny("invalid_target_handle")
+	}
+	if action == "actor.follow" && !e.isLocalDomain(parsedTarget.HostPort) && !e.isLocalDomain(parsedTarget.Host) {
+		if dp, err := e.Store.GetDomainPolicy(ctx, parsedTarget.Host); err == nil && dp.Action == "block" {
+			return deny("target_domain_blocked_by_instance")
+		}
+	}
 	if actor.Kind == "agent" {
 		sp, err := e.Store.GetSponsorByID(ctx, actor.SponsorID)
 		if err != nil || sp.Status != "active" {
@@ -863,11 +1066,10 @@ func (e *Engine) EvaluateFollow(ctx context.Context, reqID string, p *auth.Princ
 			}
 		}
 		if action == "actor.follow" {
-			if HandleBlocked(actor.Governance, targetHandle) {
+			if HandleBlocked(actor.Governance, parsedTarget.Canonical()) {
 				return deny("target_handle_blocked")
 			}
-			domain := extractDomainFromHandle(targetHandle)
-			if domain != "" && !DomainAllowed(actor.Governance, domain) {
+			if !DomainAllowed(actor.Governance, parsedTarget.Host) {
 				return deny("target_domain_blocked_or_outside_sandbox")
 			}
 		}
@@ -921,26 +1123,26 @@ func (e *Engine) EvaluateMediaUpload(ctx context.Context, reqID string, p *auth.
 	return nil
 }
 
-func extractDomainFromHandle(handle string) string {
-	h := strings.TrimPrefix(strings.TrimSpace(handle), "@")
-	if idx := strings.LastIndex(h, "@"); idx >= 0 && idx < len(h)-1 {
-		return strings.ToLower(h[idx+1:])
+func (e *Engine) isLocalDomain(host string) bool {
+	if e.Cfg == nil || host == "" {
+		return false
 	}
-	return ""
+	return strings.EqualFold(host, e.Cfg.AccountDomain) ||
+		strings.EqualFold(host, e.Cfg.HostDomain) ||
+		(CanonicalDomain(host) == CanonicalDomain(e.Cfg.AccountDomain) && !strings.Contains(e.Cfg.AccountDomain, ":") && !strings.Contains(host, ":"))
 }
 
-// resolveHandleURI maps "@user@domain" to an actor URI for local actors or cached remote actors.
-func (e *Engine) resolveHandleURI(ctx context.Context, handle string) string {
-	h := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(handle), "@"))
-	user, domain, ok := strings.Cut(h, "@")
-	if !ok || user == "" {
-		return ""
+func (e *Engine) resolveParsedHandleURI(ctx context.Context, ph ParsedHandle) string {
+	if e.isLocalDomain(ph.HostPort) {
+		return e.Cfg.ActorURI(ph.User)
 	}
-	if domain == e.Cfg.AccountDomain || domain == e.Cfg.HostDomain {
-		return e.Cfg.ActorURI(user)
-	}
-	if ra, err := e.Store.GetRemoteActorByHandle(ctx, "@"+h); err == nil {
+	if ra, err := e.Store.GetRemoteActorByHandle(ctx, ph.Canonical()); err == nil {
 		return ra.URI
+	}
+	if ph.HostPort != ph.Host {
+		if ra, err := e.Store.GetRemoteActorByHandle(ctx, ph.CanonicalHostOnly()); err == nil {
+			return ra.URI
+		}
 	}
 	return ""
 }
@@ -955,18 +1157,17 @@ func mentionMatchesActorURI(mention, actorURI string) bool {
 	if strings.EqualFold(m, actorURI) {
 		return true
 	}
-	h := strings.ToLower(strings.TrimPrefix(m, "@"))
-	user, domain, ok := strings.Cut(h, "@")
-	if !ok || user == "" || domain == "" {
+	ph, err := ParseFediverseHandle(m)
+	if err != nil {
 		return false
 	}
 	u, err := url.Parse(actorURI)
-	if err != nil || !strings.EqualFold(u.Host, domain) {
+	if err != nil || (!strings.EqualFold(u.Host, ph.HostPort) && CanonicalDomain(u.Host) != ph.Host) {
 		return false
 	}
 	path := strings.Trim(u.Path, "/")
 	if idx := strings.LastIndex(path, "/"); idx >= 0 {
 		path = path[idx+1:]
 	}
-	return strings.EqualFold(strings.TrimPrefix(path, "@"), user)
+	return strings.EqualFold(strings.TrimPrefix(path, "@"), ph.User)
 }

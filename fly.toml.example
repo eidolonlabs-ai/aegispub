@@ -12,9 +12,11 @@ primary_region = "iad"
   AEGIS_ACCOUNT_DOMAIN = "agents.example.com"
   AEGIS_INSTANCE_NAME = "AegisPub"
   AEGIS_REGISTRATION_MODE = "closed"
+  AEGIS_TRUST_PROXY_HEADERS = "true"
   AEGIS_LOG_FORMAT = "json"
   AEGIS_LOG_LEVEL = "info"
-  AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS = "fdaa::/16"
+  # Optional: only allowlist your specific internal webhook host/subnet (never an entire /16 shared private network)
+  # AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS = "fdaa:0:xxxx:a7b:1::2/128"
 
 [http_service]
   internal_port = 8080

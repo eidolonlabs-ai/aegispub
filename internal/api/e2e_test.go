@@ -75,6 +75,7 @@ func newTestInstanceWith(t *testing.T, opts testOpts) *testInstance {
 		RegistrationMode:       "closed",
 		DefaultMaxAgents:       5,
 		AllowPrivateFederation: true,
+		OIDCIssuers:            opts.issuers,
 		WebhookURL:             webhookURL,
 		WebhookSecret:          webhookSecret,
 	}

@@ -179,8 +179,31 @@ func (s *Store) rebind(q string) string {
 	return b.String()
 }
 
+const migrationAdvisoryLockID int64 = 728194613
+
+func normalizeIssuer(iss string) string {
+	return strings.TrimRight(strings.TrimSpace(iss), "/")
+}
+
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP NOT NULL)`); err != nil {
+	// Pin a single database session so pg_advisory_lock and pg_advisory_unlock execute on the
+	// exact same PostgreSQL backend connection, serializing concurrent startups safely.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockID); err != nil {
+		return fmt.Errorf("acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockID)
+	}()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP NOT NULL)`); err != nil {
 		return err
 	}
 	entries, err := migrationsFS.ReadDir("migrations")
@@ -198,7 +221,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	for _, name := range names {
 		version := strings.TrimSuffix(name, ".sql")
 		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = $1`, version).Scan(&n); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = $1`, version).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
@@ -209,7 +232,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		ddl := string(sqlBytes)
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -261,6 +284,8 @@ func (s *Store) GetInstanceState(ctx context.Context, key string) (string, error
 
 // --- Sponsors ---
 
+const sponsorSelectCols = `id, oidc_issuer, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at`
+
 func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
 	now := time.Now().UTC()
 	if sp.CreatedAt.IsZero() {
@@ -273,14 +298,15 @@ func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
 	if sp.MaxAgents <= 0 {
 		sp.MaxAgents = 5
 	}
+	sp.OIDCIssuer = normalizeIssuer(sp.OIDCIssuer)
 	var extRef any
 	if sp.ExternalRef != "" {
 		extRef = sp.ExternalRef
 	}
-	q := s.rebind(`INSERT INTO sponsors (id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	q := s.rebind(`INSERT INTO sponsors (id, oidc_issuer, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.q(ctx).ExecContext(ctx, q,
-		sp.ID, extRef, sp.DisplayName, sp.Email, sp.PublicActorID, sp.ExternalHandle, sp.ExternalActorURI,
+		sp.ID, sp.OIDCIssuer, extRef, sp.DisplayName, sp.Email, sp.PublicActorID, sp.ExternalHandle, sp.ExternalActorURI,
 		sp.Status, sp.MaxAgents, sp.WebhookURL, sp.WebhookSecretEnc, sp.CreatedAt, sp.UpdatedAt,
 	)
 	return mapDBErr(err)
@@ -288,14 +314,41 @@ func (s *Store) CreateSponsor(ctx context.Context, sp *Sponsor) error {
 
 func (s *Store) GetSponsorByID(ctx context.Context, id string) (*Sponsor, error) {
 	return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
-		`SELECT id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
-		 FROM sponsors WHERE id = ?`), id))
+		`SELECT `+sponsorSelectCols+` FROM sponsors WHERE id = ?`), id))
+}
+
+// LockSponsorForUpdate locks and returns the sponsor row inside an active transaction to serialize agent limit checks.
+func (s *Store) LockSponsorForUpdate(ctx context.Context, id string) (*Sponsor, error) {
+	return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
+		`SELECT `+sponsorSelectCols+` FROM sponsors WHERE id = ? FOR UPDATE`), id))
+}
+
+// GetSponsorByIssuerAndExternalRef looks up a sponsor by (oidc_issuer, external_ref).
+// When allowUnscopedFallback is true (single-issuer deployments upgrading from pre-0.2 rows),
+// an unscoped legacy row with oidc_issuer = ” also matches.
+func (s *Store) GetSponsorByIssuerAndExternalRef(ctx context.Context, issuer, ref string, allowUnscopedFallback bool) (*Sponsor, error) {
+	iss := normalizeIssuer(issuer)
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, ErrNotFound
+	}
+	if iss == "" {
+		return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
+			`SELECT `+sponsorSelectCols+` FROM sponsors WHERE external_ref = ? AND oidc_issuer = ''`), ref))
+	}
+	if allowUnscopedFallback {
+		return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
+			`SELECT `+sponsorSelectCols+` FROM sponsors
+			 WHERE external_ref = ? AND (oidc_issuer = ? OR oidc_issuer = '')
+			 ORDER BY CASE WHEN oidc_issuer = ? THEN 0 ELSE 1 END
+			 LIMIT 1`), ref, iss, iss))
+	}
+	return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
+		`SELECT `+sponsorSelectCols+` FROM sponsors WHERE oidc_issuer = ? AND external_ref = ?`), iss, ref))
 }
 
 func (s *Store) GetSponsorByExternalRef(ctx context.Context, ref string) (*Sponsor, error) {
-	return s.scanSponsor(s.q(ctx).QueryRowContext(ctx, s.rebind(
-		`SELECT id, external_ref, display_name, email, public_actor_id, external_handle, external_actor_uri, status, max_agents, webhook_url, webhook_secret_enc, created_at, updated_at
-		 FROM sponsors WHERE external_ref = ?`), ref))
+	return s.GetSponsorByIssuerAndExternalRef(ctx, "", ref, false)
 }
 
 func (s *Store) UpdateSponsorProfile(ctx context.Context, sp *Sponsor) error {
@@ -346,7 +399,7 @@ func (s *Store) scanSponsor(row *sql.Row) (*Sponsor, error) {
 	var sp Sponsor
 	var extRef sql.NullString
 	err := row.Scan(
-		&sp.ID, &extRef, &sp.DisplayName, &sp.Email, &sp.PublicActorID, &sp.ExternalHandle, &sp.ExternalActorURI,
+		&sp.ID, &sp.OIDCIssuer, &extRef, &sp.DisplayName, &sp.Email, &sp.PublicActorID, &sp.ExternalHandle, &sp.ExternalActorURI,
 		&sp.Status, &sp.MaxAgents, &sp.WebhookURL, &sp.WebhookSecretEnc, &sp.CreatedAt, &sp.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -373,6 +426,7 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 	if a.SponsorVisibility == "" {
 		a.SponsorVisibility = "private"
 	}
+	a.OIDCIssuer = normalizeIssuer(a.OIDCIssuer)
 	fieldsJSON, _ := json.Marshal(a.Fields)
 	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
 	pinnedJSON, _ := json.Marshal(a.PinnedNoteIDs)
@@ -391,15 +445,15 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 	}
 
 	q := s.rebind(`INSERT INTO actors (
-		id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
+		id, handle, kind, sponsor_id, sponsor_visibility, oidc_issuer, oidc_client_id,
 		display_name, bio, fields_json, avatar_content_type, avatar_etag,
 		rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
 		also_known_as_json, pinned_note_ids_json, moved_to_uri, status, manually_approves_followers,
 		governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
 		created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.q(ctx).ExecContext(ctx, q,
-		a.ID, strings.ToLower(a.Handle), a.Kind, sponsorID, a.SponsorVisibility, oidcClientID,
+		a.ID, strings.ToLower(a.Handle), a.Kind, sponsorID, a.SponsorVisibility, a.OIDCIssuer, oidcClientID,
 		a.DisplayName, a.Bio, string(fieldsJSON), a.AvatarContentType, a.AvatarETag,
 		a.RSAPrivateKeyEnc, a.RSAPublicKeyPEM, a.PublicKeyURI,
 		string(akaJSON), string(pinnedJSON), a.MovedToURI, a.Status, boolToInt(a.ManuallyApprovesFollowers),
@@ -409,7 +463,7 @@ func (s *Store) CreateActor(ctx context.Context, a *Actor) error {
 	return mapDBErr(err)
 }
 
-const actorSelectCols = `id, handle, kind, sponsor_id, sponsor_visibility, oidc_client_id,
+const actorSelectCols = `id, handle, kind, sponsor_id, sponsor_visibility, oidc_issuer, oidc_client_id,
 	display_name, bio, fields_json, avatar_content_type, avatar_etag,
 	rsa_private_key_enc, rsa_public_key_pem, public_key_uri,
 	also_known_as_json, pinned_note_ids_json, moved_to_uri, status, manually_approves_followers,
@@ -426,9 +480,38 @@ func (s *Store) GetActorByID(ctx context.Context, id string) (*Actor, error) {
 		`SELECT `+actorSelectCols+` FROM actors WHERE id = ?`), id))
 }
 
-func (s *Store) GetActorByOIDCClientID(ctx context.Context, clientID string) (*Actor, error) {
+// LockActorForUpdate locks and returns the actor row inside an active transaction to serialize status and rate-limit checks.
+func (s *Store) LockActorForUpdate(ctx context.Context, id string) (*Actor, error) {
 	return s.scanActorRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
-		`SELECT `+actorSelectCols+` FROM actors WHERE oidc_client_id = ?`), clientID))
+		`SELECT `+actorSelectCols+` FROM actors WHERE id = ? FOR UPDATE`), id))
+}
+
+// GetActorByIssuerAndClientID looks up an agent actor by (oidc_issuer, oidc_client_id).
+// When allowUnscopedFallback is true (single-issuer deployments upgrading from pre-0.2 rows),
+// an unscoped legacy row with oidc_issuer = ” also matches.
+func (s *Store) GetActorByIssuerAndClientID(ctx context.Context, issuer, clientID string, allowUnscopedFallback bool) (*Actor, error) {
+	iss := normalizeIssuer(issuer)
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return nil, ErrNotFound
+	}
+	if iss == "" {
+		return s.scanActorRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
+			`SELECT `+actorSelectCols+` FROM actors WHERE oidc_client_id = ? AND oidc_issuer = ''`), clientID))
+	}
+	if allowUnscopedFallback {
+		return s.scanActorRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
+			`SELECT `+actorSelectCols+` FROM actors
+			 WHERE oidc_client_id = ? AND (oidc_issuer = ? OR oidc_issuer = '')
+			 ORDER BY CASE WHEN oidc_issuer = ? THEN 0 ELSE 1 END
+			 LIMIT 1`), clientID, iss, iss))
+	}
+	return s.scanActorRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
+		`SELECT `+actorSelectCols+` FROM actors WHERE oidc_issuer = ? AND oidc_client_id = ?`), iss, clientID))
+}
+
+func (s *Store) GetActorByOIDCClientID(ctx context.Context, clientID string) (*Actor, error) {
+	return s.GetActorByIssuerAndClientID(ctx, "", clientID, false)
 }
 
 func (s *Store) ListActors(ctx context.Context, kind string, status string, limit int) ([]*Actor, error) {
@@ -458,7 +541,7 @@ func (s *Store) ListActors(ctx context.Context, kind string, status string, limi
 	}
 	defer rows.Close()
 
-	var out []*Actor
+	out := make([]*Actor, 0)
 	for rows.Next() {
 		a, err := scanActorScanner(rows)
 		if err != nil {
@@ -481,7 +564,7 @@ func (s *Store) ListSponsoredAgents(ctx context.Context, sponsorID string, publi
 	}
 	defer rows.Close()
 
-	var out []*Actor
+	out := make([]*Actor, 0)
 	for rows.Next() {
 		a, err := scanActorScanner(rows)
 		if err != nil {
@@ -492,8 +575,175 @@ func (s *Store) ListSponsoredAgents(ctx context.Context, sponsorID string, publi
 	return out, rows.Err()
 }
 
+// ErrActorNotActive is returned when a self-service actor mutation fails because the actor is no longer active.
+var ErrActorNotActive = errors.New("actor is not active")
+
+// UpdateActorProfile updates ONLY mutable profile fields, leaving status, governance, sponsor, avatar, and pins untouched.
+// When requireActive is true (self-service agent edits), the SQL update also enforces status = 'active' atomically.
+func (s *Store) UpdateActorProfile(ctx context.Context, a *Actor, requireActive bool) error {
+	a.UpdatedAt = time.Now().UTC()
+	fieldsJSON, _ := json.Marshal(a.Fields)
+	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
+
+	q := `UPDATE actors SET
+		sponsor_visibility = ?,
+		display_name = ?, bio = ?, fields_json = ?,
+		also_known_as_json = ?,
+		manually_approves_followers = ?,
+		updated_at = ?
+		WHERE id = ?`
+	if requireActive {
+		q += ` AND status = 'active'`
+	}
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(q),
+		a.SponsorVisibility,
+		a.DisplayName, a.Bio, string(fieldsJSON),
+		string(akaJSON),
+		boolToInt(a.ManuallyApprovesFollowers),
+		a.UpdatedAt, a.ID,
+	)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		if requireActive {
+			if _, lookupErr := s.GetActorByID(ctx, a.ID); lookupErr == nil {
+				return ErrActorNotActive
+			}
+		}
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActorStatus updates ONLY an actor's lifecycle status.
+func (s *Store) UpdateActorStatus(ctx context.Context, actorID, status string) error {
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE actors SET status = ?, updated_at = ? WHERE id = ?`),
+		status, time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ExpireActorAttestation atomically transitions an active actor to paused if its attestation lease has expired.
+func (s *Store) ExpireActorAttestation(ctx context.Context, actorID string, now time.Time) error {
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE actors SET status = 'paused', updated_at = ?
+		 WHERE id = ? AND status = 'active' AND attestation_expires_at IS NOT NULL AND attestation_expires_at < ?`),
+		now, actorID, now)
+	return mapDBErr(err)
+}
+
+// UpdateActorGovernance updates ONLY an actor's governance_json column.
+func (s *Store) UpdateActorGovernance(ctx context.Context, actorID string, gov GovernancePolicy) error {
+	govJSON, _ := json.Marshal(gov)
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE actors SET governance_json = ?, updated_at = ? WHERE id = ?`),
+		string(govJSON), time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActorAvatar updates ONLY an actor's avatar metadata columns.
+func (s *Store) UpdateActorAvatar(ctx context.Context, actorID, contentType, etag string, requireActive bool) error {
+	q := `UPDATE actors SET avatar_content_type = ?, avatar_etag = ?, updated_at = ? WHERE id = ?`
+	if requireActive {
+		q += ` AND status = 'active'`
+	}
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(q), contentType, etag, time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		if requireActive {
+			if _, lookupErr := s.GetActorByID(ctx, actorID); lookupErr == nil {
+				return ErrActorNotActive
+			}
+		}
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActorPins updates ONLY an actor's pinned_note_ids_json column.
+func (s *Store) UpdateActorPins(ctx context.Context, actorID string, pinnedIDs []string, requireActive bool) error {
+	pinnedJSON, _ := json.Marshal(pinnedIDs)
+	if len(pinnedIDs) == 0 {
+		pinnedJSON = []byte("[]")
+	}
+	q := `UPDATE actors SET pinned_note_ids_json = ?, updated_at = ? WHERE id = ?`
+	if requireActive {
+		q += ` AND status = 'active'`
+	}
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(q), string(pinnedJSON), time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		if requireActive {
+			if _, lookupErr := s.GetActorByID(ctx, actorID); lookupErr == nil {
+				return ErrActorNotActive
+			}
+		}
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActorSponsor updates ONLY an actor's sponsor_id column.
+func (s *Store) UpdateActorSponsor(ctx context.Context, actorID, sponsorID string) error {
+	var sid any
+	if sponsorID != "" {
+		sid = sponsorID
+	}
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE actors SET sponsor_id = ?, updated_at = ? WHERE id = ?`),
+		sid, time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActorMovedTo updates ONLY an actor's moved_to_uri column.
+func (s *Store) UpdateActorMovedTo(ctx context.Context, actorID, movedToURI string) error {
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE actors SET moved_to_uri = ?, updated_at = ? WHERE id = ?`),
+		movedToURI, time.Now().UTC(), actorID)
+	if err != nil {
+		return mapDBErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateActor overwrites an entire actor row; intended ONLY for offline migration importers.
+// Live request handlers MUST use narrow UpdateActor* methods so concurrent mutations never clobber status or governance.
 func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 	a.UpdatedAt = time.Now().UTC()
+	a.OIDCIssuer = normalizeIssuer(a.OIDCIssuer)
 	fieldsJSON, _ := json.Marshal(a.Fields)
 	akaJSON, _ := json.Marshal(a.AlsoKnownAs)
 	pinnedJSON, _ := json.Marshal(a.PinnedNoteIDs)
@@ -512,7 +762,7 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 	}
 
 	q := s.rebind(`UPDATE actors SET
-		sponsor_id = ?, sponsor_visibility = ?, oidc_client_id = ?,
+		sponsor_id = ?, sponsor_visibility = ?, oidc_issuer = ?, oidc_client_id = ?,
 		display_name = ?, bio = ?, fields_json = ?,
 		avatar_content_type = ?, avatar_etag = ?,
 		also_known_as_json = ?, pinned_note_ids_json = ?, moved_to_uri = ?, status = ?,
@@ -521,7 +771,7 @@ func (s *Store) UpdateActor(ctx context.Context, a *Actor) error {
 		updated_at = ?
 		WHERE id = ?`)
 	res, err := s.q(ctx).ExecContext(ctx, q,
-		sponsorID, a.SponsorVisibility, oidcClientID,
+		sponsorID, a.SponsorVisibility, a.OIDCIssuer, oidcClientID,
 		a.DisplayName, a.Bio, string(fieldsJSON),
 		a.AvatarContentType, a.AvatarETag,
 		string(akaJSON), string(pinnedJSON), a.MovedToURI, a.Status,
@@ -595,7 +845,7 @@ func scanActorScanner(row rowScanner) (*Actor, error) {
 	var manualInt int
 	var attExp sql.NullTime
 	err := row.Scan(
-		&a.ID, &a.Handle, &a.Kind, &sponsorID, &a.SponsorVisibility, &oidcClientID,
+		&a.ID, &a.Handle, &a.Kind, &sponsorID, &a.SponsorVisibility, &a.OIDCIssuer, &oidcClientID,
 		&a.DisplayName, &a.Bio, &fieldsRaw, &a.AvatarContentType, &a.AvatarETag,
 		&a.RSAPrivateKeyEnc, &a.RSAPublicKeyPEM, &a.PublicKeyURI,
 		&akaRaw, &pinnedRaw, &a.MovedToURI, &a.Status, &manualInt,
@@ -877,7 +1127,7 @@ func (s *Store) ListFollows(ctx context.Context, localActorID, direction, state 
 	}
 	defer rows.Close()
 
-	var out []*Follow
+	out := make([]*Follow, 0)
 	for rows.Next() {
 		var f Follow
 		if err := rows.Scan(&f.ID, &f.LocalActorID, &f.RemoteActorURI, &f.Direction, &f.ActivityURI, &f.State, &f.CreatedAt, &f.UpdatedAt); err != nil {
@@ -942,6 +1192,9 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 		n.CreatedAt = time.Now().UTC()
 	}
 	mentionsJSON, _ := json.Marshal(n.Mentions)
+	if len(n.Mentions) == 0 {
+		mentionsJSON = []byte("[]")
+	}
 	attachmentsJSON, _ := json.Marshal(n.Attachments)
 	if len(n.Attachments) == 0 {
 		attachmentsJSON = []byte("[]")
@@ -971,12 +1224,18 @@ const noteSelectCols = `id, uri, actor_uri, local_actor_id, recipient_actor_id, 
 	in_reply_to_uri, content_html, content_text, summary_cw, mentions_json, attachments_json,
 	bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at`
 
+const noteSelectColsQualified = `n.id, n.uri, n.actor_uri, n.local_actor_id, n.recipient_actor_id, n.direction, n.visibility,
+	n.in_reply_to_uri, n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
+	n.bot_hop_count, n.sender_is_bot, n.trust_tier, n.signature_verified, n.raw_activity_json, n.created_at`
+
 func (s *Store) GetNoteByID(ctx context.Context, id string) (*Note, error) {
 	return s.scanNoteRow(s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT `+noteSelectCols+` FROM notes WHERE id = ?`), id))
 }
 
 func (s *Store) GetNoteByURI(ctx context.Context, uri string) (*Note, error) {
-	return s.scanNoteRow(s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT `+noteSelectCols+` FROM notes WHERE uri = ? ORDER BY created_at ASC LIMIT 1`), uri))
+	return s.scanNoteRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
+		`SELECT `+noteSelectCols+` FROM notes WHERE uri = ?
+		 ORDER BY CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC LIMIT 1`), uri))
 }
 
 // DeleteRemoteNote deletes inbound copies of a note, only when the requesting remote actor authored it.
@@ -1001,15 +1260,37 @@ func (s *Store) PurgeRemoteActor(ctx context.Context, remoteActorURI string) err
 }
 
 // UpdateRemoteNote updates inbound copies of a note authored by actorURI.
-func (s *Store) UpdateRemoteNote(ctx context.Context, uri, actorURI, contentHTML, contentText, summaryCW string) (int64, error) {
+func (s *Store) UpdateRemoteNote(ctx context.Context, uri, actorURI, contentHTML, contentText, summaryCW string, mentions []string) (int64, error) {
+	mentionsJSON, _ := json.Marshal(mentions)
+	if len(mentions) == 0 {
+		mentionsJSON = []byte("[]")
+	}
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
-		`UPDATE notes SET content_html = ?, content_text = ?, summary_cw = ?
+		`UPDATE notes SET content_html = ?, content_text = ?, summary_cw = ?, mentions_json = ?
 		 WHERE uri = ? AND actor_uri = ? AND direction = 'inbound'`),
-		contentHTML, contentText, summaryCW, uri, actorURI)
+		contentHTML, contentText, summaryCW, string(mentionsJSON), uri, actorURI)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// ListInboundNotes returns inbound notes for idempotent plain-text and mention backfill.
+func (s *Store) ListInboundNotes(ctx context.Context) ([]*Note, error) {
+	q := `SELECT ` + noteSelectCols + ` FROM notes WHERE direction = 'inbound' ORDER BY created_at ASC`
+	return s.queryNotes(ctx, q)
+}
+
+// UpdateInboundNoteParsed updates re-parsed plain text and canonical mentions on an inbound note row.
+func (s *Store) UpdateInboundNoteParsed(ctx context.Context, id, contentText string, mentions []string) error {
+	mentionsJSON, _ := json.Marshal(mentions)
+	if len(mentions) == 0 {
+		mentionsJSON = []byte("[]")
+	}
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE notes SET content_text = ?, mentions_json = ? WHERE id = ? AND direction = 'inbound'`),
+		contentText, string(mentionsJSON), id)
+	return err
 }
 
 func (s *Store) DeleteNoteByURI(ctx context.Context, uri string) error {
@@ -1022,7 +1303,7 @@ func (s *Store) ListPublicOutboxNotes(ctx context.Context, localActorID string, 
 }
 
 // ListPublicOutboxNotesFiltered lists an actor's public/unlisted outbound notes filtered by profile tab:
-//   - "posts":   top-level posts only (in_reply_to_uri = '')
+//   - "posts":   top-level posts only (in_reply_to_uri = ”)
 //   - "media":   posts with at least one attachment
 //   - "replies" (or default): all public/unlisted posts and replies
 func (s *Store) ListPublicOutboxNotesFiltered(ctx context.Context, localActorID, tab string, limit, offset int) ([]*Note, error) {
@@ -1141,9 +1422,14 @@ func (s *Store) ListPublicThread(ctx context.Context, focus *Note, maxAncestors,
 		ancestors[i] = revAnc[len(revAnc)-1-i]
 	}
 
-	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
-		WHERE in_reply_to_uri = ? AND visibility IN ('public', 'unlisted')
-		ORDER BY created_at ASC LIMIT ?`)
+	q := `SELECT ` + noteSelectCols + ` FROM (
+		SELECT DISTINCT ON (uri) ` + noteSelectCols + `
+		FROM notes
+		WHERE in_reply_to_uri = $1 AND visibility IN ('public', 'unlisted')
+		ORDER BY uri, CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
+	) sub
+	ORDER BY created_at ASC, id ASC
+	LIMIT $2`
 	replies, err := s.queryNotes(ctx, q, focus.URI, maxReplies)
 	if err != nil {
 		return ancestors, nil, err
@@ -1167,14 +1453,74 @@ func (s *Store) ListInboxNotes(ctx context.Context, recipientActorID string, sin
 	return s.queryNotes(ctx, q, recipientActorID, since, limit)
 }
 
+// ListThreadNotes walks up known public/unlisted ancestors to the highest stored conversation root
+// and recursively collects all known public/unlisted descendants (deduplicated by canonical URI,
+// ordered oldest-first).
 func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limit int) ([]*Note, error) {
+	uri := strings.TrimSpace(rootOrReplyURI)
+	if uri == "" {
+		return []*Note{}, nil
+	}
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
-		WHERE (uri = ? OR in_reply_to_uri = ?) AND visibility IN ('public', 'unlisted')
-		ORDER BY created_at ASC LIMIT ?`)
-	return s.queryNotes(ctx, q, rootOrReplyURI, rootOrReplyURI, limit)
+	q := `WITH RECURSIVE
+		ancestors(uri, in_reply_to_uri, depth, visited) AS (
+			SELECT seed.uri, seed.in_reply_to_uri, 0, ARRAY[seed.uri]
+			FROM (
+				SELECT uri, in_reply_to_uri
+				FROM notes
+				WHERE uri = $1 AND visibility IN ('public', 'unlisted')
+				ORDER BY CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
+				LIMIT 1
+			) seed
+			UNION ALL
+			SELECT p.uri, p.in_reply_to_uri, a.depth + 1, a.visited || p.uri
+			FROM ancestors a
+			CROSS JOIN LATERAL (
+				SELECT uri, in_reply_to_uri
+				FROM notes
+				WHERE uri = a.in_reply_to_uri AND visibility IN ('public', 'unlisted')
+				ORDER BY CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
+				LIMIT 1
+			) p
+			WHERE a.in_reply_to_uri <> ''
+			  AND a.depth < 50
+			  AND NOT (p.uri = ANY(a.visited))
+		),
+		root AS (
+			SELECT uri FROM (
+				SELECT COALESCE(
+					(SELECT uri FROM ancestors ORDER BY depth DESC LIMIT 1),
+					CASE
+						WHEN NOT EXISTS (
+							SELECT 1 FROM notes priv
+							WHERE priv.uri = $1 AND priv.visibility NOT IN ('public', 'unlisted')
+						) THEN $1
+						ELSE NULL
+					END
+				) AS uri
+			) candidate
+			WHERE uri IS NOT NULL
+		),
+		thread_uris(uri) AS (
+			SELECT r.uri FROM root r
+			UNION
+			SELECT c.uri
+			FROM thread_uris t
+			JOIN notes c ON c.in_reply_to_uri = t.uri
+			WHERE c.visibility IN ('public', 'unlisted')
+		)
+		SELECT ` + noteSelectCols + ` FROM (
+			SELECT DISTINCT ON (n.uri) ` + noteSelectColsQualified + `
+			FROM thread_uris t
+			JOIN notes n ON n.uri = t.uri
+			WHERE n.visibility IN ('public', 'unlisted')
+			ORDER BY n.uri, CASE n.direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, n.created_at ASC
+		) sub
+		ORDER BY created_at ASC, id ASC
+		LIMIT $2`
+	return s.queryNotes(ctx, q, uri, limit)
 }
 
 func (s *Store) CountOutboundNotesSince(ctx context.Context, localActorID string, visibility string, since time.Time) (int, error) {
@@ -1207,7 +1553,7 @@ func (s *Store) queryNotes(ctx context.Context, q string, args ...any) ([]*Note,
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Note
+	out := make([]*Note, 0)
 	for rows.Next() {
 		n, err := scanNoteScanner(rows)
 		if err != nil {
@@ -1559,13 +1905,25 @@ func (s *Store) EnqueueWebhookDelivery(ctx context.Context, wh *WebhookDelivery)
 
 // --- Domain Policies, Abuse Flags, Audit Events, Dedup ---
 
+func normalizePolicyDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimPrefix(d, ".")
+	if idx := strings.IndexByte(d, ':'); idx > 0 && !strings.Contains(d[idx+1:], ":") {
+		d = d[:idx]
+	}
+	d = strings.TrimRight(d, ".")
+	return d
+}
+
 func (s *Store) UpsertDomainPolicy(ctx context.Context, dp *DomainPolicy) error {
 	if dp.CreatedAt.IsZero() {
 		dp.CreatedAt = time.Now().UTC()
 	}
+	dp.Domain = normalizePolicyDomain(dp.Domain)
 	q := s.rebind(`INSERT INTO domain_policies (domain, action, reason, created_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(domain) DO UPDATE SET action = excluded.action, reason = excluded.reason`)
-	_, err := s.q(ctx).ExecContext(ctx, q, strings.ToLower(strings.TrimSpace(dp.Domain)), dp.Action, dp.Reason, dp.CreatedAt)
+	_, err := s.q(ctx).ExecContext(ctx, q, dp.Domain, dp.Action, dp.Reason, dp.CreatedAt)
 	return err
 }
 
@@ -1587,7 +1945,7 @@ func (s *Store) ListDomainPolicies(ctx context.Context) ([]*DomainPolicy, error)
 }
 
 func (s *Store) DeleteDomainPolicy(ctx context.Context, domain string) error {
-	res, err := s.q(ctx).ExecContext(ctx, s.rebind(`DELETE FROM domain_policies WHERE domain = ?`), strings.ToLower(strings.TrimSpace(domain)))
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(`DELETE FROM domain_policies WHERE domain = ?`), normalizePolicyDomain(domain))
 	if err != nil {
 		return err
 	}
@@ -1664,14 +2022,27 @@ func (s *Store) IsRemoteActorBlocked(ctx context.Context, actorURI, handle strin
 	return n > 0, err
 }
 
+// GetDomainPolicy returns the most specific matching domain policy for domain (checking exact host
+// first, then walking parent domains so an explicit subdomain "allow" overrides a parent "block"/"silence").
 func (s *Store) GetDomainPolicy(ctx context.Context, domain string) (*DomainPolicy, error) {
-	var dp DomainPolicy
-	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT domain, action, reason, created_at FROM domain_policies WHERE domain = ?`),
-		strings.ToLower(strings.TrimSpace(domain))).Scan(&dp.Domain, &dp.Action, &dp.Reason, &dp.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	cur := normalizePolicyDomain(domain)
+	for cur != "" {
+		var dp DomainPolicy
+		err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT domain, action, reason, created_at FROM domain_policies WHERE domain = ?`), cur).
+			Scan(&dp.Domain, &dp.Action, &dp.Reason, &dp.CreatedAt)
+		if err == nil {
+			return &dp, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		idx := strings.IndexByte(cur, '.')
+		if idx < 0 {
+			break
+		}
+		cur = cur[idx+1:]
 	}
-	return &dp, err
+	return nil, ErrNotFound
 }
 
 func (s *Store) CreateAbuseFlag(ctx context.Context, f *AbuseFlag) error {
