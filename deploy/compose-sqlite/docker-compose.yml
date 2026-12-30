@@ -1,6 +1,6 @@
 services:
   aegispub:
-    image: ghcr.io/eidolonlabs-ai/aegispub:0.1.1
+    image: ghcr.io/eidolonlabs-ai/aegispub:0.1.2
     restart: unless-stopped
     env_file:
       - path: .env
@@ -12,7 +12,7 @@ services:
     volumes:
       - aegis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      test: ["CMD", "/aegispub", "healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 5

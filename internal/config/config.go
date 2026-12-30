@@ -60,6 +60,7 @@ type Config struct {
 	InboxConcurrency    int
 	InboxRatePerMin     int // per remote host
 	PublicRatePerMin    int // per client IP, unauthenticated requests
+	MaxMediaBytes       int // max image attachment upload size in bytes (default 2 MiB)
 	TrustProxyHeaders   bool
 
 	OIDCIssuers []OIDCIssuerConfig
@@ -100,6 +101,21 @@ func (c *Config) FullHandle(handle string) string {
 	return fmt.Sprintf("@%s@%s", strings.ToLower(strings.TrimSpace(handle)), c.AccountDomain)
 }
 
+// EffectiveMaxMediaBytes returns the configured max media upload size (default 2 MiB, max 10 MiB).
+func (c *Config) EffectiveMaxMediaBytes() int64 {
+	const (
+		defaultMax = 2 << 20  // 2 MiB (fits 256 MB Fly VM budget)
+		hardMax    = 10 << 20 // 10 MiB
+	)
+	if c == nil || c.MaxMediaBytes <= 0 {
+		return defaultMax
+	}
+	if c.MaxMediaBytes > hardMax {
+		return hardMax
+	}
+	return int64(c.MaxMediaBytes)
+}
+
 // LoadFromEnv loads and validates AegisPub configuration from environment variables.
 func LoadFromEnv() (*Config, error) {
 	cfg := &Config{
@@ -130,6 +146,7 @@ func LoadFromEnv() (*Config, error) {
 		InboxConcurrency:       envInt("AEGIS_INBOX_CONCURRENCY", 16),
 		InboxRatePerMin:        envInt("AEGIS_INBOX_RATE_PER_MIN", 600),
 		PublicRatePerMin:       envInt("AEGIS_PUBLIC_RATE_PER_MIN", 300),
+		MaxMediaBytes:          envInt("AEGIS_MAX_MEDIA_BYTES", 2<<20),
 		TrustProxyHeaders:      envBool("AEGIS_TRUST_PROXY_HEADERS", false),
 		WebhookURL:             strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_URL")),
 		WebhookSecret:          strings.TrimSpace(os.Getenv("AEGIS_WEBHOOK_SECRET")),

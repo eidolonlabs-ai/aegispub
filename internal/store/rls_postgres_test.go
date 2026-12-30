@@ -32,7 +32,7 @@ func TestPostgresRLSSponsorIsolation(t *testing.T) {
 			CREATE ROLE `+rlsRole+` NOLOGIN NOSUPERUSER NOBYPASSRLS;
 		END IF;
 	END $$;`)
-	if _, err := st.db.ExecContext(ctx, `GRANT SELECT, INSERT, UPDATE, DELETE ON sponsors, actors, draft_notes, abuse_flags, audit_events TO `+rlsRole); err != nil {
+	if _, err := st.db.ExecContext(ctx, `GRANT SELECT, INSERT, UPDATE, DELETE ON sponsors, actors, draft_notes, abuse_flags, audit_events, actor_tokens, media_attachments TO `+rlsRole); err != nil {
 		t.Fatalf("grant privileges to rls role: %v", err)
 	}
 
@@ -51,6 +51,8 @@ func TestPostgresRLSSponsorIsolation(t *testing.T) {
 		}
 	}
 	defer func() {
+		_, _ = st.db.ExecContext(ctx, `DELETE FROM media_attachments WHERE id IN ($1, $2)`, "med-"+spA, "med-"+spB)
+		_, _ = st.db.ExecContext(ctx, `DELETE FROM actor_tokens WHERE id IN ($1, $2)`, "tok-"+spA, "tok-"+spB)
 		_, _ = st.db.ExecContext(ctx, `DELETE FROM abuse_flags WHERE id IN ($1, $2)`, "flag-"+spA, "flag-"+spB)
 		_, _ = st.db.ExecContext(ctx, `DELETE FROM audit_events WHERE id IN ($1, $2)`, "ev-"+spA, "ev-"+spB)
 		_, _ = st.db.ExecContext(ctx, `DELETE FROM draft_notes WHERE id IN ($1, $2)`, "dr-"+spA, "dr-"+spB)
@@ -84,12 +86,33 @@ func TestPostgresRLSSponsorIsolation(t *testing.T) {
 	if err := st.WriteAuditEvent(ctx, &AuditEvent{ID: "ev-" + spB, SponsorID: spB, AuthMode: "oidc_human", Action: "test.b", Decision: "allowed", CreatedAt: now}); err != nil {
 		t.Fatalf("write audit B: %v", err)
 	}
+	if err := st.CreateActorToken(ctx, &ActorToken{ID: "tok-" + spA, ActorID: actA, Name: "tA", TokenHash: "hash-" + spA, Scopes: []string{"post"}, CreatedAt: now}); err != nil {
+		t.Fatalf("create token A: %v", err)
+	}
+	if err := st.CreateActorToken(ctx, &ActorToken{ID: "tok-" + spB, ActorID: actB, Name: "tB", TokenHash: "hash-" + spB, Scopes: []string{"post"}, CreatedAt: now}); err != nil {
+		t.Fatalf("create token B: %v", err)
+	}
+	if err := st.CreateMediaAttachment(ctx, &MediaAttachment{ID: "med-" + spA, ActorID: actA, ContentType: "image/png", ETag: `"a"`, Data: []byte{1}, CreatedAt: now}); err != nil {
+		t.Fatalf("create media A: %v", err)
+	}
+	if err := st.CreateMediaAttachment(ctx, &MediaAttachment{ID: "med-" + spB, ActorID: actB, ContentType: "image/png", ETag: `"b"`, Data: []byte{2}, CreatedAt: now}); err != nil {
+		t.Fatalf("create media B: %v", err)
+	}
 
 	// Inside WithSponsorScope(spA) under a NOBYPASSRLS role, even unscoped SELECTs
-	// with NO WHERE clause must return ONLY Sponsor A's rows and ZERO of Sponsor B's.
+	// and direct Store lookup methods must return ONLY Sponsor A's rows and ZERO of Sponsor B's.
 	err = st.WithSponsorScope(ctx, spA, func(txCtx context.Context) error {
 		if _, err := st.q(txCtx).ExecContext(txCtx, `SET LOCAL ROLE `+rlsRole); err != nil {
 			return err
+		}
+		if _, err := st.GetActorByID(txCtx, actB); err == nil {
+			t.Fatalf("expected GetActorByID(actB) to be blocked by RLS inside Sponsor A scope")
+		}
+		if _, err := st.GetDraftNote(txCtx, "dr-"+spB); err == nil {
+			t.Fatalf("expected GetDraftNote(dr-spB) to be blocked by RLS inside Sponsor A scope")
+		}
+		if _, err := st.GetAbuseFlag(txCtx, "flag-"+spB); err == nil {
+			t.Fatalf("expected GetAbuseFlag(flag-spB) to be blocked by RLS inside Sponsor A scope")
 		}
 		checks := []struct {
 			table string
@@ -101,6 +124,8 @@ func TestPostgresRLSSponsorIsolation(t *testing.T) {
 			{"draft_notes", "id", "dr-" + spA},
 			{"abuse_flags", "id", "flag-" + spA},
 			{"audit_events", "id", "ev-" + spA},
+			{"actor_tokens", "id", "tok-" + spA},
+			{"media_attachments", "id", "med-" + spA},
 		}
 		for _, tc := range checks {
 			rows, err := st.q(txCtx).QueryContext(txCtx, `SELECT `+tc.col+` FROM `+tc.table)

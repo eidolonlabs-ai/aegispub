@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
@@ -151,6 +152,24 @@ type NoteAttachment struct {
 	AltText   string `json:"alt_text,omitempty"`
 }
 
+// MediaAttachmentMeta holds lightweight image metadata without loading binary Data bytes.
+type MediaAttachmentMeta struct {
+	ID          string    `json:"id"`
+	ActorID     string    `json:"actor_id"`
+	NoteID      string    `json:"note_id,omitempty"`
+	ContentType string    `json:"content_type"`
+	ETag        string    `json:"etag"`
+	AltText     string    `json:"alt_text,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// MediaStore abstracts binary image attachment persistence (SQL BLOB/BYTEA in v0.1.x; pluggable for object storage).
+type MediaStore interface {
+	CreateMediaAttachment(ctx context.Context, m *MediaAttachment) error
+	GetMediaAttachmentMeta(ctx context.Context, id string) (*MediaAttachmentMeta, error)
+	GetMediaAttachment(ctx context.Context, id string) (*MediaAttachment, error)
+}
+
 // MediaAttachment holds a stored local image binary owned by a local actor.
 type MediaAttachment struct {
 	ID          string    `json:"id"`
@@ -196,6 +215,7 @@ type DraftNote struct {
 	Visibility      string     `json:"visibility"`
 	InReplyToURI    string     `json:"in_reply_to_uri,omitempty"`
 	Mentions        []string   `json:"mentions,omitempty"`
+	MediaIDs        []string   `json:"media_ids,omitempty"`
 	ContentText     string     `json:"content_text"`
 	SummaryCW       string     `json:"summary_cw,omitempty"`
 	Status          string     `json:"status"` // pending_approval | approved | rejected

@@ -35,7 +35,7 @@ const deliveryCols = `id, local_actor_id, target_inbox, activity_id, activity_js
 
 // ClaimDueDeliveryJobs atomically claims up to limit due (or lease-expired) outbound delivery jobs.
 func (s *Store) ClaimDueDeliveryJobs(ctx context.Context, limit int, lease time.Duration) ([]*DeliveryJob, error) {
-	rows, err := s.db.QueryContext(ctx, s.claimSQL("delivery_jobs", deliveryCols), s.claimArgs(limit, lease)...)
+	rows, err := s.q(ctx).QueryContext(ctx, s.claimSQL("delivery_jobs", deliveryCols), s.claimArgs(limit, lease)...)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ const webhookCols = `id, actor_id, sponsor_id, event_type, target_url, secret_en
 
 // ClaimDueWebhookDeliveries atomically claims up to limit due (or lease-expired) webhook deliveries.
 func (s *Store) ClaimDueWebhookDeliveries(ctx context.Context, limit int, lease time.Duration) ([]*WebhookDelivery, error) {
-	rows, err := s.db.QueryContext(ctx, s.claimSQL("webhook_deliveries", webhookCols), s.claimArgs(limit, lease)...)
+	rows, err := s.q(ctx).QueryContext(ctx, s.claimSQL("webhook_deliveries", webhookCols), s.claimArgs(limit, lease)...)
 	if err != nil {
 		return nil, err
 	}
@@ -86,15 +86,37 @@ func (s *Store) EnqueueInboxItem(ctx context.Context, it *InboxItem) error {
 		it.MaxAttempts = 5
 	}
 	it.Status = "pending"
-	_, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO inbox_queue (id, remote_actor_uri, target_handle, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(`INSERT INTO inbox_queue (id, remote_actor_uri, target_handle, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		it.ID, it.RemoteActorURI, it.TargetHandle, it.ActivityJSON, it.Attempt, it.MaxAttempts, it.NextAttemptAt, it.LastError, it.Status, it.CreatedAt, it.UpdatedAt)
 	return err
 }
 
+// EnqueueVerifiedInboxActivity atomically deduplicates activityID and enqueues item (if non-nil)
+// inside one transaction so a failed enqueue never permanently drops retries via inbox_dedup.
+func (s *Store) EnqueueVerifiedInboxActivity(ctx context.Context, activityID string, item *InboxItem) (duplicate bool, err error) {
+	err = s.WithTx(ctx, func(txCtx context.Context) error {
+		if activityID != "" {
+			first, err := s.MarkActivitySeen(txCtx, activityID)
+			if err != nil {
+				return err
+			}
+			if !first {
+				duplicate = true
+				return nil
+			}
+		}
+		if item != nil {
+			return s.EnqueueInboxItem(txCtx, item)
+		}
+		return nil
+	})
+	return duplicate, err
+}
+
 // ClaimDueInboxItems atomically claims up to limit due (or lease-expired) inbox items.
 func (s *Store) ClaimDueInboxItems(ctx context.Context, limit int, lease time.Duration) ([]*InboxItem, error) {
-	rows, err := s.db.QueryContext(ctx, s.claimSQL("inbox_queue", inboxCols), s.claimArgs(limit, lease)...)
+	rows, err := s.q(ctx).QueryContext(ctx, s.claimSQL("inbox_queue", inboxCols), s.claimArgs(limit, lease)...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +134,7 @@ func (s *Store) ClaimDueInboxItems(ctx context.Context, limit int, lease time.Du
 }
 
 func (s *Store) completeJob(ctx context.Context, table, id string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf(`UPDATE %s SET status = 'delivered', locked_until = NULL, updated_at = ? WHERE id = ?`, table)), time.Now().UTC(), id)
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(fmt.Sprintf(`UPDATE %s SET status = 'delivered', locked_until = NULL, updated_at = ? WHERE id = ?`, table)), time.Now().UTC(), id)
 	return err
 }
 
@@ -120,7 +142,7 @@ func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next
 	if len(lastErr) > 1000 {
 		lastErr = lastErr[:1000]
 	}
-	_, err := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf(
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(fmt.Sprintf(
 		`UPDATE %s SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
 		attempt, next, status, lastErr, time.Now().UTC(), id)
 	return err
@@ -128,7 +150,7 @@ func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next
 
 // deferJob returns a claimed job to pending without counting an attempt (e.g. host circuit open).
 func (s *Store) deferJob(ctx context.Context, table, id string, until time.Time) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf(
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(fmt.Sprintf(
 		`UPDATE %s SET status = 'pending', next_attempt_at = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
 		until, time.Now().UTC(), id)
 	return err
@@ -165,23 +187,23 @@ func (s *Store) DeferInboxItem(ctx context.Context, id string, until time.Time) 
 // --- Avatars (kept out of the hot actors row) ---
 
 func (s *Store) PutAvatar(ctx context.Context, actorID, contentType, etag string, data []byte) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO actor_avatars (actor_id, content_type, etag, data, updated_at) VALUES (?, ?, ?, ?, ?)
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(`INSERT INTO actor_avatars (actor_id, content_type, etag, data, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(actor_id) DO UPDATE SET content_type = excluded.content_type, etag = excluded.etag, data = excluded.data, updated_at = excluded.updated_at`),
 		actorID, contentType, etag, data, time.Now().UTC())
 	return err
 }
 
 func (s *Store) GetAvatar(ctx context.Context, actorID string) (contentType, etag string, data []byte, err error) {
-	err = s.db.QueryRowContext(ctx, s.rebind(`SELECT content_type, etag, data FROM actor_avatars WHERE actor_id = ?`), actorID).Scan(&contentType, &etag, &data)
+	err = s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT content_type, etag, data FROM actor_avatars WHERE actor_id = ?`), actorID).Scan(&contentType, &etag, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
 	return
 }
 
-// --- Pruning (keeps queue and dedup tables bounded) ---
+// --- Pruning (keeps queue, dedup, and unattached orphan media tables bounded) ---
 
-// Prune deletes old dedup records and finished jobs. Audit events are never pruned here.
+// Prune deletes old dedup records, unattached orphan media uploads, and finished jobs. Audit events are never pruned here.
 func (s *Store) Prune(ctx context.Context) (int64, error) {
 	now := time.Now().UTC()
 	stmts := []struct {
@@ -189,6 +211,7 @@ func (s *Store) Prune(ctx context.Context) (int64, error) {
 		args []any
 	}{
 		{`DELETE FROM inbox_dedup WHERE received_at < ?`, []any{now.Add(-7 * 24 * time.Hour)}},
+		{`DELETE FROM media_attachments WHERE note_id = '' AND created_at < ?`, []any{now.Add(-24 * time.Hour)}},
 	}
 	for _, table := range []string{"delivery_jobs", "webhook_deliveries", "inbox_queue"} {
 		stmts = append(stmts,
@@ -204,7 +227,7 @@ func (s *Store) Prune(ctx context.Context) (int64, error) {
 	}
 	var total int64
 	for _, st := range stmts {
-		res, err := s.db.ExecContext(ctx, s.rebind(st.q), st.args...)
+		res, err := s.q(ctx).ExecContext(ctx, s.rebind(st.q), st.args...)
 		if err != nil {
 			return total, err
 		}
@@ -219,7 +242,7 @@ func (s *Store) Prune(ctx context.Context) (int64, error) {
 // LastInboundFrom returns when senderURI last sent a note to the local recipient (zero if never).
 func (s *Store) LastInboundFrom(ctx context.Context, recipientActorID, senderURI string) (time.Time, error) {
 	var t time.Time
-	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT created_at FROM notes
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT created_at FROM notes
 		WHERE recipient_actor_id = ? AND actor_uri = ? AND direction IN ('inbound', 'local')
 		ORDER BY created_at DESC LIMIT 1`), recipientActorID, senderURI).Scan(&t)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -230,12 +253,18 @@ func (s *Store) LastInboundFrom(ctx context.Context, recipientActorID, senderURI
 
 // CountDirectMentionsSince counts direct notes from the local actor that mention handle after since.
 func (s *Store) CountDirectMentionsSince(ctx context.Context, localActorID, handle string, since time.Time) (int, error) {
-	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(handle))
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(handle)), "@")
+	if norm == "" {
+		return 0, nil
+	}
+	escRepl := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	escWithAt := escRepl.Replace("@" + norm)
+	escNoAt := escRepl.Replace(norm)
 	var n int
-	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
 		WHERE local_actor_id = ? AND direction = 'outbound' AND visibility = 'direct'
-		AND mentions_json LIKE ? ESCAPE '\' AND created_at > ?`),
-		localActorID, `%"`+escaped+`"%`, since).Scan(&n)
+		AND (mentions_json LIKE ? ESCAPE '\' OR mentions_json LIKE ? ESCAPE '\') AND created_at > ?`),
+		localActorID, `%"`+escWithAt+`"%`, `%"`+escNoAt+`"%`, since).Scan(&n)
 	return n, err
 }
 
@@ -244,28 +273,21 @@ func (s *Store) EnqueueDeliveryJobs(ctx context.Context, jobs []*DeliveryJob) er
 	if len(jobs) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	stmt, err := tx.PrepareContext(ctx, s.rebind(`INSERT INTO delivery_jobs (id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, 0, ?, ?, '', 'pending', ?, ?)`))
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	defer stmt.Close()
-	now := time.Now().UTC()
-	for _, j := range jobs {
-		if j.MaxAttempts <= 0 {
-			j.MaxAttempts = 8
+	q := s.rebind(`INSERT INTO delivery_jobs (id, local_actor_id, target_inbox, activity_id, activity_json, attempt, max_attempts, next_attempt_at, last_error, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?, '', 'pending', ?, ?)`)
+	return s.WithTx(ctx, func(txCtx context.Context) error {
+		now := time.Now().UTC()
+		querier := s.q(txCtx)
+		for _, j := range jobs {
+			if j.MaxAttempts <= 0 {
+				j.MaxAttempts = 8
+			}
+			if _, err := querier.ExecContext(txCtx, q, j.ID, j.LocalActorID, j.TargetInbox, j.ActivityID, j.ActivityJSON, j.MaxAttempts, now, now, now); err != nil {
+				return err
+			}
 		}
-		if _, err := stmt.ExecContext(ctx, j.ID, j.LocalActorID, j.TargetInbox, j.ActivityID, j.ActivityJSON, j.MaxAttempts, now, now, now); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // FollowerInbox is a deduplicated delivery target for an actor's accepted followers.
@@ -276,7 +298,7 @@ type FollowerInbox struct {
 
 // ListFollowerInboxes returns distinct follower inboxes (shared inbox preferred) in one query.
 func (s *Store) ListFollowerInboxes(ctx context.Context, localActorID string) ([]FollowerInbox, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT DISTINCT
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(`SELECT DISTINCT
 			CASE WHEN ra.shared_inbox_uri <> '' THEN ra.shared_inbox_uri ELSE ra.inbox_uri END, ra.domain
 		FROM follows f JOIN remote_actors ra ON ra.uri = f.remote_actor_uri
 		WHERE f.local_actor_id = ? AND f.direction = 'inbound' AND f.state = 'accepted'`), localActorID)
@@ -328,7 +350,7 @@ func (s *Store) GetQueueSummary(ctx context.Context) (*QueueSummary, error) {
 	sum := &QueueSummary{DeadLetters: []DeadLetterItem{}}
 	countTable := func(table string, doneStatuses ...string) (QueueCounts, error) {
 		var qc QueueCounts
-		rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM `+table+` GROUP BY status`)
+		rows, err := s.q(ctx).QueryContext(ctx, `SELECT status, COUNT(*) FROM `+table+` GROUP BY status`)
 		if err != nil {
 			return qc, err
 		}
@@ -361,7 +383,7 @@ func (s *Store) GetQueueSummary(ctx context.Context) (*QueueSummary, error) {
 	if sum.Delivery, err = countTable("delivery_jobs", "delivered"); err != nil {
 		return nil, err
 	}
-	if sum.Inbox, err = countTable("inbox_queue", "done"); err != nil {
+	if sum.Inbox, err = countTable("inbox_queue", "delivered"); err != nil {
 		return nil, err
 	}
 	if sum.Webhook, err = countTable("webhook_deliveries", "delivered"); err != nil {
@@ -369,7 +391,7 @@ func (s *Store) GetQueueSummary(ctx context.Context) (*QueueSummary, error) {
 	}
 
 	scanDL := func(kind, q string) {
-		rows, err := s.db.QueryContext(ctx, q)
+		rows, err := s.q(ctx).QueryContext(ctx, q)
 		if err != nil {
 			return
 		}
@@ -399,7 +421,7 @@ func (s *Store) RetryDeadLetter(ctx context.Context, kind, id string) (bool, err
 		return false, fmt.Errorf("unsupported queue kind %q", kind)
 	}
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, s.rebind(
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE `+table+` SET status = 'pending', attempt = 0, next_attempt_at = ?, last_error = '', updated_at = ? WHERE id = ? AND status = 'dead_letter'`),
 		now, now, id)
 	if err != nil {

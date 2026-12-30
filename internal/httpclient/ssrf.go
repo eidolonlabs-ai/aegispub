@@ -55,6 +55,22 @@ type Options struct {
 	AllowedPrivateCIDR []netip.Prefix // explicit allowlist (e.g. Fly 6PN for internal webhooks)
 	RequireHTTPS       bool
 	MaxRedirects       int
+	NoRedirects        bool // disable redirect following (recommended for signed POSTs/webhooks)
+}
+
+type schemeGuardTransport struct {
+	requireHTTPS bool
+	next         http.RoundTripper
+}
+
+func (t *schemeGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return nil, fmt.Errorf("ssrf: unsupported URL scheme %q", req.URL.Scheme)
+	}
+	if t.requireHTTPS && req.URL.Scheme != "https" {
+		return nil, fmt.Errorf("ssrf: non-https scheme %q blocked", req.URL.Scheme)
+	}
+	return t.next.RoundTrip(req)
 }
 
 // NewSafeClient builds an *http.Client that validates every resolved IP at connect time
@@ -99,11 +115,20 @@ func NewSafeClient(opts Options) *http.Client {
 	}
 
 	return &http.Client{
-		Timeout:   opts.Timeout,
-		Transport: otelhttp.NewTransport(baseTransport),
+		Timeout: opts.Timeout,
+		Transport: &schemeGuardTransport{
+			requireHTTPS: opts.RequireHTTPS,
+			next:         otelhttp.NewTransport(baseTransport),
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if opts.NoRedirects {
+				return http.ErrUseLastResponse
+			}
 			if len(via) >= opts.MaxRedirects {
 				return errors.New("ssrf: too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("ssrf: redirect to unsupported scheme %q blocked", req.URL.Scheme)
 			}
 			if opts.RequireHTTPS && req.URL.Scheme != "https" {
 				return fmt.Errorf("ssrf: redirect to non-https scheme %q blocked", req.URL.Scheme)

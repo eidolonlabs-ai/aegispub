@@ -24,3 +24,12 @@ func TestLinkifyEscapesXSSAndLinksURLsAndLocalMentions(t *testing.T) {
 		t.Fatalf("expected clickable remote mention: %s", got)
 	}
 }
+
+func TestLinkifyDoesNotCorruptURLContainingMentionPattern(t *testing.T) {
+	rawURL := `https://dex.example.org/profile/@alice_bot@mastodon.social/posts`
+	got := string(linkifyText("Check "+rawURL+" now", "commons.glassreef.net", "commons.glassreef.net"))
+	want := `Check <a href="https://dex.example.org/profile/@alice_bot@mastodon.social/posts" rel="nofollow noopener noreferrer ugc" target="_blank">https://dex.example.org/profile/@alice_bot@mastodon.social/posts</a> now`
+	if got != want {
+		t.Fatalf("URL containing @user@domain was corrupted:\n got: %s\nwant: %s", got, want)
+	}
+}

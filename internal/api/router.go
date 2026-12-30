@@ -178,15 +178,40 @@ func (s *Server) Handler() http.Handler {
 	)
 }
 
-// withPublicRateLimit limits unauthenticated requests per client IP. Inboxes have their own
-// per-remote-host limiter (activitypub.Service), and health probes are exempt.
+type authResult struct {
+	principal *auth.Principal
+	err       error
+}
+
+type authCtxKey struct{}
+
+func (s *Server) authenticateRequest(r *http.Request) (*auth.Principal, error) {
+	if cached, ok := r.Context().Value(authCtxKey{}).(authResult); ok {
+		return cached.principal, cached.err
+	}
+	return s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+}
+
+// withPublicRateLimit limits unauthenticated (or invalidly authenticated) requests per client IP.
+// Verified credentials are cached in the request context so handlers do not verify tokens twice.
+// Inboxes have their own per-remote-host limiter (activitypub.Service), and health probes are exempt.
 func (s *Server) withPublicRateLimit(next http.Handler) http.Handler {
 	lim := ratelimit.NewPerMinute(s.Cfg.PublicRatePerMin, max(s.Cfg.PublicRatePerMin/3, 1))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		exempt := r.Header.Get("Authorization") != "" || p == "/healthz" || p == "/readyz" ||
-			(r.Method == http.MethodPost && (p == "/inbox" || strings.HasSuffix(p, "/inbox")))
-		if !exempt && !lim.Allow(s.clientIP(r)) {
+		if p == "/healthz" || p == "/readyz" || (r.Method == http.MethodPost && (p == "/inbox" || strings.HasSuffix(p, "/inbox"))) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			prin, err := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+			r = r.WithContext(context.WithValue(r.Context(), authCtxKey{}, authResult{principal: prin, err: err}))
+			if err == nil && prin != nil && prin.Mode != auth.ModeAnonymous {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		if !lim.Allow(s.clientIP(r)) {
 			w.Header().Set("Retry-After", "60")
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited"})
 			return
@@ -592,6 +617,10 @@ func (s *Server) handleActorGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleActorAgentCard(w http.ResponseWriter, r *http.Request) {
 	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
+	if _, err := s.Store.GetRetiredHandle(r.Context(), handle); err == nil {
+		writeJSON(w, http.StatusGone, map[string]any{"error": "account_retired"})
+		return
+	}
 	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
 	if err != nil {
 		http.NotFound(w, r)
@@ -721,19 +750,25 @@ func (s *Server) handleAttachmentGet(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Check ETag metadata first so 304 Not Modified responses never load multi-MiB blobs from SQL into RAM.
+	meta, err := s.Store.GetMediaAttachmentMeta(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("ETag", meta.ETag)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == meta.ETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	m, err := s.Store.GetMediaAttachment(r.Context(), id)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == m.ETag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
 	w.Header().Set("Content-Type", m.ContentType)
-	w.Header().Set("ETag", m.ETag)
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(m.Data)
 }
@@ -748,16 +783,16 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
-		return
-	}
-	if !p.HasScope("post") {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_post_scope"})
+	if err := s.Governance.EvaluateMediaUpload(r.Context(), r.Header.Get("X-Request-Id"), p, actor); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, governance.ErrForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 
-	const maxMediaBytes = 5 << 20 // 5 MiB
+	maxMediaBytes := s.Cfg.EffectiveMaxMediaBytes()
 	var data []byte
 	altText := strings.TrimSpace(r.URL.Query().Get("alt"))
 	if altText == "" {
@@ -797,8 +832,8 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty_body"})
 		return
 	}
-	if len(data) > maxMediaBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "media_exceeds_5mib_limit"})
+	if int64(len(data)) > maxMediaBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": fmt.Sprintf("media_exceeds_%d_bytes_limit", maxMediaBytes)})
 		return
 	}
 	ct := http.DetectContentType(data)
@@ -838,7 +873,7 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 // --- REST API Handlers ---
 
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
-	p, err := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	p, err := s.authenticateRequest(r)
 	if err != nil || p.Mode == auth.ModeAnonymous {
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.Cfg.BaseURL()))
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
@@ -908,13 +943,22 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "display_name_required"})
 		return
 	}
+	extActorURI, err := governance.ValidateHTTPURL(req.ExternalActorURI, true)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_external_actor_uri"})
+		return
+	}
+	webhookURL, err := governance.ValidateHTTPURL(req.WebhookURL, true)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_webhook_url"})
+		return
+	}
 	if req.MaxAgents <= 0 {
 		req.MaxAgents = s.Cfg.DefaultMaxAgents
 	}
 	id := uuid.NewString()
 	var secretEnc string
 	if req.WebhookSecret != "" {
-		var err error
 		secretEnc, err = s.Sealer.Seal([]byte(req.WebhookSecret), "webhook:sponsor:"+id)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seal_failed"})
@@ -927,10 +971,10 @@ func (s *Server) handleCreateSponsor(w http.ResponseWriter, r *http.Request) {
 		DisplayName:      strings.TrimSpace(req.DisplayName),
 		Email:            strings.TrimSpace(req.Email),
 		ExternalHandle:   strings.TrimSpace(req.ExternalHandle),
-		ExternalActorURI: strings.TrimSpace(req.ExternalActorURI),
+		ExternalActorURI: extActorURI,
 		Status:           "active",
 		MaxAgents:        req.MaxAgents,
-		WebhookURL:       strings.TrimSpace(req.WebhookURL),
+		WebhookURL:       webhookURL,
 		WebhookSecretEnc: secretEnc,
 	}
 	if err := s.Store.CreateSponsor(r.Context(), sp); err != nil {
@@ -950,17 +994,27 @@ func (s *Server) handleGetSponsor(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	if !p.IsAdmin && !p.IsSponsorOf(id) {
+	id, allowed := s.resolveSponsorID(p, r.PathValue("id"))
+	if !allowed {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
-	sp, err := s.Store.GetSponsorByID(r.Context(), id)
-	if err != nil {
+	var (
+		sp     *store.Sponsor
+		agents []*store.Actor
+	)
+	if err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
+		var err error
+		sp, err = s.Store.GetSponsorByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		agents, _ = s.Store.ListSponsoredAgents(ctx, sp.ID, false)
+		return nil
+	}); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	agents, _ := s.Store.ListSponsoredAgents(r.Context(), sp.ID, false)
 	writeJSON(w, http.StatusOK, map[string]any{"sponsor": sp, "agents": agents})
 }
 
@@ -987,11 +1041,6 @@ func (s *Server) handleUpdateSponsor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
-	sp, err := s.Store.GetSponsorByID(r.Context(), id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
-		return
-	}
 	var req struct {
 		DisplayName      *string `json:"display_name"`
 		Email            *string `json:"email"`
@@ -1003,26 +1052,54 @@ func (s *Server) handleUpdateSponsor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
 	}
-	if req.DisplayName != nil {
-		sp.DisplayName = strings.TrimSpace(*req.DisplayName)
-	}
-	if req.Email != nil {
-		sp.Email = strings.TrimSpace(*req.Email)
-	}
-	if req.ExternalHandle != nil {
-		sp.ExternalHandle = strings.TrimSpace(*req.ExternalHandle)
-	}
 	if req.ExternalActorURI != nil {
-		sp.ExternalActorURI = strings.TrimSpace(*req.ExternalActorURI)
+		if _, err := governance.ValidateHTTPURL(*req.ExternalActorURI, true); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_external_actor_uri"})
+			return
+		}
 	}
 	if req.WebhookURL != nil {
-		sp.WebhookURL = strings.TrimSpace(*req.WebhookURL)
+		if _, err := governance.ValidateHTTPURL(*req.WebhookURL, true); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_webhook_url"})
+			return
+		}
 	}
-	if err := s.Store.UpdateSponsorProfile(r.Context(), sp); err != nil {
+	var sp *store.Sponsor
+	err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
+		var err error
+		sp, err = s.Store.GetSponsorByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if req.DisplayName != nil {
+			sp.DisplayName = strings.TrimSpace(*req.DisplayName)
+		}
+		if req.Email != nil {
+			sp.Email = strings.TrimSpace(*req.Email)
+		}
+		if req.ExternalHandle != nil {
+			sp.ExternalHandle = strings.TrimSpace(*req.ExternalHandle)
+		}
+		if req.ExternalActorURI != nil {
+			sp.ExternalActorURI = strings.TrimSpace(*req.ExternalActorURI)
+		}
+		if req.WebhookURL != nil {
+			sp.WebhookURL = strings.TrimSpace(*req.WebhookURL)
+		}
+		if err := s.Store.UpdateSponsorProfile(ctx, sp); err != nil {
+			return err
+		}
+		s.Governance.RecordAudit(ctx, r.Header.Get("X-Request-Id"), p, "sponsor.update", "sponsor", sp.ID, "allowed", "", nil)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "sponsor.update", "sponsor", sp.ID, "allowed", "", nil)
 	writeJSON(w, http.StatusOK, sp)
 }
 
@@ -1139,18 +1216,6 @@ func (s *Server) handleResolveFlag(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	flag, err := s.Store.GetAbuseFlag(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
-		return
-	}
-	if !p.IsAdmin {
-		actor, err := s.Store.GetActorByID(r.Context(), flag.TargetActorID)
-		if err != nil || !p.IsSponsorOf(actor.SponsorID) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
-			return
-		}
-	}
 	var req struct {
 		Status string `json:"status"` // resolved | dismissed
 	}
@@ -1162,12 +1227,44 @@ func (s *Server) handleResolveFlag(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "status must be resolved or dismissed"})
 		return
 	}
-	if err := s.Store.UpdateAbuseFlagStatus(r.Context(), flag.ID, req.Status); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	flagID := r.PathValue("id")
+	runResolve := func(ctx context.Context) (int, error) {
+		flag, err := s.Store.GetAbuseFlag(ctx, flagID)
+		if err != nil {
+			return http.StatusNotFound, errors.New("not_found")
+		}
+		if !p.IsAdmin {
+			actor, err := s.Store.GetActorByID(ctx, flag.TargetActorID)
+			if err != nil || !p.IsSponsorOf(actor.SponsorID) {
+				return http.StatusForbidden, errors.New("forbidden")
+			}
+		}
+		if err := s.Store.UpdateAbuseFlagStatus(ctx, flag.ID, req.Status); err != nil {
+			return http.StatusInternalServerError, err
+		}
+		s.Governance.RecordAudit(ctx, r.Header.Get("X-Request-Id"), p, "flag."+req.Status, "flag", flag.ID, "allowed", "", nil)
+		return http.StatusOK, nil
+	}
+	var (
+		code int
+		err  error
+	)
+	if !p.IsAdmin && p.SponsorID != "" {
+		_ = s.Store.WithSponsorScope(r.Context(), p.SponsorID, func(ctx context.Context) error {
+			code, err = runResolve(ctx)
+			return err
+		})
+	} else if !p.IsAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	} else {
+		code, err = runResolve(r.Context())
+	}
+	if err != nil {
+		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
 	}
-	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "flag."+req.Status, "flag", flag.ID, "allowed", "", nil)
-	writeJSON(w, http.StatusOK, map[string]any{"id": flag.ID, "status": req.Status})
+	writeJSON(w, http.StatusOK, map[string]any{"id": flagID, "status": req.Status})
 }
 
 func (s *Server) handleSuspendSponsor(w http.ResponseWriter, r *http.Request) {
@@ -1205,14 +1302,19 @@ func (s *Server) handleSponsorAuditEvents(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	if !p.IsAdmin && !p.IsSponsorOf(id) {
+	id, allowed := s.resolveSponsorID(p, r.PathValue("id"))
+	if !allowed {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	events, err := s.Store.ListAuditEvents(r.Context(), id, r.URL.Query().Get("action"), limit)
-	if err != nil {
+	action := r.URL.Query().Get("action")
+	var events []*store.AuditEvent
+	if err := s.Store.WithSponsorScope(r.Context(), id, func(ctx context.Context) error {
+		var err error
+		events, err = s.Store.ListAuditEvents(ctx, id, action, limit)
+		return err
+	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -1229,21 +1331,21 @@ func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Handle                    string                  `json:"handle"`
-		Kind                      string                  `json:"kind"`
-		SponsorID                 string                  `json:"sponsor_id"`
-		SponsorVisibility         string                  `json:"sponsor_visibility"`
-		OIDCClientID              string                  `json:"oidc_client_id"`
-		DisplayName               string                  `json:"display_name"`
-		Bio                       string                  `json:"bio"`
-		Fields                    []store.ProfileField    `json:"fields"`
-		ManuallyApprovesFollowers bool                    `json:"manually_approves_followers"`
-		Governance                *store.GovernancePolicy `json:"governance"`
-		WebhookURL                string                  `json:"webhook_url"`
-		WebhookSecret             string                  `json:"webhook_secret"`
-		MintToken                 bool                    `json:"mint_token"`
-		TokenScopes               []string                `json:"token_scopes"`
-		AttestationExpiresAt      *time.Time              `json:"attestation_expires_at"`
+		Handle                    string               `json:"handle"`
+		Kind                      string               `json:"kind"`
+		SponsorID                 string               `json:"sponsor_id"`
+		SponsorVisibility         string               `json:"sponsor_visibility"`
+		OIDCClientID              string               `json:"oidc_client_id"`
+		DisplayName               string               `json:"display_name"`
+		Bio                       string               `json:"bio"`
+		Fields                    []store.ProfileField `json:"fields"`
+		ManuallyApprovesFollowers bool                 `json:"manually_approves_followers"`
+		Governance                json.RawMessage      `json:"governance"`
+		WebhookURL                string               `json:"webhook_url"`
+		WebhookSecret             string               `json:"webhook_secret"`
+		MintToken                 bool                 `json:"mint_token"`
+		TokenScopes               []string             `json:"token_scopes"`
+		AttestationExpiresAt      *time.Time           `json:"attestation_expires_at"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -1270,7 +1372,7 @@ func (s *Server) handleProvisionActor(w http.ResponseWriter, r *http.Request) {
 		Bio:                       req.Bio,
 		Fields:                    req.Fields,
 		ManuallyApprovesFollowers: req.ManuallyApprovesFollowers,
-		Governance:                req.Governance,
+		GovernanceRaw:             req.Governance,
 		WebhookURL:                req.WebhookURL,
 		WebhookSecret:             req.WebhookSecret,
 		MintToken:                 req.MintToken,
@@ -1294,7 +1396,7 @@ func (s *Server) handleGetActorAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	p, _ := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	p, _ := s.authenticateRequest(r)
 	if p != nil && (p.IsAdmin || p.ActorID == actor.ID || p.IsSponsorOf(actor.SponsorID)) {
 		writeJSON(w, http.StatusOK, actor)
 		return
@@ -1748,6 +1850,10 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
+	if !p.HasScope("read_inbox") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_read_inbox_scope"})
+		return
+	}
 	var since time.Time
 	if raw := r.URL.Query().Get("since"); raw != "" {
 		since, _ = time.Parse(time.RFC3339, raw)
@@ -1823,7 +1929,11 @@ func (s *Server) handleListFollowingAPI(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
 	}
-	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "outbound", "")
+	stateFilter := "accepted"
+	if p, err := s.authenticateRequest(r); err == nil && p != nil && (p.IsAdmin || p.ActorID == actor.ID || p.IsSponsorOf(actor.SponsorID)) {
+		stateFilter = ""
+	}
+	follows, err := s.Store.ListFollows(r.Context(), actor.ID, "outbound", stateFilter)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1837,20 +1947,24 @@ func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	actor, err := s.resolveAPIActor(r, p)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
-		return
-	}
-	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
 	var req struct {
 		TargetHandle string `json:"target_handle"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.TargetHandle == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.TargetHandle) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target_handle_required"})
+		return
+	}
+	if err := s.Governance.EvaluateFollow(r.Context(), r.Header.Get("X-Request-Id"), p, actor, req.TargetHandle, "actor.follow"); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, governance.ErrForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	ra, err := s.AP.SendFollow(r.Context(), actor, req.TargetHandle)
@@ -1866,20 +1980,24 @@ func (s *Server) handleUnfollowAPI(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor, err := s.Store.GetActorByHandle(r.Context(), r.PathValue("handle"))
+	actor, err := s.resolveAPIActor(r, p)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
-		return
-	}
-	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
 	var req struct {
 		TargetHandle string `json:"target_handle"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.TargetHandle == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.TargetHandle) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target_handle_required"})
+		return
+	}
+	if err := s.Governance.EvaluateFollow(r.Context(), r.Header.Get("X-Request-Id"), p, actor, req.TargetHandle, "actor.unfollow"); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, governance.ErrForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	ra, err := s.AP.SendUnfollow(r.Context(), actor, req.TargetHandle)
@@ -1907,7 +2025,19 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
 	if status == "" {
 		status = "pending_approval"
 	}
-	drafts, err := s.Store.ListDraftNotes(r.Context(), sponsorID, status)
+	var (
+		drafts []*store.DraftNote
+		err    error
+	)
+	if sponsorID != "" {
+		err = s.Store.WithSponsorScope(r.Context(), sponsorID, func(ctx context.Context) error {
+			var innerErr error
+			drafts, innerErr = s.Store.ListDraftNotes(ctx, sponsorID, status)
+			return innerErr
+		})
+	} else {
+		drafts, err = s.Store.ListDraftNotes(r.Context(), "", status)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1929,7 +2059,7 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only the human sponsor or admin may decide drafts"})
 		return
 	}
-	if draft.Status != "pending_approval" {
+	if draft.Status != "pending_approval" || draft.DecidedBy != "" {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "draft already decided"})
 		return
 	}
@@ -1942,18 +2072,41 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
 	}
+	decision := strings.ToLower(strings.TrimSpace(req.Decision))
+	if decision != "approve" && decision != "reject" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be approve or reject"})
+		return
+	}
 	now := time.Now().UTC()
-	draft.DecidedAt = &now
-	draft.DecidedBy = p.Subject
-	draft.DecisionNote = req.Note
 
-	switch strings.ToLower(req.Decision) {
+	switch decision {
 	case "reject":
+		rejected, err := s.Store.RejectDraftNote(r.Context(), draft.ID, p.Subject, req.Note, now)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if !rejected {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "draft already decided"})
+			return
+		}
 		draft.Status = "rejected"
-		_ = s.Store.UpdateDraftNote(r.Context(), draft)
+		draft.DecidedAt = &now
+		draft.DecidedBy = p.Subject
+		draft.DecisionNote = req.Note
 		s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "draft.reject", "draft", draft.ID, "denied", req.Note, nil)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "rejected", "draft": draft})
 	case "approve":
+		claimToken := "claiming:" + uuid.NewString()
+		claimed, err := s.Store.ClaimDraftForApproval(r.Context(), draft.ID, claimToken)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if !claimed {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "draft already decided"})
+			return
+		}
 		content := draft.ContentText
 		if strings.TrimSpace(req.EditedContent) != "" {
 			content = strings.TrimSpace(req.EditedContent)
@@ -1961,6 +2114,7 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		}
 		actor, err := s.Store.GetActorByID(r.Context(), draft.ActorID)
 		if err != nil {
+			_ = s.Store.ReleaseDraftClaim(r.Context(), draft.ID, claimToken)
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "actor_not_found"})
 			return
 		}
@@ -1970,20 +2124,23 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 			SummaryCW:    draft.SummaryCW,
 			InReplyToURI: draft.InReplyToURI,
 			Mentions:     draft.Mentions,
+			MediaIDs:     draft.MediaIDs,
 			SkipApproval: true,
 		})
 		if err != nil {
+			_ = s.Store.ReleaseDraftClaim(r.Context(), draft.ID, claimToken)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 			return
 		}
 		draft.Status = "approved"
+		draft.DecidedAt = &now
+		draft.DecidedBy = p.Subject
+		draft.DecisionNote = req.Note
 		if res.Note != nil {
 			draft.PublishedNoteID = res.Note.ID
 		}
 		_ = s.Store.UpdateDraftNote(r.Context(), draft)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "draft": draft, "note": res.Note})
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be approve or reject"})
 	}
 }
 
@@ -1992,7 +2149,7 @@ func (s *Server) handleHumanRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "registration_closed"})
 		return
 	}
-	p, err := s.Auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	p, err := s.authenticateRequest(r)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_auth"})
 		return
@@ -2012,43 +2169,72 @@ func (s *Server) handleHumanRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
 		return
 	}
-	if s.Cfg.RegistrationMode == "invite" {
-		if req.InviteCode == "" || s.Store.ConsumeInviteCode(r.Context(), req.InviteCode) != nil {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid_or_exhausted_invite_code"})
-			return
-		}
-	}
-
-	sponsorID := p.SponsorID
-	if sponsorID == "" {
-		sp := &store.Sponsor{
-			ID:          uuid.NewString(),
-			ExternalRef: p.Subject,
-			DisplayName: req.DisplayName,
-			Email:       req.Email,
-			Status:      "active",
-			MaxAgents:   s.Cfg.DefaultMaxAgents,
-		}
-		if sp.DisplayName == "" {
-			sp.DisplayName = req.Handle
-		}
-		if err := s.Store.CreateSponsor(r.Context(), sp); err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
-			return
-		}
-		sponsorID = sp.ID
-	}
-
-	res, err := s.Governance.ProvisionActor(r.Context(), r.Header.Get("X-Request-Id"), p, governance.ProvisionActorInput{
-		Handle:      req.Handle,
-		Kind:        "human",
-		SponsorID:   sponsorID,
-		DisplayName: req.DisplayName,
-		Bio:         req.Bio,
-		MintToken:   true,
-	})
-	if err != nil {
+	// Validate handle format before touching invite codes so malformed handles never consume an invite.
+	if _, err := governance.ValidateHandle(req.Handle); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if s.Cfg.RegistrationMode == "invite" && strings.TrimSpace(req.InviteCode) == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid_or_exhausted_invite_code"})
+		return
+	}
+
+	var (
+		res        *governance.ProvisionActorResult
+		errStatus  = http.StatusBadRequest
+		errPayload string
+	)
+	txErr := s.Store.WithTx(r.Context(), func(txCtx context.Context) error {
+		if s.Cfg.RegistrationMode == "invite" {
+			if err := s.Store.ConsumeInviteCode(txCtx, req.InviteCode); err != nil {
+				errStatus = http.StatusForbidden
+				errPayload = "invalid_or_exhausted_invite_code"
+				return err
+			}
+		}
+		sponsorID := p.SponsorID
+		if sponsorID == "" {
+			sp := &store.Sponsor{
+				ID:          uuid.NewString(),
+				ExternalRef: p.Subject,
+				DisplayName: req.DisplayName,
+				Email:       req.Email,
+				Status:      "active",
+				MaxAgents:   s.Cfg.DefaultMaxAgents,
+			}
+			if sp.DisplayName == "" {
+				sp.DisplayName = req.Handle
+			}
+			if err := s.Store.CreateSponsor(txCtx, sp); err != nil {
+				errStatus = http.StatusConflict
+				errPayload = err.Error()
+				return err
+			}
+			sponsorID = sp.ID
+		}
+		var provErr error
+		res, provErr = s.Governance.ProvisionActor(txCtx, r.Header.Get("X-Request-Id"), p, governance.ProvisionActorInput{
+			Handle:      req.Handle,
+			Kind:        "human",
+			SponsorID:   sponsorID,
+			DisplayName: req.DisplayName,
+			Bio:         req.Bio,
+			MintToken:   true,
+		})
+		if provErr != nil {
+			if errors.Is(provErr, store.ErrConflict) {
+				errStatus = http.StatusConflict
+			}
+			errPayload = provErr.Error()
+			return provErr
+		}
+		return nil
+	})
+	if txErr != nil {
+		if errPayload == "" {
+			errPayload = txErr.Error()
+		}
+		writeJSON(w, errStatus, map[string]any{"error": errPayload})
 		return
 	}
 	writeJSON(w, http.StatusCreated, res)
@@ -2215,9 +2401,9 @@ func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Preset string `json:"preset"` // warm | slate | forest | high-contrast
-		Mode   string `json:"mode"`   // auto | light | dark
-		Accent string `json:"accent"` // optional #RRGGBB (or "" to reset to preset accent)
+		Preset string  `json:"preset"` // warm | slate | forest | high-contrast
+		Mode   string  `json:"mode"`   // auto | light | dark
+		Accent *string `json:"accent"` // optional #RRGGBB (or "" to reset to preset accent)
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -2238,15 +2424,22 @@ func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.Store.SetInstanceState(r.Context(), "theme_mode", m)
 	}
-	if req.Accent != "" {
-		if !web.ValidHexColor(req.Accent) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid accent (want #RRGGBB)"})
-			return
+	appliedAccent := ""
+	if req.Accent != nil {
+		trimmed := strings.TrimSpace(*req.Accent)
+		if trimmed == "" {
+			_ = s.Store.SetInstanceState(r.Context(), "theme_accent", "")
+		} else {
+			if !web.ValidHexColor(trimmed) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid accent (want #RRGGBB)"})
+				return
+			}
+			_ = s.Store.SetInstanceState(r.Context(), "theme_accent", trimmed)
+			appliedAccent = trimmed
 		}
-		_ = s.Store.SetInstanceState(r.Context(), "theme_accent", req.Accent)
 	}
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "instance.update_theme", "instance", s.Cfg.HostDomain, "allowed", "", req)
-	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "preset": req.Preset, "mode": req.Mode, "accent": req.Accent})
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "preset": req.Preset, "mode": req.Mode, "accent": appliedAccent})
 }
 
 func (s *Server) handleAdminAuditEvents(w http.ResponseWriter, r *http.Request) {

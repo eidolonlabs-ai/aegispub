@@ -31,6 +31,7 @@ type Pool[T any] struct {
 	Concurrency int
 	PerHost     int
 	Interval    time.Duration
+	MaxInterval time.Duration
 
 	Claim    func(ctx context.Context, n int) ([]T, error)
 	Host     func(T) string
@@ -40,12 +41,13 @@ type Pool[T any] struct {
 
 	Breaker *Breaker
 
-	once    sync.Once
-	sem     chan struct{}
-	wake    chan struct{}
-	hostMu  sync.Mutex
-	hostSem map[string]chan struct{}
-	wg      sync.WaitGroup
+	once     sync.Once
+	sem      chan struct{} // bounds active Handle() executions globally
+	claimSem chan struct{} // bounds total claimed items (active + waiting on per-host slot)
+	wake     chan struct{}
+	hostMu   sync.Mutex
+	hostSem  map[string]chan struct{}
+	wg       sync.WaitGroup
 }
 
 func (p *Pool[T]) init() {
@@ -59,13 +61,26 @@ func (p *Pool[T]) init() {
 		if p.Interval <= 0 {
 			p.Interval = 200 * time.Millisecond
 		}
+		if p.MaxInterval <= 0 {
+			p.MaxInterval = max(p.Interval, 3*time.Second)
+		}
 		if p.Breaker == nil {
 			p.Breaker = NewBreaker(5, time.Minute, time.Hour)
 		}
 		p.sem = make(chan struct{}, p.Concurrency)
+		p.claimSem = make(chan struct{}, max(p.Concurrency*2, p.Concurrency))
 		p.wake = make(chan struct{}, 1)
 		p.hostSem = map[string]chan struct{}{}
 	})
+}
+
+// Wake nudges a running Pool to claim due work immediately without waiting for its next poll timer.
+func (p *Pool[T]) Wake() {
+	p.init()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (p *Pool[T]) hostSlot(host string) chan struct{} {
@@ -79,13 +94,29 @@ func (p *Pool[T]) hostSlot(host string) chan struct{} {
 	return ch
 }
 
+// sweepIdle removes unused per-host semaphores and expired circuit-breaker entries so memory stays bounded.
+func (p *Pool[T]) sweepIdle() {
+	p.hostMu.Lock()
+	for host, ch := range p.hostSem {
+		if len(ch) == 0 {
+			delete(p.hostSem, host)
+		}
+	}
+	p.hostMu.Unlock()
+	if p.Breaker != nil {
+		p.Breaker.Sweep()
+	}
+}
+
 // dispatch claims up to the free capacity and starts workers. It returns the number claimed.
 func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
-	free := cap(p.sem) - len(p.sem)
-	if free <= 0 {
+	freeGlobal := cap(p.sem) - len(p.sem)
+	freeClaim := cap(p.claimSem) - len(p.claimSem)
+	toClaim := min(freeGlobal, freeClaim)
+	if toClaim <= 0 {
 		return 0, nil
 	}
-	items, err := p.Claim(ctx, free)
+	items, err := p.Claim(ctx, toClaim)
 	if err != nil {
 		return 0, err
 	}
@@ -100,11 +131,11 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		p.sem <- struct{}{}
+		p.claimSem <- struct{}{}
 		p.wg.Add(1)
 		go func(item T, host string) {
 			defer func() {
-				<-p.sem
+				<-p.claimSem
 				p.wg.Done()
 				// A freed slot claims more work immediately instead of waiting for the next tick.
 				select {
@@ -112,13 +143,40 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 				default:
 				}
 			}()
+			// Acquire the per-host slot BEFORE occupying a global worker slot so one slow remote
+			// host never starves deliveries to healthy hosts.
 			slot := p.hostSlot(host)
-			slot <- struct{}{}
+			select {
+			case slot <- struct{}{}:
+			case <-ctx.Done():
+				if p.Deferred != nil {
+					p.Deferred(ctx, item, time.Now().UTC())
+				}
+				return
+			}
+			defer func() { <-slot }()
+
+			if until, open := p.Breaker.OpenUntil(host); open {
+				if p.Deferred != nil {
+					p.Deferred(ctx, item, until)
+				}
+				return
+			}
+
+			select {
+			case p.sem <- struct{}{}:
+			case <-ctx.Done():
+				if p.Deferred != nil {
+					p.Deferred(ctx, item, time.Now().UTC())
+				}
+				return
+			}
 			err := p.Handle(ctx, item)
-			<-slot
+			<-p.sem
+
 			if err == nil {
 				p.Breaker.Success(host)
-			} else if !IsPermanent(err) {
+			} else if !IsPermanent(err) && ctx.Err() == nil {
 				p.Breaker.Failure(host)
 			}
 			if p.Done != nil {
@@ -129,23 +187,37 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 	return len(items), nil
 }
 
-// Run claims and processes items until ctx is cancelled, then waits for in-flight work.
+// Run claims and processes items until ctx is cancelled (using adaptive backoff when idle),
+// then waits for in-flight work to finish cleanly.
 func (p *Pool[T]) Run(ctx context.Context) {
 	p.init()
-	t := time.NewTicker(p.Interval)
-	defer t.Stop()
+	curInterval := p.Interval
+	timer := time.NewTimer(curInterval)
+	defer timer.Stop()
+	sweepTicker := time.NewTicker(5 * time.Minute)
+	defer sweepTicker.Stop()
+
 	var lastClaimErrLog time.Time
 	for {
+		woke := false
 		select {
 		case <-ctx.Done():
 			p.wg.Wait()
 			return
-		case <-t.C:
+		case <-sweepTicker.C:
+			p.sweepIdle()
+			continue
+		case <-timer.C:
 		case <-p.wake:
+			woke = true
 		}
-		// Keep claiming while batches come back full (a backlog exists and slots are free).
+
+		claimedAny := false
 		for {
-			free := cap(p.sem) - len(p.sem)
+			free := min(cap(p.sem)-len(p.sem), cap(p.claimSem)-len(p.claimSem))
+			if free <= 0 {
+				break
+			}
 			n, err := p.dispatch(ctx)
 			if err != nil {
 				if ctx.Err() == nil && time.Since(lastClaimErrLog) >= 30*time.Second {
@@ -154,10 +226,26 @@ func (p *Pool[T]) Run(ctx context.Context) {
 				}
 				break
 			}
+			if n > 0 {
+				claimedAny = true
+			}
 			if n == 0 || n < free {
 				break
 			}
 		}
+
+		if woke || claimedAny || len(p.claimSem) > 0 {
+			curInterval = p.Interval
+		} else {
+			curInterval = min(curInterval*2, p.MaxInterval)
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(curInterval)
 	}
 }
 
@@ -214,6 +302,18 @@ func (b *Breaker) OpenUntil(host string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return st.openUntil, true
+}
+
+// Sweep removes expired open-breaker records so host failure tracking stays bounded.
+func (b *Breaker) Sweep() {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for host, st := range b.state {
+		if !st.openUntil.IsZero() && now.After(st.openUntil.Add(b.max)) {
+			delete(b.state, host)
+		}
+	}
 }
 
 // Success closes the breaker for host.

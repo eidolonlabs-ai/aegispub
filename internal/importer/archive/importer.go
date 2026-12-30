@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/microcosm-cc/bluemonday"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
@@ -240,6 +241,7 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 	}
 
 	// Import outbox.json posts (if present).
+	htmlSanitizer := bluemonday.UGCPolicy()
 	if rawOutbox, err := ar.ReadFile("outbox.json", maxJSONBytes); err == nil && len(rawOutbox) > 0 {
 		var outboxDoc map[string]any
 		if err := json.Unmarshal(rawOutbox, &outboxDoc); err == nil {
@@ -257,7 +259,8 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					rep.NotesSkipped++
 					continue
 				}
-				contentHTML, _ := noteObj["content"].(string)
+				rawHTML, _ := noteObj["content"].(string)
+				contentHTML := htmlSanitizer.Sanitize(rawHTML)
 				contentText := stripHTML(contentHTML)
 				if contentText == "" {
 					rep.NotesSkipped++

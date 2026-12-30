@@ -21,6 +21,7 @@ import (
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 )
 
@@ -119,12 +120,16 @@ type Authenticator struct {
 }
 
 type oidcIssuerState struct {
-	cfg     config.OIDCIssuerConfig
-	jwksURI string
-	mu      sync.RWMutex
-	keys    map[string]any // kid -> *rsa.PublicKey | *ecdsa.PublicKey | ed25519.PublicKey
-	fetched time.Time
+	cfg                config.OIDCIssuerConfig
+	fetchMu            sync.Mutex
+	mu                 sync.RWMutex
+	jwksURI            string
+	keys               map[string]any // kid -> *rsa.PublicKey | *ecdsa.PublicKey | ed25519.PublicKey
+	fetched            time.Time
+	lastRefreshAttempt time.Time
 }
+
+const minJWKSForceRefreshInterval = 30 * time.Second
 
 // NewAuthenticator creates a multi-issuer Authenticator.
 func NewAuthenticator(st *store.Store, adminAPIKey string, issuers []config.OIDCIssuerConfig, httpClient *http.Client) *Authenticator {
@@ -198,7 +203,8 @@ func (a *Authenticator) authenticateNativeToken(ctx context.Context, raw string)
 	if tok.RevokedAt != nil {
 		return nil, errors.New("actor token revoked")
 	}
-	if tok.ExpiresAt != nil && time.Now().UTC().After(*tok.ExpiresAt) {
+	now := time.Now().UTC()
+	if tok.ExpiresAt != nil && now.After(*tok.ExpiresAt) {
 		return nil, errors.New("actor token expired")
 	}
 	actor, err := a.store.GetActorByID(ctx, tok.ActorID)
@@ -207,6 +213,9 @@ func (a *Authenticator) authenticateNativeToken(ctx context.Context, raw string)
 	}
 	if err := a.checkActorActive(ctx, actor); err != nil {
 		return nil, err
+	}
+	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= 5*time.Minute {
+		_ = a.store.TouchActorTokenLastUsed(ctx, tok.ID, now)
 	}
 	scopes := make(map[string]bool, len(tok.Scopes))
 	for _, sc := range tok.Scopes {
@@ -264,17 +273,9 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, rawJWT string) (*P
 	}
 
 	sub, _ := claims["sub"].(string)
-	azp, _ := claims["azp"].(string)
-	clientID, _ := claims["client_id"].(string)
-	// Only fall back to azp when sub is not a registered human sponsor: a human who signed in
-	// through the agent's OIDC client must not be treated as the agent itself.
-	if clientID == "" && azp != "" {
-		if _, err := a.store.GetSponsorByExternalRef(ctx, sub); err != nil {
-			clientID = azp
-		}
-	}
+	clientID := extractWorkloadClientID(claims)
 
-	// Check for OIDC admin role (e.g. Keycloak realm_access.roles).
+	// Check for OIDC admin role/claim when explicitly configured on this issuer.
 	if hasAdminRole(claims, state.cfg.AdminRole, state.cfg.AdminClaim) {
 		p := &Principal{
 			Mode:    ModeAdmin,
@@ -382,25 +383,65 @@ func (a *Authenticator) checkActorActive(ctx context.Context, actor *store.Actor
 }
 
 func (a *Authenticator) resolveJWK(ctx context.Context, st *oidcIssuerState, kid string, forceRefresh bool) (any, error) {
-	st.mu.RLock()
-	if !forceRefresh && time.Since(st.fetched) < 10*time.Minute && len(st.keys) > 0 {
+	lookupCached := func() (any, bool) {
 		if key, ok := st.keys[kid]; ok {
-			st.mu.RUnlock()
-			return key, nil
+			return key, true
 		}
 		if kid == "" && len(st.keys) == 1 {
 			for _, k := range st.keys {
-				st.mu.RUnlock()
-				return k, nil
+				return k, true
 			}
 		}
+		return nil, false
+	}
+
+	st.mu.RLock()
+	cacheFresh := time.Since(st.fetched) < 10*time.Minute && len(st.keys) > 0
+	if !forceRefresh && cacheFresh {
+		key, ok := lookupCached()
+		st.mu.RUnlock()
+		if ok {
+			return key, nil
+		}
+		return nil, fmt.Errorf("jwk kid %q not found in cached jwks", kid)
+	}
+	if forceRefresh && len(st.keys) > 0 && time.Since(st.lastRefreshAttempt) < minJWKSForceRefreshInterval {
+		key, ok := lookupCached()
+		st.mu.RUnlock()
+		if ok {
+			return key, nil
+		}
+		return nil, fmt.Errorf("jwk kid %q not found (refresh cooldown active)", kid)
 	}
 	st.mu.RUnlock()
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	// Serialize outbound discovery/JWKS refreshes per issuer without blocking concurrent RLock readers.
+	st.fetchMu.Lock()
+	defer st.fetchMu.Unlock()
 
-	if st.jwksURI == "" {
+	st.mu.RLock()
+	if !forceRefresh && time.Since(st.fetched) < 10*time.Minute && len(st.keys) > 0 {
+		if key, ok := lookupCached(); ok {
+			st.mu.RUnlock()
+			return key, nil
+		}
+	}
+	if forceRefresh && len(st.keys) > 0 && time.Since(st.lastRefreshAttempt) < minJWKSForceRefreshInterval {
+		key, ok := lookupCached()
+		st.mu.RUnlock()
+		if ok {
+			return key, nil
+		}
+		return nil, fmt.Errorf("jwk kid %q not found (refresh cooldown active)", kid)
+	}
+	jwksURI := st.jwksURI
+	st.mu.RUnlock()
+
+	st.mu.Lock()
+	st.lastRefreshAttempt = time.Now().UTC()
+	st.mu.Unlock()
+
+	if jwksURI == "" {
 		discURL := st.cfg.IssuerURL + "/.well-known/openid-configuration"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, discURL, nil)
 		if err != nil {
@@ -410,23 +451,30 @@ func (a *Authenticator) resolveJWK(ctx context.Context, st *oidcIssuerState, kid
 		if err != nil {
 			return nil, err
 		}
-		defer resp.Body.Close()
+		discBytes, readErr := httpclient.ReadBounded(resp.Body, 512<<10)
+		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("oidc discovery status %d", resp.StatusCode)
+		}
+		if readErr != nil {
+			return nil, readErr
 		}
 		var doc struct {
 			JWKSURI string `json:"jwks_uri"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		if err := json.Unmarshal(discBytes, &doc); err != nil {
 			return nil, err
 		}
 		if doc.JWKSURI == "" {
 			return nil, errors.New("oidc discovery missing jwks_uri")
 		}
-		st.jwksURI = doc.JWKSURI
+		jwksURI = doc.JWKSURI
+		st.mu.Lock()
+		st.jwksURI = jwksURI
+		st.mu.Unlock()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, st.jwksURI, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -434,14 +482,18 @@ func (a *Authenticator) resolveJWK(ctx context.Context, st *oidcIssuerState, kid
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	jwksBytes, readErr := httpclient.ReadBounded(resp.Body, 512<<10)
+	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("jwks fetch status %d", resp.StatusCode)
+	}
+	if readErr != nil {
+		return nil, readErr
 	}
 	var jwks struct {
 		Keys []jwkKey `json:"keys"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&jwks); err != nil {
+	if err := json.Unmarshal(jwksBytes, &jwks); err != nil {
 		return nil, err
 	}
 
@@ -453,16 +505,15 @@ func (a *Authenticator) resolveJWK(ctx context.Context, st *oidcIssuerState, kid
 		}
 		parsed[k.Kid] = pub
 	}
+	now := time.Now().UTC()
+	st.mu.Lock()
 	st.keys = parsed
-	st.fetched = time.Now().UTC()
+	st.fetched = now
+	key, ok := lookupCached()
+	st.mu.Unlock()
 
-	if key, ok := st.keys[kid]; ok {
+	if ok {
 		return key, nil
-	}
-	if kid == "" && len(st.keys) == 1 {
-		for _, k := range st.keys {
-			return k, nil
-		}
 	}
 	return nil, fmt.Errorf("jwk kid %q not found", kid)
 }
@@ -492,6 +543,9 @@ func (k jwkKey) toPublicKey() (any, error) {
 		for _, b := range eb {
 			eInt = (eInt << 8) | int(b)
 		}
+		if len(nb) < 256 || eInt < 3 {
+			return nil, errors.New("rsa jwk key too small or invalid exponent")
+		}
 		return &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: eInt}, nil
 	case "EC":
 		var curve elliptic.Curve
@@ -513,7 +567,11 @@ func (k jwkKey) toPublicKey() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ecdsa.PublicKey{Curve: curve, X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}, nil
+		x, y := new(big.Int).SetBytes(xb), new(big.Int).SetBytes(yb)
+		if x.Sign() == 0 || y.Sign() == 0 || !curve.IsOnCurve(x, y) {
+			return nil, errors.New("ec jwk point is not on curve")
+		}
+		return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}, nil
 	case "OKP":
 		if k.Crv != "Ed25519" {
 			return nil, fmt.Errorf("unsupported OKP curve %q", k.Crv)
@@ -521,6 +579,9 @@ func (k jwkKey) toPublicKey() (any, error) {
 		xb, err := base64.RawURLEncoding.DecodeString(k.X)
 		if err != nil {
 			return nil, err
+		}
+		if len(xb) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("invalid Ed25519 public key length %d", len(xb))
 		}
 		return ed25519.PublicKey(xb), nil
 	default:
@@ -566,31 +627,94 @@ func parseScopes(claims jwt.MapClaims, isAgent bool) map[string]bool {
 	return out
 }
 
-func hasAdminRole(claims jwt.MapClaims, adminRole, adminClaim string) bool {
-	if adminRole == "" {
-		adminRole = "aegis-admin"
+// extractWorkloadClientID deterministically extracts an OAuth2 M2M / client_credentials client ID
+// from JWT claims without depending on mutable database state.
+func extractWorkloadClientID(claims jwt.MapClaims) string {
+	if cid, _ := claims["client_id"].(string); strings.TrimSpace(cid) != "" {
+		return strings.TrimSpace(cid)
 	}
-	// Keycloak standard: realm_access.roles
-	if ra, ok := claims["realm_access"].(map[string]any); ok {
-		if roles, ok := ra["roles"].([]any); ok {
-			for _, r := range roles {
-				if s, ok := r.(string); ok && s == adminRole {
+	sub, _ := claims["sub"].(string)
+	sub = strings.TrimSpace(sub)
+	prefUser, _ := claims["preferred_username"].(string)
+	prefUser = strings.TrimSpace(prefUser)
+	azp, _ := claims["azp"].(string)
+	azp = strings.TrimSpace(azp)
+
+	if azp != "" && (sub == azp || strings.HasSuffix(sub, "@clients") || strings.HasPrefix(prefUser, "service-account-")) {
+		return azp
+	}
+	if strings.HasSuffix(sub, "@clients") {
+		return strings.TrimSuffix(sub, "@clients")
+	}
+	return ""
+}
+
+func sliceContainsRole(raw any, want string) bool {
+	switch roles := raw.(type) {
+	case []any:
+		for _, r := range roles {
+			if s, ok := r.(string); ok && s == want {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range roles {
+			if s == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAdminRole(claims jwt.MapClaims, adminRole, adminClaim string) bool {
+	adminRole = strings.TrimSpace(adminRole)
+	adminClaim = strings.TrimSpace(adminClaim)
+	if adminRole == "" && adminClaim == "" {
+		return false
+	}
+
+	// Custom top-level claim (e.g. Firebase boolean {"admin": true}, string, or role list).
+	if adminClaim != "" {
+		if val, exists := claims[adminClaim]; exists {
+			switch v := val.(type) {
+			case bool:
+				if v {
+					return true
+				}
+			case string:
+				if (adminRole != "" && v == adminRole) || (adminRole == "" && strings.EqualFold(strings.TrimSpace(v), "true")) {
+					return true
+				}
+			default:
+				if adminRole != "" && sliceContainsRole(v, adminRole) {
 					return true
 				}
 			}
 		}
 	}
-	// Flat roles / custom claim
-	claimKey := adminClaim
-	if claimKey == "" {
-		claimKey = "roles"
+
+	if adminRole == "" {
+		return false
 	}
-	if roles, ok := claims[claimKey].([]any); ok {
-		for _, r := range roles {
-			if s, ok := r.(string); ok && s == adminRole {
+
+	// Keycloak standard: realm_access.roles
+	if ra, ok := claims["realm_access"].(map[string]any); ok {
+		if sliceContainsRole(ra["roles"], adminRole) {
+			return true
+		}
+	}
+	// Keycloak client roles: resource_access.<client>.roles
+	if resAcc, ok := claims["resource_access"].(map[string]any); ok {
+		for _, clientObj := range resAcc {
+			if cm, ok := clientObj.(map[string]any); ok && sliceContainsRole(cm["roles"], adminRole) {
 				return true
 			}
 		}
+	}
+	// Top-level roles array
+	if sliceContainsRole(claims["roles"], adminRole) {
+		return true
 	}
 	return false
 }

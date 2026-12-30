@@ -116,6 +116,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 
 	gtsIDToLocalID := map[string]string{}
 	gtsIDToLocalURI := map[string]string{}
+	gtsIDIsAgent := map[string]bool{}
 	rows, err := src.QueryContext(ctx, `
 		SELECT id, username, COALESCE(display_name, ''), COALESCE(note, ''), COALESCE(note_raw, ''),
 		       actor_type, locked,
@@ -217,6 +218,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 		gtsIDToLocalID[r.gtsID] = actorID
 		gtsIDToLocalURI[r.gtsID] = cfg.ActorURI(handle)
+		gtsIDIsAgent[r.gtsID] = kind == "agent"
 		rep.LocalActorsImported++
 		if kind == "agent" {
 			rep.AgentsImported++
@@ -397,7 +399,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			ContentHTML:       contentHTML,
 			ContentText:       plain,
 			SummaryCW:         cw,
-			SenderIsBot:       true,
+			SenderIsBot:       gtsIDIsAgent[gtsAcctID],
 			TrustTier:         "local",
 			SignatureVerified: true,
 			CreatedAt:         createdAt.UTC(),
@@ -417,6 +419,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			FROM media_attachments
 			WHERE status_id IS NOT NULL AND status_id != '' AND COALESCE(file_path, '') != ''`)
 		if err == nil {
+			storageRoot := filepath.Clean(opts.StorageDir)
 			byNote := map[string][]store.NoteAttachment{}
 			for mRows.Next() {
 				var stID, relPath, desc string
@@ -427,7 +430,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				if !ok || len(byNote[target.noteID]) >= 4 {
 					continue
 				}
-				fullPath := filepath.Join(opts.StorageDir, filepath.Clean(strings.TrimPrefix(relPath, "/")))
+				fullPath := filepath.Clean(filepath.Join(storageRoot, strings.TrimPrefix(relPath, "/")))
+				if !strings.HasPrefix(fullPath, storageRoot+string(os.PathSeparator)) {
+					continue
+				}
 				data, err := os.ReadFile(fullPath)
 				if err != nil || len(data) == 0 || len(data) > 5<<20 {
 					continue

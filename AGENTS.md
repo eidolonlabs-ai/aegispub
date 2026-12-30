@@ -28,5 +28,5 @@ AegisPub is currently **pre-1.0 / beta (`0.x.y`)**. Do not rush minor or major b
 
 - **Zero hardcoded secrets or personal URLs:** Never commit `.env` files, API keys, master keys, OIDC client secrets, or personal hostnames.
 - **SSRF & Federation safety:** Outbound federation and webhook HTTP clients must block loopback/link-local/metadata IPs (unless explicitly allowlisted via `AEGIS_WEBHOOK_ALLOW_PRIVATE_CIDRS` for internal Docker/6PN webhooks).
-- **Multi-tenant isolation:** Preserve PostgreSQL RLS (`aegis.sponsor_id` / `aegis.bypass_rls`) and sponsor ownership checks across all API, console, and MCP handlers.
+- **Multi-tenant isolation:** Preserve PostgreSQL RLS (`app.sponsor_id` / `app.rls_bypass` via `Store.WithSponsorScope`) and sponsor ownership checks across all API, console, and MCP handlers.
 - **Production deployments:** Do not deploy or cut over production services (`social.eidolonlabs.ai`, Fly.io apps) without explicit user authorization.

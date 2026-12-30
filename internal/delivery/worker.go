@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,6 +57,7 @@ func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *
 			Timeout:      15 * time.Second,
 			AllowPrivate: cfg.AllowPrivateFederation,
 			RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
+			NoRedirects:  true,
 		}),
 	}
 	w.pool = &jobs.Pool[*store.DeliveryJob]{
@@ -67,7 +69,9 @@ func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *
 		Host:   func(j *store.DeliveryJob) string { return hostOf(j.TargetInbox) },
 		Handle: w.handleJob,
 		Deferred: func(ctx context.Context, j *store.DeliveryJob, until time.Time) {
-			_ = st.DeferDeliveryJob(ctx, j.ID, until)
+			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			_ = st.DeferDeliveryJob(dbCtx, j.ID, until)
 		},
 	}
 	return w
@@ -76,32 +80,46 @@ func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *
 // RunLoop processes outbound deliveries until ctx is cancelled.
 func (w *Worker) RunLoop(ctx context.Context) { w.pool.Run(ctx) }
 
+// Wake nudges the outbound delivery worker pool to claim newly enqueued jobs immediately.
+func (w *Worker) Wake() {
+	if w != nil && w.pool != nil {
+		w.pool.Wake()
+	}
+}
+
 // ProcessBatch synchronously delivers everything currently due (tests and one-shot tools).
 func (w *Worker) ProcessBatch(ctx context.Context, _ int) (int, error) { return w.pool.Drain(ctx) }
 
 func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
+	if err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		_ = w.Store.DeferDeliveryJob(dbCtx, job.ID, time.Now().UTC())
+		return
+	}
 	if err == nil {
-		_ = w.Store.CompleteDeliveryJob(ctx, job.ID)
+		_ = w.Store.CompleteDeliveryJob(dbCtx, job.ID)
 		if w.Telemetry != nil && w.Telemetry.Metrics != nil {
-			w.Telemetry.Metrics.OutboundDelivered.Add(ctx, 1)
+			w.Telemetry.Metrics.OutboundDelivered.Add(dbCtx, 1)
 		}
 		return
 	}
 	if w.Telemetry != nil && w.Telemetry.Metrics != nil {
-		w.Telemetry.Metrics.OutboundFailed.Add(ctx, 1)
+		w.Telemetry.Metrics.OutboundFailed.Add(dbCtx, 1)
 	}
 	next := job.Attempt + 1
 	if jobs.IsPermanent(err) || next >= job.MaxAttempts {
-		slog.ErrorContext(ctx, "delivery dead-lettered", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "error", err.Error())
-		_ = w.Store.FailDeliveryJob(ctx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		slog.ErrorContext(dbCtx, "delivery dead-lettered", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "error", err.Error())
+		_ = w.Store.FailDeliveryJob(dbCtx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
 		return
 	}
 	backoff := time.Duration(10*(1<<min(next, 10))) * time.Second
 	if backoff > 6*time.Hour {
 		backoff = 6 * time.Hour
 	}
-	slog.WarnContext(ctx, "delivery failed, will retry", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
-	_ = w.Store.FailDeliveryJob(ctx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
+	slog.WarnContext(dbCtx, "delivery failed, will retry", "job_id", job.ID, "inbox", job.TargetInbox, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
+	_ = w.Store.FailDeliveryJob(dbCtx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
 }
 
 func (w *Worker) privateKey(ctx context.Context, actorID string) (string, *rsa.PrivateKey, error) {

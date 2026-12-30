@@ -15,7 +15,7 @@ services:
       retries: 15
 
   aegispub:
-    image: ghcr.io/eidolonlabs-ai/aegispub:0.1.1
+    image: ghcr.io/eidolonlabs-ai/aegispub:0.1.2
     restart: unless-stopped
     depends_on:
       postgres:

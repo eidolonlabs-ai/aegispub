@@ -263,6 +263,7 @@ func (s *Server) listTools(p *auth.Principal) []toolDef {
 						"visibility":      map[string]any{"type": "string", "enum": []string{"public", "unlisted", "followers", "direct"}},
 						"content_warning": map[string]any{"type": "string"},
 						"in_reply_to":     map[string]any{"type": "string"},
+						"media_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					},
 				},
 			},
@@ -417,9 +418,6 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		}, nil
 
 	case "update_my_profile":
-		if !p.HasScope("update_profile") {
-			return nil, errors.New("missing update_profile scope")
-		}
 		if err := s.Governance.CanEditProfile(ctx, reqID, p, actor); err != nil {
 			return nil, err
 		}
@@ -448,6 +446,7 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 			Visibility:   strArg(args, "visibility"),
 			SummaryCW:    strArg(args, "content_warning"),
 			InReplyToURI: strArg(args, "in_reply_to"),
+			MediaIDs:     strSliceArg(args, "media_ids"),
 		})
 
 	case "read_my_inbox":
@@ -482,6 +481,9 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 			if ident.displayName != "" {
 				item["sender_display_name"] = ident.displayName
 			}
+			if len(n.Attachments) > 0 {
+				item["attachments"] = n.Attachments
+			}
 			framed = append(framed, item)
 		}
 		return map[string]any{"inbox": framed}, nil
@@ -500,28 +502,22 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		return map[string]any{"followers": follows}, nil
 
 	case "follow_actor":
-		if !p.HasScope("manage_follows") {
-			return nil, errors.New("missing manage_follows scope")
+		target := strArg(args, "target_handle")
+		if err := s.Governance.EvaluateFollow(ctx, reqID, p, actor, target, "actor.follow"); err != nil {
+			return nil, err
 		}
-		if actor.Kind == "agent" && !actor.Governance.AllowSelfFollow {
-			s.Governance.RecordAudit(ctx, reqID, p, "actor.follow", "actor", actor.ID, "denied", "self_follow_disabled", nil)
-			return nil, errors.New("sponsor disabled self-follow")
-		}
-		ra, err := s.AP.SendFollow(ctx, actor, strArg(args, "target_handle"))
+		ra, err := s.AP.SendFollow(ctx, actor, target)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"status": "follow_sent", "target_uri": ra.URI, "target_handle": ra.Handle}, nil
 
 	case "unfollow_actor":
-		if !p.HasScope("manage_follows") {
-			return nil, errors.New("missing manage_follows scope")
+		target := strArg(args, "target_handle")
+		if err := s.Governance.EvaluateFollow(ctx, reqID, p, actor, target, "actor.unfollow"); err != nil {
+			return nil, err
 		}
-		if actor.Kind == "agent" && !actor.Governance.AllowSelfFollow {
-			s.Governance.RecordAudit(ctx, reqID, p, "actor.unfollow", "actor", actor.ID, "denied", "self_follow_disabled", nil)
-			return nil, errors.New("sponsor disabled self-follow")
-		}
-		ra, err := s.AP.SendUnfollow(ctx, actor, strArg(args, "target_handle"))
+		ra, err := s.AP.SendUnfollow(ctx, actor, target)
 		if err != nil {
 			return nil, err
 		}
@@ -569,6 +565,22 @@ func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
 func strArg(m map[string]any, k string) string {
 	v, _ := m[k].(string)
 	return v
+}
+
+func strSliceArg(m map[string]any, k string) []string {
+	switch raw := m[k].(type) {
+	case []string:
+		return raw
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func intArg(m map[string]any, k string, fallback int) int {

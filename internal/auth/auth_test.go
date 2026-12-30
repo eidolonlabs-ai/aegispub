@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,10 +118,14 @@ func TestOIDC_OBO_ClientCreds_And_NativeToken(t *testing.T) {
 		t.Fatalf("admin auth failed: p=%+v err=%v", p, err)
 	}
 
-	// 2. Native actor token
+	// 2. Native actor token (also populates last_used_at)
 	p, err = authn.Authenticate(ctx, "Bearer "+rawTok)
 	if err != nil || p.Mode != ModeNativeToken || p.ActorID != "act-1" || !p.HasScope("post") {
 		t.Fatalf("native token auth failed: p=%+v err=%v", p, err)
+	}
+	storedTok, err := st.GetActorTokenByHash(ctx, hashTok)
+	if err != nil || storedTok.LastUsedAt == nil {
+		t.Fatalf("expected native token last_used_at to be recorded, got tok=%+v err=%v", storedTok, err)
 	}
 
 	// 3. RFC 8693 OBO JWT (human sponsor `sub` + acting agent `act.client_id`)
@@ -230,5 +235,159 @@ func TestOIDC_OBO_ClientCreds_And_NativeToken(t *testing.T) {
 	p, err = authn.Authenticate(ctx, "Bearer "+adminJWT)
 	if err != nil || !p.IsAdmin || p.Mode != ModeAdmin {
 		t.Fatalf("Keycloak admin role auth failed: p=%+v err=%v", p, err)
+	}
+}
+
+func TestOIDCHardening_Cooldown_FirebaseAdmin_AZP_And_BadKeys(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-1", ExternalRef: "human-1", DisplayName: "Human", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateActor(ctx, &store.Actor{
+		ID:               "act-1",
+		Handle:           "aria",
+		Kind:             "agent",
+		SponsorID:        "sp-1",
+		OIDCClientID:     "shared-or-agent-client",
+		DisplayName:      "Aria",
+		RSAPrivateKeyEnc: "v1:dummy",
+		RSAPublicKeyPEM:  "dummy",
+		PublicKeyURI:     "https://example.org/users/aria#main-key",
+		Status:           "active",
+		Governance:       store.DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	idpPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jwksHits atomic.Int32
+	var idpSrv *httptest.Server
+	idpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{"issuer": idpSrv.URL, "jwks_uri": idpSrv.URL + "/jwks"})
+		case "/jwks":
+			jwksHits.Add(1)
+			// Include malformed Ed25519 (short x) and off-curve EC keys alongside valid RSA key to prove no panic.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{
+					{
+						"kty": "OKP", "crv": "Ed25519", "kid": "bad-ed",
+						"x": base64.RawURLEncoding.EncodeToString([]byte("too-short")),
+					},
+					{
+						"kty": "EC", "crv": "P-256", "kid": "bad-ec",
+						"x": base64.RawURLEncoding.EncodeToString([]byte{1, 2, 3}),
+						"y": base64.RawURLEncoding.EncodeToString([]byte{4, 5, 6}),
+					},
+					{
+						"kty": "RSA", "kid": "valid-rsa",
+						"n": base64.RawURLEncoding.EncodeToString(idpPriv.PublicKey.N.Bytes()),
+						"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(idpPriv.PublicKey.E)).Bytes()),
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idpSrv.Close()
+
+	signWithKid := func(kid string, claims jwt.MapClaims) string {
+		claims["iss"] = idpSrv.URL
+		claims["aud"] = "aegispub"
+		claims["exp"] = time.Now().Add(5 * time.Minute).Unix()
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		tok.Header["kid"] = kid
+		s, err := tok.SignedString(idpPriv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	// 1. Issuer WITHOUT AdminRole/AdminClaim must NOT grant admin even if token carries "aegis-admin".
+	noAdminAuth := NewAuthenticator(st, "", []config.OIDCIssuerConfig{{
+		Name:      "no-admin-issuer",
+		IssuerURL: idpSrv.URL,
+		Audience:  "aegispub",
+	}}, idpSrv.Client())
+
+	sneakyAdminTok := signWithKid("valid-rsa", jwt.MapClaims{
+		"sub":          "stranger-sub",
+		"realm_access": map[string]any{"roles": []string{"aegis-admin"}},
+	})
+	p, err := noAdminAuth.Authenticate(ctx, "Bearer "+sneakyAdminTok)
+	if err != nil || p.IsAdmin || p.Mode != ModeOIDCHuman {
+		t.Fatalf("expected unconfigured admin_role not to grant admin, got p=%+v err=%v", p, err)
+	}
+
+	// 2. Unregistered human user logging in via browser client (azp == agent's oidc_client_id, human sub)
+	// must NOT be confused for ModeOIDCClientCreds.
+	humanBrowserTok := signWithKid("valid-rsa", jwt.MapClaims{
+		"sub": "unregistered-human-uuid",
+		"azp": "shared-or-agent-client",
+	})
+	p, err = noAdminAuth.Authenticate(ctx, "Bearer "+humanBrowserTok)
+	if err != nil || p.Mode != ModeOIDCHuman || p.ActorID != "" {
+		t.Fatalf("human browser azp token must not authenticate as agent workload, got p=%+v err=%v", p, err)
+	}
+
+	// Genuine Keycloak service-account M2M token via azp + service-account-* preferred_username DOES resolve as agent.
+	m2mAzpTok := signWithKid("valid-rsa", jwt.MapClaims{
+		"sub":                "sa-uuid-1",
+		"azp":                "shared-or-agent-client",
+		"preferred_username": "service-account-shared-or-agent-client",
+	})
+	p, err = noAdminAuth.Authenticate(ctx, "Bearer "+m2mAzpTok)
+	if err != nil || p.Mode != ModeOIDCClientCreds || p.ActorID != "act-1" {
+		t.Fatalf("expected service-account azp token to authenticate as ModeOIDCClientCreds, got p=%+v err=%v", p, err)
+	}
+
+	// 3. JWKS forced-refresh cooldown prevents IdP DoS amplification on forged random kids.
+	hitsBefore := jwksHits.Load()
+	for i := 0; i < 10; i++ {
+		forged := signWithKid("unknown-kid-"+string(rune('a'+i)), jwt.MapClaims{"sub": "attacker"})
+		if _, err := noAdminAuth.Authenticate(ctx, "Bearer "+forged); err == nil {
+			t.Fatal("expected unknown kid to fail verification")
+		}
+	}
+	if delta := jwksHits.Load() - hitsBefore; delta > 1 {
+		t.Fatalf("expected JWKS refresh cooldown to cap outbound JWKS refetches to <=1, got %d", delta)
+	}
+
+	// 4. Firebase boolean admin_claim ({"admin": true}) and Keycloak resource_access.<client>.roles.
+	fbAuth := NewAuthenticator(st, "", []config.OIDCIssuerConfig{{
+		Name:       "firebase-and-kc",
+		IssuerURL:  idpSrv.URL,
+		Audience:   "aegispub",
+		AdminClaim: "admin",
+		AdminRole:  "console-admin",
+	}}, idpSrv.Client())
+
+	fbTok := signWithKid("valid-rsa", jwt.MapClaims{"sub": "fb-uid-1", "admin": true})
+	p, err = fbAuth.Authenticate(ctx, "Bearer "+fbTok)
+	if err != nil || !p.IsAdmin || p.Mode != ModeAdmin {
+		t.Fatalf("expected Firebase boolean admin_claim to grant admin, got p=%+v err=%v", p, err)
+	}
+
+	kcClientRoleTok := signWithKid("valid-rsa", jwt.MapClaims{
+		"sub": "kc-uid-2",
+		"resource_access": map[string]any{
+			"aegispub-console": map[string]any{"roles": []string{"console-admin"}},
+		},
+	})
+	p, err = fbAuth.Authenticate(ctx, "Bearer "+kcClientRoleTok)
+	if err != nil || !p.IsAdmin || p.Mode != ModeAdmin {
+		t.Fatalf("expected Keycloak resource_access client role to grant admin, got p=%+v err=%v", p, err)
 	}
 }

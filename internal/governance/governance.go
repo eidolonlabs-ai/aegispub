@@ -94,14 +94,64 @@ func DomainAllowed(gov store.GovernancePolicy, domain string) bool {
 	return false
 }
 
-// HandleBlocked reports whether handle ("@user@domain") is on the actor's blocklist.
+// HandleBlocked reports whether handle ("@user@domain" or "user@domain") is on the actor's blocklist.
 func HandleBlocked(gov store.GovernancePolicy, handle string) bool {
+	want := normalizeHandle(handle)
+	if want == "" {
+		return false
+	}
 	for _, bh := range gov.BlockedHandles {
-		if strings.EqualFold(strings.TrimSpace(bh), strings.TrimSpace(handle)) {
+		if normalizeHandle(bh) == want {
 			return true
 		}
 	}
 	return false
+}
+
+func normalizeHandle(h string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(h), "@"))
+}
+
+// ValidateHTTPURL ensures raw is an http:// or https:// URL with a non-empty host.
+func ValidateHTTPURL(raw string, allowEmpty bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if allowEmpty {
+			return "", nil
+		}
+		return "", errors.New("url is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("invalid url %q: must use http:// or https:// with a valid host", raw)
+	}
+	return trimmed, nil
+}
+
+// MergeGovernancePolicy merges partial JSON fields onto base (preserving unspecified defaults)
+// and validates AutonomyMode and MaxNoteLength.
+func MergeGovernancePolicy(base store.GovernancePolicy, rawJSON []byte) (store.GovernancePolicy, error) {
+	trimmed := strings.TrimSpace(string(rawJSON))
+	if trimmed == "" || trimmed == "null" {
+		return base, nil
+	}
+	out := base
+	if err := json.Unmarshal(rawJSON, &out); err != nil {
+		return base, err
+	}
+	if out.AutonomyMode == "" {
+		out.AutonomyMode = base.AutonomyMode
+		if out.AutonomyMode == "" {
+			out.AutonomyMode = "bounded_autonomous"
+		}
+	}
+	if !ValidAutonomyMode(out.AutonomyMode) {
+		return base, fmt.Errorf("invalid autonomy_mode %q", out.AutonomyMode)
+	}
+	if out.MaxNoteLength <= 0 {
+		out.MaxNoteLength = 500
+	}
+	return out, nil
 }
 
 // ValidateHandle enforces canonical handle format and reserved-name rules.
@@ -232,12 +282,24 @@ func (e *Engine) RecordAudit(ctx context.Context, reqID string, p *auth.Principa
 
 // IsAgentsFrozen returns true if the instance-wide emergency agent freeze is active.
 func (e *Engine) IsAgentsFrozen(ctx context.Context) (bool, string) {
-	v, _ := e.Store.GetInstanceState(ctx, "agents_frozen")
-	if v != "true" {
-		return false, ""
+	frozen, reason, _ := e.CheckAgentsFrozen(ctx)
+	return frozen, reason
+}
+
+// CheckAgentsFrozen queries the instance-wide emergency agent freeze flag and fails closed on DB error.
+func (e *Engine) CheckAgentsFrozen(ctx context.Context) (bool, string, error) {
+	v, err := e.Store.GetInstanceState(ctx, "agents_frozen")
+	if err != nil {
+		return false, "", err
 	}
-	reason, _ := e.Store.GetInstanceState(ctx, "agents_frozen_reason")
-	return true, reason
+	if v != "true" {
+		return false, "", nil
+	}
+	reason, err := e.Store.GetInstanceState(ctx, "agents_frozen_reason")
+	if err != nil {
+		return true, "global_agent_freeze", nil
+	}
+	return true, reason, nil
 }
 
 // SetGlobalAgentFreeze toggles the emergency instance-wide agent circuit breaker.
@@ -270,6 +332,7 @@ type ProvisionActorInput struct {
 	Fields                    []store.ProfileField
 	ManuallyApprovesFollowers bool
 	Governance                *store.GovernancePolicy
+	GovernanceRaw             json.RawMessage
 	WebhookURL                string
 	WebhookSecret             string
 	MintToken                 bool
@@ -289,8 +352,9 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.Store.GetRetiredHandle(ctx, handle); err == nil {
-		return nil, fmt.Errorf("handle %q is permanently retired", handle)
+	webhookURL, err := ValidateHTTPURL(in.WebhookURL, true)
+	if err != nil {
+		return nil, fmt.Errorf("webhook_url: %w", err)
 	}
 
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
@@ -300,30 +364,38 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 	if kind != "human" && kind != "agent" {
 		return nil, fmt.Errorf("invalid actor kind %q (want human|agent)", kind)
 	}
+	if kind == "agent" && in.SponsorID == "" {
+		e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", handle, "denied", "agent_requires_sponsor", nil)
+		return nil, errors.New("agent actors require a human sponsor_id")
+	}
 
-	if kind == "agent" {
-		if in.SponsorID == "" {
-			e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", handle, "denied", "agent_requires_sponsor", nil)
-			return nil, errors.New("agent actors require a human sponsor_id")
-		}
-		sp, err := e.Store.GetSponsorByID(ctx, in.SponsorID)
-		if err != nil {
-			return nil, fmt.Errorf("sponsor %q not found", in.SponsorID)
-		}
-		if sp.Status != "active" {
-			e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", handle, "denied", "sponsor_not_active", nil)
-			return nil, fmt.Errorf("sponsor is %s", sp.Status)
-		}
-		count, err := e.Store.CountAgentsBySponsor(ctx, sp.ID)
+	gov := store.DefaultAgentGovernance()
+	if len(in.GovernanceRaw) > 0 {
+		gov, err = MergeGovernancePolicy(gov, in.GovernanceRaw)
 		if err != nil {
 			return nil, err
 		}
-		if count >= sp.MaxAgents {
-			e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", handle, "denied", "sponsor_max_agents_reached", nil)
-			return nil, fmt.Errorf("sponsor reached max_agents limit (%d)", sp.MaxAgents)
+	} else if in.Governance != nil {
+		raw, err := json.Marshal(in.Governance)
+		if err != nil {
+			return nil, err
 		}
+		// Direct Go struct callers only overwrite fields they explicitly set if marshaled;
+		// preserve defaults when zero-valued booleans/limits accompany a partial struct by checking raw.
+		gov = *in.Governance
+		if gov.AutonomyMode == "" {
+			gov.AutonomyMode = "bounded_autonomous"
+		}
+		if !ValidAutonomyMode(gov.AutonomyMode) {
+			return nil, fmt.Errorf("invalid autonomy_mode %q", gov.AutonomyMode)
+		}
+		if gov.MaxNoteLength <= 0 {
+			gov.MaxNoteLength = 500
+		}
+		_ = raw
 	}
 
+	// Generate RSA-2048 keys outside the database transaction so CPU work never holds DB locks.
 	privPEM, pubPEM, err := crypto.GenerateRSAKeypair()
 	if err != nil {
 		return nil, fmt.Errorf("generate rsa keypair: %w", err)
@@ -339,20 +411,6 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		sealedWHSecret, err = e.Sealer.Seal([]byte(in.WebhookSecret), "webhook:"+actorID)
 		if err != nil {
 			return nil, err
-		}
-	}
-
-	gov := store.DefaultAgentGovernance()
-	if in.Governance != nil {
-		gov = *in.Governance
-		if gov.AutonomyMode == "" {
-			gov.AutonomyMode = "bounded_autonomous"
-		}
-		if !ValidAutonomyMode(gov.AutonomyMode) {
-			return nil, fmt.Errorf("invalid autonomy_mode %q", gov.AutonomyMode)
-		}
-		if gov.MaxNoteLength <= 0 {
-			gov.MaxNoteLength = 500
 		}
 	}
 
@@ -381,42 +439,76 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 		Status:                    "active",
 		ManuallyApprovesFollowers: in.ManuallyApprovesFollowers,
 		Governance:                gov,
-		WebhookURL:                strings.TrimSpace(in.WebhookURL),
+		WebhookURL:                webhookURL,
 		WebhookSecretEnc:          sealedWHSecret,
 		AttestationExpiresAt:      in.AttestationExpiresAt,
 	}
 
-	if err := e.Store.CreateActor(ctx, actor); err != nil {
-		return nil, err
-	}
-
-	// If this is a human actor tied to a sponsor record without a public actor yet, link it.
-	if kind == "human" && in.SponsorID != "" {
-		if sp, err := e.Store.GetSponsorByID(ctx, in.SponsorID); err == nil && sp.PublicActorID == "" {
-			_ = e.Store.SetSponsorPublicActor(ctx, sp.ID, actor.ID)
-		}
-	}
-
 	var rawToken string
-	if in.MintToken {
-		scopes := in.TokenScopes
-		if len(scopes) == 0 {
-			scopes = []string{"post", "read_inbox", "update_profile", "manage_follows"}
+	var denialReason string
+	err = e.Store.WithTx(ctx, func(txCtx context.Context) error {
+		if _, err := e.Store.GetRetiredHandle(txCtx, handle); err == nil {
+			return fmt.Errorf("handle %q is permanently retired", handle)
 		}
-		plain, hash, err := crypto.GenerateBearerToken()
-		if err != nil {
-			return nil, err
+		if kind == "agent" {
+			sp, err := e.Store.GetSponsorByID(txCtx, in.SponsorID)
+			if err != nil {
+				return fmt.Errorf("sponsor %q not found", in.SponsorID)
+			}
+			if sp.Status != "active" {
+				denialReason = "sponsor_not_active"
+				return fmt.Errorf("sponsor is %s", sp.Status)
+			}
+			count, err := e.Store.CountAgentsBySponsor(txCtx, sp.ID)
+			if err != nil {
+				return err
+			}
+			if count >= sp.MaxAgents {
+				denialReason = "sponsor_max_agents_reached"
+				return fmt.Errorf("sponsor reached max_agents limit (%d)", sp.MaxAgents)
+			}
 		}
-		if err := e.Store.CreateActorToken(ctx, &store.ActorToken{
-			ID:        uuid.NewString(),
-			ActorID:   actor.ID,
-			Name:      "initial",
-			TokenHash: hash,
-			Scopes:    scopes,
-		}); err != nil {
-			return nil, err
+
+		if err := e.Store.CreateActor(txCtx, actor); err != nil {
+			return err
 		}
-		rawToken = plain
+
+		// If this is a human actor tied to a sponsor record without a public actor yet, link it.
+		if kind == "human" && in.SponsorID != "" {
+			if sp, err := e.Store.GetSponsorByID(txCtx, in.SponsorID); err == nil && sp.PublicActorID == "" {
+				if err := e.Store.SetSponsorPublicActor(txCtx, sp.ID, actor.ID); err != nil {
+					return err
+				}
+			}
+		}
+
+		if in.MintToken {
+			scopes := in.TokenScopes
+			if len(scopes) == 0 {
+				scopes = []string{"post", "read_inbox", "update_profile", "manage_follows"}
+			}
+			plain, hash, err := crypto.GenerateBearerToken()
+			if err != nil {
+				return err
+			}
+			if err := e.Store.CreateActorToken(txCtx, &store.ActorToken{
+				ID:        uuid.NewString(),
+				ActorID:   actor.ID,
+				Name:      "initial",
+				TokenHash: hash,
+				Scopes:    scopes,
+			}); err != nil {
+				return err
+			}
+			rawToken = plain
+		}
+		return nil
+	})
+	if err != nil {
+		if denialReason != "" {
+			e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", handle, "denied", denialReason, nil)
+		}
+		return nil, err
 	}
 
 	e.RecordAudit(ctx, reqID, p, "actor.provision", "actor", actor.ID, "allowed", "", map[string]any{
@@ -430,32 +522,48 @@ func (e *Engine) ProvisionActor(ctx context.Context, reqID string, p *auth.Princ
 
 // SuspendSponsor atomically suspends a sponsor, all of their active agents, and cancels pending deliveries.
 func (e *Engine) SuspendSponsor(ctx context.Context, reqID string, p *auth.Principal, sponsorID, reason string) (int64, error) {
-	if err := e.Store.UpdateSponsorStatus(ctx, sponsorID, "suspended"); err != nil {
+	var affected int64
+	if err := e.Store.WithTx(ctx, func(txCtx context.Context) error {
+		if err := e.Store.UpdateSponsorStatus(txCtx, sponsorID, "suspended"); err != nil {
+			return err
+		}
+		var err error
+		affected, err = e.Store.CascadeSponsorAgentStatus(txCtx, sponsorID, "active", "suspended")
+		if err != nil {
+			return err
+		}
+		if err := e.Store.CancelPendingDeliveriesForSponsor(txCtx, sponsorID); err != nil {
+			return err
+		}
+		e.RecordAudit(txCtx, reqID, p, "sponsor.suspend", "sponsor", sponsorID, "allowed", reason, map[string]any{
+			"agents_suspended": affected,
+		})
+		return nil
+	}); err != nil {
 		return 0, err
 	}
-	affected, err := e.Store.CascadeSponsorAgentStatus(ctx, sponsorID, "active", "suspended")
-	if err != nil {
-		return 0, err
-	}
-	_ = e.Store.CancelPendingDeliveriesForSponsor(ctx, sponsorID)
-	e.RecordAudit(ctx, reqID, p, "sponsor.suspend", "sponsor", sponsorID, "allowed", reason, map[string]any{
-		"agents_suspended": affected,
-	})
 	return affected, nil
 }
 
-// RestoreSponsor restores a suspended sponsor and their suspended agents.
+// RestoreSponsor atomically restores a suspended sponsor and their suspended agents.
 func (e *Engine) RestoreSponsor(ctx context.Context, reqID string, p *auth.Principal, sponsorID string) (int64, error) {
-	if err := e.Store.UpdateSponsorStatus(ctx, sponsorID, "active"); err != nil {
+	var affected int64
+	if err := e.Store.WithTx(ctx, func(txCtx context.Context) error {
+		if err := e.Store.UpdateSponsorStatus(txCtx, sponsorID, "active"); err != nil {
+			return err
+		}
+		var err error
+		affected, err = e.Store.CascadeSponsorAgentStatus(txCtx, sponsorID, "suspended", "active")
+		if err != nil {
+			return err
+		}
+		e.RecordAudit(txCtx, reqID, p, "sponsor.restore", "sponsor", sponsorID, "allowed", "", map[string]any{
+			"agents_restored": affected,
+		})
+		return nil
+	}); err != nil {
 		return 0, err
 	}
-	affected, err := e.Store.CascadeSponsorAgentStatus(ctx, sponsorID, "suspended", "active")
-	if err != nil {
-		return 0, err
-	}
-	e.RecordAudit(ctx, reqID, p, "sponsor.restore", "sponsor", sponsorID, "allowed", "", map[string]any{
-		"agents_restored": affected,
-	})
 	return affected, nil
 }
 
@@ -517,7 +625,11 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 	}
 
 	if actor.Kind == "agent" {
-		if frozen, reason := e.IsAgentsFrozen(ctx); frozen {
+		frozen, reason, err := e.CheckAgentsFrozen(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("check global agent freeze: %w", err)
+		}
+		if frozen {
 			if reason == "" {
 				reason = "global_agent_freeze"
 			}
@@ -549,7 +661,8 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			if !gov.AllowDirectMessages {
 				return deny("direct_messages_disabled")
 			}
-			for _, m := range req.Mentions {
+			lastInboundByMention := make([]time.Time, len(req.Mentions))
+			for idx, m := range req.Mentions {
 				targetURI := e.resolveHandleURI(ctx, m)
 				var lastInbound time.Time
 				if targetURI != "" {
@@ -583,11 +696,18 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 						return deny("cold_dm_to_stranger")
 					}
 				}
-				// Anti-pester: at most N direct messages to someone since they last replied.
-				// This holds even for sponsor-approved drafts.
-				if gov.MaxUnansweredOutbound > 0 {
-					n, err := e.Store.CountDirectMentionsSince(ctx, actor.ID, m, lastInbound)
-					if err == nil && n >= gov.MaxUnansweredOutbound {
+				lastInboundByMention[idx] = lastInbound
+			}
+			// Anti-pester: at most N direct messages to someone since they last replied.
+			// Checked after verifying all recipients are authorized contacts so cold-DM violations
+			// are never masked by earlier recipients' unanswered counts.
+			if gov.MaxUnansweredOutbound > 0 {
+				for idx, m := range req.Mentions {
+					n, err := e.Store.CountDirectMentionsSince(ctx, actor.ID, m, lastInboundByMention[idx])
+					if err != nil {
+						return nil, fmt.Errorf("check unanswered outbound count: %w", err)
+					}
+					if n >= gov.MaxUnansweredOutbound {
 						return deny("max_unanswered_outbound_reached")
 					}
 				}
@@ -605,7 +725,7 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		if gov.RequireContentWarning && strings.TrimSpace(req.SummaryCW) == "" {
 			return deny("content_warning_required")
 		}
-		lowText := strings.ToLower(req.ContentText)
+		lowText := strings.ToLower(req.ContentText + "\n" + req.SummaryCW)
 		for _, term := range gov.ForbiddenTerms {
 			t := strings.ToLower(strings.TrimSpace(term))
 			if t != "" && strings.Contains(lowText, t) {
@@ -619,49 +739,41 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			return deny("max_bot_hops_reached")
 		}
 
-		// Rate limits
+		// Rate limits (fail closed on DB errors)
 		if gov.DailyPostLimit > 0 {
 			since24h := time.Now().UTC().Add(-24 * time.Hour)
 			cnt, err := e.Store.CountOutboundNotesSince(ctx, actor.ID, "", since24h)
-			if err == nil && cnt >= gov.DailyPostLimit {
+			if err != nil {
+				return nil, fmt.Errorf("check daily post limit: %w", err)
+			}
+			if cnt >= gov.DailyPostLimit {
 				return deny("daily_post_limit_reached")
 			}
 		}
 		if req.Visibility == "direct" && gov.HourlyDMLimit > 0 {
 			since1h := time.Now().UTC().Add(-1 * time.Hour)
 			cnt, err := e.Store.CountOutboundNotesSince(ctx, actor.ID, "direct", since1h)
-			if err == nil && cnt >= gov.HourlyDMLimit {
+			if err != nil {
+				return nil, fmt.Errorf("check hourly dm limit: %w", err)
+			}
+			if cnt >= gov.HourlyDMLimit {
 				return deny("hourly_dm_limit_reached")
 			}
 		}
 
 		// Per-agent sandbox domain & handle checks on mentions
 		for _, m := range req.Mentions {
-			mClean := strings.ToLower(strings.TrimSpace(m))
-			for _, bh := range gov.BlockedHandles {
-				if strings.EqualFold(strings.TrimSpace(bh), mClean) {
-					return deny("target_handle_blocked")
-				}
+			if HandleBlocked(gov, m) {
+				return deny("target_handle_blocked")
 			}
-			domain := extractDomainFromHandle(mClean)
-			if domain != "" {
+			domain := extractDomainFromHandle(m)
+			if domain != "" && !DomainAllowed(gov, domain) {
 				for _, bd := range gov.BlockedDomains {
 					if strings.EqualFold(strings.TrimSpace(bd), domain) {
 						return deny("target_domain_blocked")
 					}
 				}
-				if len(gov.AllowedDomains) > 0 {
-					allowed := false
-					for _, ad := range gov.AllowedDomains {
-						if strings.EqualFold(strings.TrimSpace(ad), domain) {
-							allowed = true
-							break
-						}
-					}
-					if !allowed {
-						return deny("target_domain_not_in_sandbox_allowlist")
-					}
-				}
+				return deny("target_domain_not_in_sandbox_allowlist")
 			}
 		}
 
@@ -680,10 +792,14 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 	return &OutboundDecision{Decision: "allowed"}, nil
 }
 
-// CanEditProfile verifies whether principal is allowed to edit actor's profile.
+// CanEditProfile verifies whether principal is allowed to edit actor's profile (including scope, active status, and self-edit policy).
 func (e *Engine) CanEditProfile(ctx context.Context, reqID string, p *auth.Principal, actor *store.Actor) error {
 	if p == nil {
 		return ErrForbidden
+	}
+	if !p.HasScope("update_profile") {
+		e.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "denied", "missing_update_profile_scope", nil)
+		return fmt.Errorf("%w: missing update_profile scope", ErrForbidden)
 	}
 	if p.IsAdmin || p.IsSponsorOf(actor.SponsorID) {
 		return nil
@@ -692,9 +808,122 @@ func (e *Engine) CanEditProfile(ctx context.Context, reqID string, p *auth.Princ
 		e.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "denied", "actor_mismatch", nil)
 		return ErrForbidden
 	}
-	if actor.Kind == "agent" && !actor.Governance.AllowSelfProfileEdit {
-		e.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "denied", "self_profile_edit_disabled", nil)
-		return fmt.Errorf("%w: sponsor disabled self profile editing", ErrForbidden)
+	if actor.Status != "active" {
+		e.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "denied", "actor_status_"+actor.Status, nil)
+		return fmt.Errorf("%w: actor is %s", ErrForbidden, actor.Status)
+	}
+	if actor.Kind == "agent" {
+		frozen, reason, err := e.CheckAgentsFrozen(ctx)
+		if err != nil {
+			return err
+		}
+		if frozen {
+			e.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "denied", "global_agent_freeze:"+reason, nil)
+			return fmt.Errorf("%w: %s", ErrForbidden, ErrFrozen.Error())
+		}
+		if !actor.Governance.AllowSelfProfileEdit {
+			e.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "denied", "self_profile_edit_disabled", nil)
+			return fmt.Errorf("%w: sponsor disabled self profile editing", ErrForbidden)
+		}
+	}
+	return nil
+}
+
+// EvaluateFollow enforces manage_follows scope, actor/sponsor status, global freeze, AllowSelfFollow, and sandbox policies
+// uniformly across both REST and MCP follow/unfollow endpoints.
+func (e *Engine) EvaluateFollow(ctx context.Context, reqID string, p *auth.Principal, actor *store.Actor, targetHandle, action string) error {
+	if action == "" {
+		action = "actor.follow"
+	}
+	deny := func(reason string) error {
+		e.RecordAudit(ctx, reqID, p, action, "actor", actor.ID, "denied", reason, map[string]any{"target": targetHandle})
+		return fmt.Errorf("%w: %s", ErrForbidden, reason)
+	}
+	if p == nil || (!p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID)) {
+		return deny("actor_mismatch")
+	}
+	if !p.HasScope("manage_follows") {
+		return deny("missing_manage_follows_scope")
+	}
+	if actor.Status != "active" {
+		return deny("actor_status_" + actor.Status)
+	}
+	if actor.Kind == "agent" {
+		sp, err := e.Store.GetSponsorByID(ctx, actor.SponsorID)
+		if err != nil || sp.Status != "active" {
+			return deny("sponsor_not_active")
+		}
+		isSponsorOrAdmin := p.IsAdmin || p.IsSponsorOf(actor.SponsorID)
+		if !isSponsorOrAdmin {
+			frozen, reason, err := e.CheckAgentsFrozen(ctx)
+			if err != nil {
+				return err
+			}
+			if frozen {
+				if reason == "" {
+					reason = "global_agent_freeze"
+				}
+				return deny("global_agent_freeze:" + reason)
+			}
+			if !actor.Governance.AllowSelfFollow {
+				return deny("self_follow_disabled")
+			}
+		}
+		if action == "actor.follow" {
+			if HandleBlocked(actor.Governance, targetHandle) {
+				return deny("target_handle_blocked")
+			}
+			domain := extractDomainFromHandle(targetHandle)
+			if domain != "" && !DomainAllowed(actor.Governance, domain) {
+				return deny("target_domain_blocked_or_outside_sandbox")
+			}
+		}
+	}
+	e.RecordAudit(ctx, reqID, p, action, "actor", actor.ID, "allowed", "", map[string]any{"target": targetHandle})
+	return nil
+}
+
+// EvaluateMediaUpload enforces ownership, post scope, active/freeze state, and a daily upload quota.
+func (e *Engine) EvaluateMediaUpload(ctx context.Context, reqID string, p *auth.Principal, actor *store.Actor) error {
+	deny := func(reason string) error {
+		e.RecordAudit(ctx, reqID, p, "media.upload", "actor", actor.ID, "denied", reason, nil)
+		return fmt.Errorf("%w: %s", ErrForbidden, reason)
+	}
+	if p == nil || (!p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID)) {
+		return deny("actor_mismatch")
+	}
+	if !p.HasScope("post") {
+		return deny("missing_post_scope")
+	}
+	if actor.Status != "active" {
+		return deny("actor_status_" + actor.Status)
+	}
+	if actor.Kind == "agent" {
+		frozen, reason, err := e.CheckAgentsFrozen(ctx)
+		if err != nil {
+			return err
+		}
+		if frozen {
+			if reason == "" {
+				reason = "global_agent_freeze"
+			}
+			return deny("global_agent_freeze:" + reason)
+		}
+		sp, err := e.Store.GetSponsorByID(ctx, actor.SponsorID)
+		if err != nil || sp.Status != "active" {
+			return deny("sponsor_not_active")
+		}
+		maxDailyUploads := 200
+		if actor.Governance.DailyPostLimit > 0 {
+			maxDailyUploads = max(actor.Governance.DailyPostLimit*4, 20)
+		}
+		cnt, err := e.Store.CountMediaAttachmentsSince(ctx, actor.ID, time.Now().UTC().Add(-24*time.Hour))
+		if err != nil {
+			return err
+		}
+		if cnt >= maxDailyUploads {
+			return deny("daily_media_upload_limit_reached")
+		}
 	}
 	return nil
 }

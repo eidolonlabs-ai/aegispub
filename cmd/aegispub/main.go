@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -46,10 +48,12 @@ func main() {
 		runInitEnv(os.Args[2:])
 	case "doctor":
 		runDoctor()
+	case "healthcheck":
+		runHealthcheck()
 	case "version":
 		fmt.Println("aegispub " + config.Version)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: aegispub [serve | migrate <gotosocial|mastodon|archive> ... | init-env | doctor | version]\n")
+		fmt.Fprintf(os.Stderr, "usage: aegispub [serve | migrate <gotosocial|mastodon|archive> ... | init-env | doctor | healthcheck | version]\n")
 		os.Exit(2)
 	}
 }
@@ -93,6 +97,7 @@ func runServe() {
 	whDisp := webhooks.NewDispatcher(st, cfg, sealer, tel)
 	apSvc := activitypub.NewService(st, cfg, sealer, gov, whDisp, tel)
 	delivWorker := delivery.NewWorker(st, cfg, sealer, tel)
+	apSvc.SetDeliveryWaker(delivWorker.Wake)
 	webRenderer := web.NewRenderer(st, cfg)
 	mcpSrv := mcp.NewServer(st, cfg, authn, gov, apSvc, tel)
 
@@ -109,11 +114,19 @@ func runServe() {
 		Telemetry:  tel,
 	}
 
-	// Background queues: outbound ActivityPub delivery, inbound activity processing, webhooks.
-	go delivWorker.RunLoop(ctx)
-	go apSvc.RunInboxLoop(ctx)
-	go whDisp.RunLoop(ctx)
-	go func() {
+	// Background queues: outbound ActivityPub delivery, inbound activity processing, webhooks, and pruning.
+	var bgWG sync.WaitGroup
+	startBG := func(fn func()) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			fn()
+		}()
+	}
+	startBG(func() { delivWorker.RunLoop(ctx) })
+	startBG(func() { apSvc.RunInboxLoop(ctx) })
+	startBG(func() { whDisp.RunLoop(ctx) })
+	startBG(func() {
 		t := time.NewTicker(time.Hour)
 		defer t.Stop()
 		for {
@@ -128,7 +141,7 @@ func runServe() {
 				}
 			}
 		}
-	}()
+	})
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -158,6 +171,17 @@ func runServe() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutCancel()
 	_ = httpSrv.Shutdown(shutCtx)
+
+	bgDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-shutCtx.Done():
+		tel.Logger.Warn("background workers did not finish before shutdown timeout")
+	}
 }
 
 func runMigrate(args []string) {
@@ -350,6 +374,33 @@ func runDoctor() {
 	}
 
 	if failed {
+		os.Exit(1)
+	}
+}
+
+func runHealthcheck() {
+	addr := strings.TrimSpace(os.Getenv("AEGIS_LISTEN_ADDR"))
+	if addr == "" {
+		addr = ":8080"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		port = "8080"
+		host = "127.0.0.1"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	target := fmt.Sprintf("http://%s/healthz", net.JoinHostPort(host, port))
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck failed (%s): %v\n", target, err)
+		os.Exit(1)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck failed (%s): HTTP %d\n", target, resp.StatusCode)
 		os.Exit(1)
 	}
 }

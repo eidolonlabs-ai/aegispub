@@ -15,8 +15,8 @@ import (
 )
 
 var (
-	urlRE          = regexp.MustCompile(`https?://[^\s<>"']+`)
-	localMentionRE = regexp.MustCompile(`@([a-zA-Z0-9_]{3,24})@([a-zA-Z0-9.-]+(?::[0-9]+)?)`)
+	urlOrMentionRE = regexp.MustCompile(`https?://[^\s<>"']+|@[a-zA-Z0-9_]{3,24}@[a-zA-Z0-9.-]+(?::[0-9]+)?`)
+	localMentionRE = regexp.MustCompile(`^@([a-zA-Z0-9_]{3,24})@([a-zA-Z0-9.-]+(?::[0-9]+)?)$`)
 	hexColorRE     = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 )
 
@@ -123,29 +123,30 @@ func NewRenderer(st *store.Store, cfg *config.Config) *Renderer {
 	return &Renderer{Store: st, Cfg: cfg, tmpl: t}
 }
 
-// linkifyText HTML-escapes plain text first (preventing XSS), then turns http(s) URLs and local
-// @handle@domain mentions into clickable links.
+// linkifyText HTML-escapes plain text first (preventing XSS), then turns http(s) URLs and
+// @handle@domain mentions into clickable links in a single pass so URLs containing @user@host
+// are never double-rewritten.
 func linkifyText(raw, accountDomain, hostDomain string) template.HTML {
 	escaped := html.EscapeString(raw)
-	linked := urlRE.ReplaceAllStringFunc(escaped, func(match string) string {
-		// Trim common trailing sentence punctuation outside the URL.
-		trimmed := match
-		suffix := ""
-		for len(trimmed) > 0 {
-			last := trimmed[len(trimmed)-1]
-			if last == '.' || last == ',' || last == ';' || last == '!' || last == '?' || last == ')' || last == ']' {
-				suffix = string(last) + suffix
-				trimmed = trimmed[:len(trimmed)-1]
-			} else {
-				break
+	linked := urlOrMentionRE.ReplaceAllStringFunc(escaped, func(match string) string {
+		if strings.HasPrefix(match, "http://") || strings.HasPrefix(match, "https://") {
+			// Trim common trailing sentence punctuation outside the URL.
+			trimmed := match
+			suffix := ""
+			for len(trimmed) > 0 {
+				last := trimmed[len(trimmed)-1]
+				if last == '.' || last == ',' || last == ';' || last == '!' || last == '?' || last == ')' || last == ']' {
+					suffix = string(last) + suffix
+					trimmed = trimmed[:len(trimmed)-1]
+				} else {
+					break
+				}
 			}
+			if trimmed == "" {
+				return match
+			}
+			return fmt.Sprintf(`<a href="%s" rel="nofollow noopener noreferrer ugc" target="_blank">%s</a>%s`, trimmed, trimmed, suffix)
 		}
-		if trimmed == "" {
-			return match
-		}
-		return fmt.Sprintf(`<a href="%s" rel="nofollow noopener noreferrer ugc" target="_blank">%s</a>%s`, trimmed, trimmed, suffix)
-	})
-	linked = localMentionRE.ReplaceAllStringFunc(linked, func(match string) string {
 		parts := localMentionRE.FindStringSubmatch(match)
 		if len(parts) != 3 {
 			return match
@@ -351,6 +352,9 @@ func (r *Renderer) HandleConsole(w http.ResponseWriter, req *http.Request) {
 func (r *Renderer) render(w http.ResponseWriter, name string, data map[string]any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' https: http: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: http:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 	if err := r.tmpl.ExecuteTemplate(w, name, data); err != nil {
 		http.Error(w, "template error", http.StatusInternalServerError)
 	}
@@ -402,7 +406,7 @@ const baseHTML = `{{define "head"}}<!doctype html>
   .note:last-child { padding-bottom:2px; }
   .note-body { margin:0; overflow-wrap:anywhere; word-break:break-word; white-space:pre-line; font-size:15px; }
   .media-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin:10px 0; }
-  .media-grid a { display:block; border-radius:10px; overflow:hidden; border:1px solid var(--border); background:var(--surface-2); }
+  .media-grid a { display:block; border-radius:10px; overflow:hidden; border:1px solid var(--border); background:var(--badge-bg); }
   .media-grid img { display:block; width:100%; max-height:420px; object-fit:cover; }
   .dir-row { display:flex; gap:12px; align-items:flex-start; }
   .dir-info { min-width:0; flex:1; }
@@ -1016,8 +1020,9 @@ async function loadFollowing(handle) {
   try {
     const res = await api('/api/v1/actors/' + encodeURIComponent(handle) + '/following');
     $('following-list').innerHTML = (res.following || []).map(f => {
-      const label = f.remote_handle ? '@' + f.remote_handle : f.remote_actor_uri;
-      const target = f.remote_handle || f.remote_actor_uri;
+      const cleanHandle = (f.remote_handle || '').replace(/^@+/, '');
+      const label = cleanHandle ? '@' + cleanHandle : f.remote_actor_uri;
+      const target = cleanHandle ? '@' + cleanHandle : f.remote_actor_uri;
       return '<div class="note row" style="justify-content:space-between; padding:8px 0;"><div style="min-width:0; overflow-wrap:anywhere;"><strong>' + esc(label) + '</strong>' +
         (f.remote_display_name ? ' <span class="muted">(' + esc(f.remote_display_name) + ')</span>' : '') +
         ' <span class="badge' + (f.state !== 'accepted' ? ' paused' : '') + '">' + esc(f.state) + '</span></div>' +

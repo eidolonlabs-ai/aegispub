@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -44,6 +45,7 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 		AllowPrivate:       cfg.AllowPrivateFederation,
 		AllowedPrivateCIDR: cfg.WebhookAllowPrivateCIDRs,
 		RequireHTTPS:       false,
+		NoRedirects:        true,
 	})
 	d := &Dispatcher{
 		Store:     st,
@@ -66,7 +68,9 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 		},
 		Handle: d.handleJob,
 		Deferred: func(ctx context.Context, w *store.WebhookDelivery, until time.Time) {
-			_ = st.DeferWebhookDelivery(ctx, w.ID, until)
+			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			_ = st.DeferWebhookDelivery(dbCtx, w.ID, until)
 		},
 	}
 	return d
@@ -122,7 +126,7 @@ func (d *Dispatcher) Emit(ctx context.Context, actor *store.Actor, sponsor *stor
 		return err
 	}
 
-	return d.Store.EnqueueWebhookDelivery(ctx, &store.WebhookDelivery{
+	if err := d.Store.EnqueueWebhookDelivery(ctx, &store.WebhookDelivery{
 		ID:            uuid.NewString(),
 		ActorID:       actorID,
 		SponsorID:     sponsorID,
@@ -132,7 +136,18 @@ func (d *Dispatcher) Emit(ctx context.Context, actor *store.Actor, sponsor *stor
 		PayloadJSON:   string(bodyBytes),
 		MaxAttempts:   6,
 		NextAttemptAt: time.Now().UTC(),
-	})
+	}); err != nil {
+		return err
+	}
+	d.Wake()
+	return nil
+}
+
+// Wake nudges the background webhook worker pool to claim newly enqueued deliveries immediately.
+func (d *Dispatcher) Wake() {
+	if d != nil && d.pool != nil {
+		d.pool.Wake()
+	}
 }
 
 // RunLoop processes webhook deliveries until ctx is cancelled.
@@ -142,22 +157,29 @@ func (d *Dispatcher) RunLoop(ctx context.Context) { d.pool.Run(ctx) }
 func (d *Dispatcher) ProcessBatch(ctx context.Context, _ int) (int, error) { return d.pool.Drain(ctx) }
 
 func (d *Dispatcher) done(ctx context.Context, job *store.WebhookDelivery, err error) {
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
+	if err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		_ = d.Store.DeferWebhookDelivery(dbCtx, job.ID, time.Now().UTC())
+		return
+	}
 	if d.Telemetry != nil && d.Telemetry.Metrics != nil {
-		d.Telemetry.Metrics.WebhookDispatches.Add(ctx, 1)
+		d.Telemetry.Metrics.WebhookDispatches.Add(dbCtx, 1)
 	}
 	if err == nil {
-		_ = d.Store.CompleteWebhookDelivery(ctx, job.ID)
+		_ = d.Store.CompleteWebhookDelivery(dbCtx, job.ID)
 		return
 	}
 	next := job.Attempt + 1
 	if jobs.IsPermanent(err) || next >= job.MaxAttempts {
-		slog.ErrorContext(ctx, "webhook dead-lettered", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "error", err.Error())
-		_ = d.Store.FailWebhookDelivery(ctx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
+		slog.ErrorContext(dbCtx, "webhook dead-lettered", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "error", err.Error())
+		_ = d.Store.FailWebhookDelivery(dbCtx, job.ID, next, time.Now().UTC(), "dead_letter", err.Error())
 		return
 	}
 	backoff := time.Duration(10*(1<<min(next, 6))) * time.Second
-	slog.WarnContext(ctx, "webhook failed, will retry", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
-	_ = d.Store.FailWebhookDelivery(ctx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
+	slog.WarnContext(dbCtx, "webhook failed, will retry", "delivery_id", job.ID, "event", job.EventType, "attempt", next, "retry_in", backoff.String(), "error", err.Error())
+	_ = d.Store.FailWebhookDelivery(dbCtx, job.ID, next, time.Now().UTC().Add(backoff), "pending", err.Error())
 }
 
 func (d *Dispatcher) tracer() trace.Tracer {
@@ -186,14 +208,30 @@ func (d *Dispatcher) handleJob(ctx context.Context, job *store.WebhookDelivery) 
 }
 
 func (d *Dispatcher) deliverOne(ctx context.Context, job *store.WebhookDelivery) error {
-	secret := d.Cfg.WebhookSecret
-	if job.SecretEnc != "" && d.Sealer != nil {
-		aad := "webhook:" + job.ActorID
-		if plain, err := d.Sealer.Open(job.SecretEnc, aad); err == nil {
-			secret = string(plain)
-		} else if plain, err := d.Sealer.Open(job.SecretEnc, "webhook:sponsor:"+job.SponsorID); err == nil {
-			secret = string(plain)
+	secret := ""
+	if job.SecretEnc != "" {
+		if d.Sealer == nil {
+			return jobs.Permanent(errors.New("webhook secret is sealed but sealer is nil"))
 		}
+		opened := false
+		if job.ActorID != "" {
+			if plain, err := d.Sealer.Open(job.SecretEnc, "webhook:"+job.ActorID); err == nil {
+				secret = string(plain)
+				opened = true
+			}
+		}
+		if !opened && job.SponsorID != "" {
+			if plain, err := d.Sealer.Open(job.SecretEnc, "webhook:sponsor:"+job.SponsorID); err == nil {
+				secret = string(plain)
+				opened = true
+			}
+		}
+		if !opened {
+			return jobs.Permanent(errors.New("failed to unseal webhook secret"))
+		}
+	} else if d.Cfg.WebhookURL != "" && job.TargetURL == d.Cfg.WebhookURL {
+		// Only sign with the instance-wide secret when delivering to the instance-wide webhook URL.
+		secret = d.Cfg.WebhookSecret
 	}
 
 	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)

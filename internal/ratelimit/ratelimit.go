@@ -46,6 +46,9 @@ func NewPerHour(perHour, burst int) *Keyed {
 	return &Keyed{limit: rate.Limit(float64(perHour) / 3600.0), burst: burst, entries: map[string]*entry{}, lastSweep: time.Now()}
 }
 
+// maxKeyedEntries bounds in-memory rate-limiter state under distributed IP/host floods.
+const maxKeyedEntries = 20000
+
 // Allow reports whether an event for key may happen now. A nil *Keyed allows everything.
 func (k *Keyed) Allow(key string) bool {
 	if k == nil {
@@ -54,16 +57,35 @@ func (k *Keyed) Allow(key string) bool {
 	now := time.Now()
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if now.Sub(k.lastSweep) > time.Minute {
-		for key, e := range k.entries {
+	if now.Sub(k.lastSweep) > time.Minute || len(k.entries) >= maxKeyedEntries {
+		for existingKey, e := range k.entries {
 			if now.Sub(e.seen) > 10*time.Minute {
-				delete(k.entries, key)
+				delete(k.entries, existingKey)
 			}
 		}
 		k.lastSweep = now
 	}
 	e, ok := k.entries[key]
 	if !ok {
+		if len(k.entries) >= maxKeyedEntries {
+			// Evict oldest-seen entry among a small probe sample to stay strictly memory-bounded.
+			var oldestKey string
+			var oldestTime time.Time
+			probed := 0
+			for existingKey, existing := range k.entries {
+				if probed == 0 || existing.seen.Before(oldestTime) {
+					oldestKey = existingKey
+					oldestTime = existing.seen
+				}
+				probed++
+				if probed >= 16 {
+					break
+				}
+			}
+			if oldestKey != "" {
+				delete(k.entries, oldestKey)
+			}
+		}
 		e = &entry{lim: rate.NewLimiter(k.limit, k.burst)}
 		k.entries[key] = e
 	}
