@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
@@ -76,6 +78,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var req rpcRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		slog.WarnContext(ctx, "mcp invalid json",
+			"user_agent", r.UserAgent(),
+			"content_type", r.Header.Get("Content-Type"),
+			"error", err.Error(),
+		)
 		writeRPC(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid json"}})
 		return
 	}
@@ -111,11 +118,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "initialize":
+		const serverProtocolVersion = "2025-03-26"
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil {
+			if initParams.ProtocolVersion != "" && initParams.ProtocolVersion != serverProtocolVersion {
+				slog.WarnContext(ctx, "mcp protocol version mismatch",
+					"client_protocol_version", initParams.ProtocolVersion,
+					"server_protocol_version", serverProtocolVersion,
+					"client_name", initParams.ClientInfo.Name,
+					"client_version", initParams.ClientInfo.Version,
+					"user_agent", r.UserAgent(),
+				)
+			}
+		}
 		writeRPC(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": "2025-03-26",
+				"protocolVersion": serverProtocolVersion,
 				"capabilities": map[string]any{
 					"tools": map[string]any{"listChanged": false},
 				},
@@ -141,21 +167,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
+			slog.WarnContext(ctx, "mcp invalid tool call params",
+				"user_agent", r.UserAgent(),
+				"error", err.Error(),
+			)
 			writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid tool call params"}})
 			return
-		}
-		if s.Telemetry != nil && s.Telemetry.Metrics != nil {
-			s.Telemetry.Metrics.MCPToolCalls.Add(ctx, 1)
 		}
 		span := trace.SpanFromContext(ctx)
 		if span != nil && span.IsRecording() {
 			span.SetAttributes(attribute.String("mcp.tool.name", params.Name))
 		}
 		res, callErr := s.callTool(ctx, r.Header.Get("X-Request-Id"), principal, params.Name, params.Arguments)
+		if s.Telemetry != nil && s.Telemetry.Metrics != nil {
+			s.Telemetry.Metrics.MCPToolCalls.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("tool", params.Name),
+				attribute.Bool("is_error", callErr != nil),
+			))
+		}
 		if callErr != nil {
 			if span != nil && span.IsRecording() {
 				span.SetAttributes(attribute.Bool("mcp.is_error", true))
 			}
+			authMode := auth.ModeAnonymous
+			if principal != nil {
+				authMode = principal.Mode
+			}
+			slog.WarnContext(ctx, "mcp tool call error",
+				"tool", params.Name,
+				"auth_mode", authMode,
+				"user_agent", r.UserAgent(),
+				"error", callErr.Error(),
+			)
 			writeRPC(w, http.StatusOK, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -175,6 +218,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	default:
+		slog.WarnContext(ctx, "mcp unknown method",
+			"method", req.Method,
+			"user_agent", r.UserAgent(),
+		)
 		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found"}})
 	}
 }

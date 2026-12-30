@@ -32,11 +32,14 @@ type Telemetry struct {
 // Metrics holds core AegisPub OTel counters.
 type Metrics struct {
 	InboundActivities metric.Int64Counter
+	InboundRejected   metric.Int64Counter
+	InboundIgnored    metric.Int64Counter
 	OutboundDelivered metric.Int64Counter
 	OutboundFailed    metric.Int64Counter
 	GovernanceDenials metric.Int64Counter
 	MCPToolCalls      metric.Int64Counter
 	WebhookDispatches metric.Int64Counter
+	AuthFailed        metric.Int64Counter
 }
 
 type traceContextHandler struct {
@@ -152,17 +155,23 @@ func Init(ctx context.Context, serviceName, logFormat, logLevel, otlpEndpoint st
 
 func newMetrics(m metric.Meter) *Metrics {
 	inAct, _ := m.Int64Counter("aegispub.federation.inbound_activities")
+	inRej, _ := m.Int64Counter("aegispub.federation.inbound_rejected")
+	inIgn, _ := m.Int64Counter("aegispub.federation.inbound_ignored")
 	outDel, _ := m.Int64Counter("aegispub.federation.outbound_delivered")
 	outFail, _ := m.Int64Counter("aegispub.federation.outbound_failed")
 	govDeny, _ := m.Int64Counter("aegispub.governance.denials")
 	mcpCalls, _ := m.Int64Counter("aegispub.mcp.tool_calls")
 	whDisp, _ := m.Int64Counter("aegispub.webhooks.dispatches")
+	authFail, _ := m.Int64Counter("aegispub.auth.failed")
 	return &Metrics{
 		InboundActivities: inAct,
+		InboundRejected:   inRej,
+		InboundIgnored:    inIgn,
 		OutboundDelivered: outDel,
 		OutboundFailed:    outFail,
 		GovernanceDenials: govDeny,
 		MCPToolCalls:      mcpCalls,
 		WebhookDispatches: whDisp,
+		AuthFailed:        authFail,
 	}
 }

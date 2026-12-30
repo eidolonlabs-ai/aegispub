@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
@@ -106,7 +107,9 @@ func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
 		return
 	}
 	if w.Telemetry != nil && w.Telemetry.Metrics != nil {
-		w.Telemetry.Metrics.OutboundFailed.Add(dbCtx, 1)
+		w.Telemetry.Metrics.OutboundFailed.Add(dbCtx, 1, metric.WithAttributes(
+			attribute.Bool("permanent", jobs.IsPermanent(err)),
+		))
 	}
 	next := job.Attempt + 1
 	if jobs.IsPermanent(err) || next >= job.MaxAttempts {

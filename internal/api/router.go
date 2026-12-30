@@ -52,6 +52,9 @@ type Server struct {
 
 // Handler returns the instrumented root http.Handler.
 func (s *Server) Handler() http.Handler {
+	if s.Auth != nil && s.Auth.Telemetry == nil {
+		s.Auth.Telemetry = s.Telemetry
+	}
 	if s.reportLimiter == nil {
 		s.reportLimiter = ratelimit.NewPerHour(5, 5)
 	}
@@ -303,7 +306,7 @@ func (s *Server) withAccessLog(next http.Handler) http.Handler {
 		case rec.status == http.StatusUnauthorized || rec.status == http.StatusForbidden || rec.status == http.StatusTooManyRequests:
 			level = slog.LevelWarn
 		}
-		slog.Log(r.Context(), level, "http request",
+		args := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
@@ -311,7 +314,15 @@ func (s *Server) withAccessLog(next http.Handler) http.Handler {
 			"duration_ms", time.Since(start).Milliseconds(),
 			"client_ip", s.clientIP(r),
 			"request_id", r.Header.Get("X-Request-Id"),
-		)
+		}
+		if rec.status >= 400 {
+			args = append(args,
+				"user_agent", r.UserAgent(),
+				"accept", r.Header.Get("Accept"),
+				"content_type", r.Header.Get("Content-Type"),
+			)
+		}
+		slog.Log(r.Context(), level, "http request", args...)
 	})
 }
 

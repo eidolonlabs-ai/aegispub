@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"strings"
@@ -18,11 +19,14 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/httpclient"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 )
 
 // AuthMode identifies how the request was authenticated.
@@ -117,6 +121,7 @@ type Authenticator struct {
 	store       *store.Store
 	httpClient  *http.Client
 	issuers     map[string]*oidcIssuerState
+	Telemetry   *telemetry.Telemetry
 }
 
 type oidcIssuerState struct {
@@ -178,6 +183,20 @@ func (a *Authenticator) AuthenticateRequest(ctx context.Context, authHeader stri
 	return a.Authenticate(ctx, authHeader)
 }
 
+func (a *Authenticator) logAuthFailure(ctx context.Context, authKind, reason string, err error) {
+	if a.Telemetry != nil && a.Telemetry.Metrics != nil {
+		a.Telemetry.Metrics.AuthFailed.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("auth_kind", authKind),
+			attribute.String("reason", reason),
+		))
+	}
+	slog.WarnContext(ctx, "auth failed",
+		"auth_kind", authKind,
+		"reason", reason,
+		"error", err.Error(),
+	)
+}
+
 // Authenticate inspects the Authorization header and resolves a Principal.
 // Missing Authorization returns ModeAnonymous with nil error.
 func (a *Authenticator) Authenticate(ctx context.Context, authHeader string) (*Principal, error) {
@@ -186,11 +205,15 @@ func (a *Authenticator) Authenticate(ctx context.Context, authHeader string) (*P
 		return &Principal{Mode: ModeAnonymous, Scopes: map[string]bool{}}, nil
 	}
 	if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-		return nil, errors.New("unsupported authorization scheme")
+		err := errors.New("unsupported authorization scheme")
+		a.logAuthFailure(ctx, "unknown", "unsupported_scheme", err)
+		return nil, err
 	}
 	token := strings.TrimSpace(authHeader[7:])
 	if token == "" {
-		return nil, errors.New("empty bearer token")
+		err := errors.New("empty bearer token")
+		a.logAuthFailure(ctx, "bearer", "empty_token", err)
+		return nil, err
 	}
 
 	// 1. Static Admin API Key
@@ -205,15 +228,25 @@ func (a *Authenticator) Authenticate(ctx context.Context, authHeader string) (*P
 
 	// 2. Native scoped actor bearer token ("aegis_<hex>")
 	if strings.HasPrefix(token, "aegis_") {
-		return a.authenticateNativeToken(ctx, token)
+		p, err := a.authenticateNativeToken(ctx, token)
+		if err != nil {
+			a.logAuthFailure(ctx, "native", "native_token_failed", err)
+		}
+		return p, err
 	}
 
 	// 3. Multi-issuer OIDC JWT (Keycloak, Firebase, Authentik, Auth0, RFC 8693 OBO, client_credentials)
 	if strings.Count(token, ".") == 2 && len(a.issuers) > 0 {
-		return a.authenticateOIDC(ctx, token)
+		p, err := a.authenticateOIDC(ctx, token)
+		if err != nil {
+			a.logAuthFailure(ctx, "oidc", "oidc_verify_failed", err)
+		}
+		return p, err
 	}
 
-	return nil, errors.New("invalid or unrecognized bearer token")
+	err := errors.New("invalid or unrecognized bearer token")
+	a.logAuthFailure(ctx, "bearer", "unrecognized_token", err)
+	return nil, err
 }
 
 func (a *Authenticator) authenticateNativeToken(ctx context.Context, raw string) (*Principal, error) {

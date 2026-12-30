@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/auth"
@@ -897,18 +898,62 @@ func (s *Service) QueueMoveActor(ctx context.Context, actor *store.Actor, target
 	return nil
 }
 
+func normalizeActivityType(t string) string {
+	switch t {
+	case "Follow", "Undo", "Accept", "Reject", "Create", "Update", "Delete", "Flag",
+		"Announce", "Like", "Dislike", "Move", "Add", "Remove", "Block", "EmojiReact":
+		return t
+	case "":
+		return "empty"
+	default:
+		return "other"
+	}
+}
+
+func (s *Service) rejectInbox(ctx context.Context, w http.ResponseWriter, r *http.Request, status int, reason, clientMsg string, extra ...any) {
+	hasSigInput := strings.TrimSpace(r.Header.Get("Signature-Input")) != ""
+	if s.Telemetry != nil && s.Telemetry.Metrics != nil {
+		s.Telemetry.Metrics.InboundRejected.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("reason", reason),
+			attribute.Bool("has_rfc9421", hasSigInput),
+		))
+	}
+	if span := trace.SpanFromContext(ctx); span != nil && span.IsRecording() {
+		span.SetAttributes(
+			attribute.String("aegis.inbox_reject_reason", reason),
+			attribute.Bool("aegis.has_rfc9421", hasSigInput),
+		)
+	}
+	logArgs := make([]any, 0, 12+len(extra))
+	logArgs = append(logArgs,
+		"reason", reason,
+		"status", status,
+		"path", r.URL.Path,
+		"user_agent", r.UserAgent(),
+		"content_type", r.Header.Get("Content-Type"),
+		"has_sig_input", hasSigInput,
+	)
+	logArgs = append(logArgs, extra...)
+	slog.WarnContext(ctx, "inbox rejected", logArgs...)
+	http.Error(w, clientMsg, status)
+}
+
 // HandleInbox verifies an inbound ActivityPub POST and dispatches Follow/Undo/Accept/Create/Delete/Flag.
 func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHandle string) {
 	ctx := r.Context()
 	body, err := httpclient.ReadBounded(r.Body, 1<<20)
 	if err != nil {
-		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		s.rejectInbox(ctx, w, r, http.StatusRequestEntityTooLarge, "body_too_large", "request body too large", "error", err.Error())
 		return
 	}
 
 	parsedSig, err := crypto.ParseCavageSignature(r.Header.Get("Signature"))
 	if err != nil {
-		http.Error(w, "missing or malformed HTTP Signature: "+err.Error(), http.StatusUnauthorized)
+		reason := "signature_parse"
+		if strings.TrimSpace(r.Header.Get("Signature")) == "" {
+			reason = "signature_missing"
+		}
+		s.rejectInbox(ctx, w, r, http.StatusUnauthorized, reason, "missing or malformed HTTP Signature: "+err.Error(), "error", err.Error())
 		return
 	}
 
@@ -919,19 +964,19 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	}
 	if keyHost != "" {
 		if dp, err := s.Store.GetDomainPolicy(ctx, keyHost); err == nil && dp.Action == "block" {
-			http.Error(w, "domain defederated", http.StatusForbidden)
+			s.rejectInbox(ctx, w, r, http.StatusForbidden, "domain_blocked", "domain defederated", "remote_host", keyHost, "key_id", parsedSig.KeyID)
 			return
 		}
 	}
 	if !s.inboxLimiter.Allow(keyHost) {
 		w.Header().Set("Retry-After", "60")
-		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		s.rejectInbox(ctx, w, r, http.StatusTooManyRequests, "rate_limited", "rate limited", "remote_host", keyHost, "key_id", parsedSig.KeyID)
 		return
 	}
 
 	var activity map[string]any
 	if err := json.Unmarshal(body, &activity); err != nil {
-		http.Error(w, "invalid activity json", http.StatusBadRequest)
+		s.rejectInbox(ctx, w, r, http.StatusBadRequest, "invalid_json", "invalid activity json", "remote_host", keyHost, "key_id", parsedSig.KeyID, "error", err.Error())
 		return
 	}
 	actID, _ := activity["id"].(string)
@@ -964,7 +1009,7 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 				w.WriteHeader(http.StatusAccepted)
 				return
 			}
-			http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+			s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "key_fetch_cached_failure", "unable to fetch remote actor key", "remote_host", keyHost, "key_id", parsedSig.KeyID, "activity_type", actType)
 			return
 		}
 	}
@@ -982,17 +1027,17 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		http.Error(w, "unable to fetch remote actor key", http.StatusUnauthorized)
+		s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "key_fetch_failed", "unable to fetch remote actor key", "remote_host", keyHost, "key_id", parsedSig.KeyID, "activity_type", actType, "error", err.Error())
 		return
 	}
 	// Per-remote-actor blocklist and rate limit (stops individual trolls on large instances).
 	if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remoteActor.URI, remoteActor.Handle); blocked {
-		http.Error(w, "actor blocked", http.StatusForbidden)
+		s.rejectInbox(ctx, w, r, http.StatusForbidden, "actor_blocked", "actor blocked", "remote_host", keyHost, "remote", remoteActor.URI, "activity_type", actType)
 		return
 	}
 	if !s.senderLimiter.Allow(remoteActor.URI) {
 		w.Header().Set("Retry-After", "60")
-		http.Error(w, "sender rate limited", http.StatusTooManyRequests)
+		s.rejectInbox(ctx, w, r, http.StatusTooManyRequests, "sender_rate_limited", "sender rate limited", "remote_host", keyHost, "remote", remoteActor.URI, "activity_type", actType)
 		return
 	}
 	pubKey, err := crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)
@@ -1000,22 +1045,22 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		// Retry once with forced refresh in case remote actor rotated keys.
 		remoteActor, err = s.resolveKeyOwner(ctx, parsedSig.KeyID, true)
 		if err != nil {
-			http.Error(w, "signature verification failed", http.StatusUnauthorized)
+			s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "key_refresh_failed", "signature verification failed", "remote_host", keyHost, "key_id", parsedSig.KeyID, "activity_type", actType, "error", err.Error())
 			return
 		}
 		pubKey, err = crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)
 		if err != nil {
-			http.Error(w, "invalid remote public key", http.StatusUnauthorized)
+			s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "invalid_public_key", "invalid remote public key", "remote_host", keyHost, "key_id", parsedSig.KeyID, "activity_type", actType, "error", err.Error())
 			return
 		}
 		if err := crypto.VerifyRequestSignature(r, body, parsedSig, pubKey, time.Now().UTC()); err != nil {
-			http.Error(w, "signature verification failed: "+err.Error(), http.StatusUnauthorized)
+			s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "signature_verify_failed", "signature verification failed: "+err.Error(), "remote_host", keyHost, "key_id", parsedSig.KeyID, "activity_type", actType, "error", err.Error())
 			return
 		}
 	}
 
 	if actActor != "" && actActor != remoteActor.URI {
-		http.Error(w, "activity actor does not match signing key owner", http.StatusForbidden)
+		s.rejectInbox(ctx, w, r, http.StatusForbidden, "actor_key_mismatch", "activity actor does not match signing key owner", "remote_host", keyHost, "remote", remoteActor.URI, "activity_actor", actActor, "activity_type", actType)
 		return
 	}
 
@@ -1040,10 +1085,24 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	}
 	if item != nil {
 		s.inboxPool.Wake()
+	} else {
+		if s.Telemetry != nil && s.Telemetry.Metrics != nil {
+			s.Telemetry.Metrics.InboundIgnored.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("activity_type", normalizeActivityType(actType)),
+			))
+		}
+		slog.DebugContext(ctx, "inbox activity type ignored",
+			"activity_type", actType,
+			"activity_id", actID,
+			"remote", remoteActor.URI,
+			"user_agent", r.UserAgent(),
+		)
 	}
 
 	if s.Telemetry != nil && s.Telemetry.Metrics != nil {
-		s.Telemetry.Metrics.InboundActivities.Add(ctx, 1)
+		s.Telemetry.Metrics.InboundActivities.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("activity_type", normalizeActivityType(actType)),
+		))
 	}
 
 	w.WriteHeader(http.StatusAccepted)
@@ -1800,14 +1859,31 @@ func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusGone {
+			slog.WarnContext(ctx, "remote activitypub fetch failed",
+				"uri", uri,
+				"status", resp.StatusCode,
+				"content_type", resp.Header.Get("Content-Type"),
+			)
+		}
 		return nil, "", &httpStatusError{URL: uri, StatusCode: resp.StatusCode}
 	}
 	body, err := httpclient.ReadBounded(resp.Body, 512<<10)
 	if err != nil {
+		slog.WarnContext(ctx, "remote activitypub fetch body read failed",
+			"uri", uri,
+			"content_type", resp.Header.Get("Content-Type"),
+			"error", err.Error(),
+		)
 		return nil, "", err
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
+		slog.WarnContext(ctx, "remote activitypub fetch invalid json",
+			"uri", uri,
+			"content_type", resp.Header.Get("Content-Type"),
+			"error", err.Error(),
+		)
 		return nil, "", err
 	}
 	return doc, resp.Request.URL.String(), nil
