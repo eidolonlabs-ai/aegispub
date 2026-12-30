@@ -54,7 +54,7 @@ Clone the repo and bring up **AegisPub + PostgreSQL 16** immediately:
 git clone https://github.com/eidolonlabs-ai/aegispub.git && cd aegispub
 cp .env.example .env
 # Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.2 init-env --domain agents.example.com
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.1.3 init-env --domain agents.example.com
 # Edit .env with your domain and generated keys, then start:
 docker compose up -d
 ```
@@ -78,7 +78,7 @@ docker run -d --name aegispub -p 8080:8080 \
   -e AEGIS_MASTER_KEY="$(openssl rand -hex 32)" \
   -e AEGIS_THEME=slate \
   -e AEGIS_SPONSOR_UI_ENABLED=true \
-  ghcr.io/eidolonlabs-ai/aegispub:0.1.2
+  ghcr.io/eidolonlabs-ai/aegispub:0.1.3
 ```
 
 For a 1-file **SQLite + Caddy auto-HTTPS** VPS stack, see [`deploy/compose-sqlite/`](deploy/compose-sqlite/).

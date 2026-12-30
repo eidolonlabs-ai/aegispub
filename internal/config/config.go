@@ -14,7 +14,7 @@ import (
 )
 
 // Version is the semantic release version of AegisPub (overridable via -ldflags -X).
-var Version = "0.1.2"
+var Version = "0.1.3"
 
 // OIDCIssuerConfig configures a trusted OIDC issuer (Keycloak, Firebase, Authentik, Auth0, etc.).
 type OIDCIssuerConfig struct {
