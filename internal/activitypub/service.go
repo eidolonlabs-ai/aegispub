@@ -1997,6 +1997,13 @@ func (s *Service) RepairInboundNotes(ctx context.Context) (int, error) {
 			remoteCache[n.ActorURI] = ra
 		}
 		mentions := s.extractInboundMentions(ctx, obj, ra, plain)
+		if n.RawActivityJSON == "" && len(n.Mentions) > 0 {
+			if merged, err := normalizeMentions(n.Mentions, mentions); err == nil {
+				mentions = merged
+			} else {
+				mentions = n.Mentions
+			}
+		}
 		if plain != n.ContentText || !equalStringSlices(mentions, n.Mentions) {
 			if err := s.Store.UpdateInboundNoteParsed(ctx, n.ID, plain, mentions); err != nil {
 				return updated, err

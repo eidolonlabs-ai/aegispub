@@ -1119,15 +1119,17 @@ func (s *Store) UpsertFollow(ctx context.Context, f *Follow) error {
 	if f.CreatedAt.IsZero() {
 		f.CreatedAt = now
 	}
-	f.UpdatedAt = now
+	if f.UpdatedAt.IsZero() {
+		f.UpdatedAt = f.CreatedAt
+	}
 	q := s.rebind(`INSERT INTO follows (id, local_actor_id, remote_actor_uri, direction, activity_uri, state, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(local_actor_id, remote_actor_uri, direction) DO UPDATE SET
 			activity_uri = excluded.activity_uri,
 			state = excluded.state,
-			updated_at = excluded.updated_at`)
+			updated_at = ?`)
 	_, err := s.q(ctx).ExecContext(ctx, q,
-		f.ID, f.LocalActorID, f.RemoteActorURI, f.Direction, f.ActivityURI, f.State, f.CreatedAt, f.UpdatedAt,
+		f.ID, f.LocalActorID, f.RemoteActorURI, f.Direction, f.ActivityURI, f.State, f.CreatedAt, f.UpdatedAt, now,
 	)
 	return err
 }

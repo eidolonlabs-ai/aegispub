@@ -30,10 +30,12 @@ import (
 
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/microcosm-cc/bluemonday"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/governance"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 )
 
@@ -53,6 +55,7 @@ type Report struct {
 	HumansImported       int      `json:"humans_imported"`
 	AvatarsImported      int      `json:"avatars_imported"`
 	NotesImported        int      `json:"notes_imported"`
+	InboundNotesImported int      `json:"inbound_notes_imported"`
 	AttachmentsImported  int      `json:"attachments_imported"`
 	RetiredImported      int      `json:"retired_handles_imported"`
 	RemoteActorsImported int      `json:"remote_actors_imported"`
@@ -269,15 +272,25 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	}
 	rRows.Close()
 
-	fRows, err := src.QueryContext(ctx, `SELECT account_id, target_account_id, uri FROM follows`)
+	inboundFollows := map[string]bool{}
+	outboundFollows := map[string]bool{}
+	fRows, err := src.QueryContext(ctx, `SELECT account_id, target_account_id, uri, created_at, updated_at FROM follows`)
 	if err != nil {
 		return nil, fmt.Errorf("query gotosocial follows: %w", err)
 	}
 	defer fRows.Close()
 	for fRows.Next() {
 		var srcAcct, tgtAcct, uri string
-		if err := fRows.Scan(&srcAcct, &tgtAcct, &uri); err != nil {
+		var fCreated, fUpdated sql.NullTime
+		if err := fRows.Scan(&srcAcct, &tgtAcct, &uri, &fCreated, &fUpdated); err != nil {
 			return nil, err
+		}
+		var createdAt, updatedAt time.Time
+		if fCreated.Valid {
+			createdAt = fCreated.Time.UTC()
+		}
+		if fUpdated.Valid {
+			updatedAt = fUpdated.Time.UTC()
 		}
 		srcURI := gtsIDToRemoteURI[srcAcct]
 		if srcURI == "" {
@@ -288,12 +301,32 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			tgtURI = gtsIDToLocalURI[tgtAcct]
 		}
 		if localID, ok := gtsIDToLocalID[tgtAcct]; ok && srcURI != "" {
-			if err := dst.UpsertFollow(ctx, &store.Follow{ID: uuid.NewString(), LocalActorID: localID, RemoteActorURI: srcURI, Direction: "inbound", ActivityURI: uri, State: "accepted"}); err == nil {
+			if err := dst.UpsertFollow(ctx, &store.Follow{
+				ID:             uuid.NewString(),
+				LocalActorID:   localID,
+				RemoteActorURI: srcURI,
+				Direction:      "inbound",
+				ActivityURI:    uri,
+				State:          "accepted",
+				CreatedAt:      createdAt,
+				UpdatedAt:      updatedAt,
+			}); err == nil {
+				inboundFollows[localID+"\x00"+srcURI] = true
 				rep.FollowsImported++
 			}
 		}
 		if localID, ok := gtsIDToLocalID[srcAcct]; ok && tgtURI != "" {
-			if err := dst.UpsertFollow(ctx, &store.Follow{ID: uuid.NewString(), LocalActorID: localID, RemoteActorURI: tgtURI, Direction: "outbound", ActivityURI: uri, State: "accepted"}); err == nil {
+			if err := dst.UpsertFollow(ctx, &store.Follow{
+				ID:             uuid.NewString(),
+				LocalActorID:   localID,
+				RemoteActorURI: tgtURI,
+				Direction:      "outbound",
+				ActivityURI:    uri,
+				State:          "accepted",
+				CreatedAt:      createdAt,
+				UpdatedAt:      updatedAt,
+			}); err == nil {
+				outboundFollows[localID+"\x00"+tgtURI] = true
 				rep.FollowsImported++
 			}
 		}
@@ -347,47 +380,239 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 	}
 
-	// 5. Import local statuses (preserving URIs, visibility, timestamps, content warnings, and optional media).
-	// Note: GoToSocial 0.22+ has no `local` column on `statuses`; identify local posts by joining `accounts`
-	// where `domain IS NULL OR domain = ''` (compatible with both GTS 0.19.x and 0.22.x+).
-	gtsStatusToNote := map[string]struct{ noteID, actorID string }{}
-	uriToBotHops := map[string]int{}
-	sRows, err := src.QueryContext(ctx, `
-		SELECT s.id, s.account_id, s.uri, COALESCE(s.account_uri, ''), COALESCE(s.in_reply_to_uri, ''),
-		       COALESCE(s.content, ''), COALESCE(s.text, ''), COALESCE(s.content_warning, ''),
-		       s.visibility, s.created_at
+	// 5. Load structured mentions and local reply parent links so both local outbound notes
+	// and targeted remote inbound notes carry canonical @user@domain mentions and thread context.
+	statusMentions := map[string][]string{}
+	statusMentionSeen := map[string]map[string]bool{}
+	statusLocalRecipients := map[string][]string{}
+	statusRecipSeen := map[string]map[string]bool{}
+	addStatusRecip := func(stID, localID string) {
+		if stID == "" || localID == "" {
+			return
+		}
+		seen := statusRecipSeen[stID]
+		if seen == nil {
+			seen = map[string]bool{}
+			statusRecipSeen[stID] = seen
+		}
+		if !seen[localID] {
+			seen[localID] = true
+			statusLocalRecipients[stID] = append(statusLocalRecipients[stID], localID)
+		}
+	}
+	mnRows, err := src.QueryContext(ctx, `
+		SELECT m.status_id, m.target_account_id, COALESCE(a.username, ''), COALESCE(a.domain, '')
+		FROM mentions m
+		JOIN accounts a ON a.id = m.target_account_id
+		ORDER BY m.created_at ASC, m.id ASC`)
+	if err != nil {
+		return rep, fmt.Errorf("query gotosocial mentions: %w", err)
+	}
+	for mnRows.Next() {
+		var stID, tgtAcctID, username, domain string
+		if err := mnRows.Scan(&stID, &tgtAcctID, &username, &domain); err != nil {
+			mnRows.Close()
+			return rep, fmt.Errorf("scan gotosocial mention: %w", err)
+		}
+		dom := strings.ToLower(strings.TrimSpace(domain))
+		if dom == "" {
+			dom = strings.ToLower(strings.TrimSpace(cfg.AccountDomain))
+		}
+		user := strings.ToLower(strings.TrimSpace(username))
+		if user != "" && dom != "" {
+			if ph, pErr := governance.ParseFediverseHandle("@" + user + "@" + dom); pErr == nil {
+				canon := ph.Canonical()
+				seen := statusMentionSeen[stID]
+				if seen == nil {
+					seen = map[string]bool{}
+					statusMentionSeen[stID] = seen
+				}
+				if !seen[canon] && len(statusMentions[stID]) < 64 {
+					seen[canon] = true
+					statusMentions[stID] = append(statusMentions[stID], canon)
+				}
+			}
+		}
+		if localID, ok := gtsIDToLocalID[tgtAcctID]; ok {
+			addStatusRecip(stID, localID)
+		}
+	}
+	mnRows.Close()
+	if err := mnRows.Err(); err != nil {
+		return rep, fmt.Errorf("iterate gotosocial mentions: %w", err)
+	}
+
+	// Pre-index remote parent URIs replied to by active local accounts so unmentioned remote root posts
+	// that a local actor replied to are also imported for full thread continuity.
+	repliedByLocals := map[string][]string{}
+	repliedBySeen := map[string]map[string]bool{}
+	repRows, err := src.QueryContext(ctx, `
+		SELECT DISTINCT s.in_reply_to_uri, s.account_id
 		FROM statuses s
 		JOIN accounts a ON a.id = s.account_id
 		WHERE (a.domain IS NULL OR a.domain = '')
 		  AND (s.boost_of_id IS NULL OR s.boost_of_id = '')
-		ORDER BY s.created_at ASC`)
+		  AND s.in_reply_to_uri IS NOT NULL AND s.in_reply_to_uri != ''`)
+	if err != nil {
+		return rep, fmt.Errorf("query gotosocial local reply targets: %w", err)
+	}
+	for repRows.Next() {
+		var parentURI, gtsAcctID string
+		if err := repRows.Scan(&parentURI, &gtsAcctID); err != nil {
+			repRows.Close()
+			return rep, err
+		}
+		localID, ok := gtsIDToLocalID[gtsAcctID]
+		if !ok || parentURI == "" {
+			continue
+		}
+		seen := repliedBySeen[parentURI]
+		if seen == nil {
+			seen = map[string]bool{}
+			repliedBySeen[parentURI] = seen
+		}
+		if !seen[localID] {
+			seen[localID] = true
+			repliedByLocals[parentURI] = append(repliedByLocals[parentURI], localID)
+		}
+	}
+	repRows.Close()
+	if err := repRows.Err(); err != nil {
+		return rep, err
+	}
+
+	// 6. Import statuses in chronological order:
+	//   - Local non-boost statuses -> direction = "outbound"
+	//   - Remote non-boost statuses targeting at least one active local actor -> direction = "inbound"
+	//     (preserving federated thread parents/replies and exact cross-actor bot_hop_count without emitting webhooks).
+	sanitizer := bluemonday.UGCPolicy()
+	gtsStatusToNote := map[string]struct{ noteID, actorID string }{}
+	uriToLocalActorID := map[string]string{}
+	uriToBotHops := map[string]int{}
+	sRows, err := src.QueryContext(ctx, `
+		SELECT s.id, s.account_id, s.uri, COALESCE(s.account_uri, ''), COALESCE(s.in_reply_to_uri, ''),
+		       COALESCE(s.in_reply_to_account_id, ''),
+		       COALESCE(s.content, ''), COALESCE(s.text, ''), COALESCE(s.content_warning, ''),
+		       s.visibility, s.created_at, COALESCE(a.domain, ''), a.actor_type
+		FROM statuses s
+		JOIN accounts a ON a.id = s.account_id
+		WHERE (s.boost_of_id IS NULL OR s.boost_of_id = '')
+		ORDER BY s.created_at ASC, s.id ASC`)
 	if err != nil {
 		return rep, fmt.Errorf("query gotosocial statuses: %w", err)
 	}
 	defer sRows.Close()
 	for sRows.Next() {
-		var gtsStatusID, gtsAcctID, uri, acctURI, inReplyTo, contentHTML, textRaw, cw string
-		var visInt int
+		var gtsStatusID, gtsAcctID, uri, acctURI, inReplyTo, inReplyToAcctID, contentHTML, textRaw, cw, domain string
+		var visInt, actorType int
 		var createdAt time.Time
-		if err := sRows.Scan(&gtsStatusID, &gtsAcctID, &uri, &acctURI, &inReplyTo, &contentHTML, &textRaw, &cw, &visInt, &createdAt); err != nil {
+		if err := sRows.Scan(&gtsStatusID, &gtsAcctID, &uri, &acctURI, &inReplyTo, &inReplyToAcctID, &contentHTML, &textRaw, &cw, &visInt, &createdAt, &domain, &actorType); err != nil {
 			return rep, fmt.Errorf("scan gotosocial status: %w", err)
 		}
-		localID, ok := gtsIDToLocalID[gtsAcctID]
-		if !ok || uri == "" {
+		uri = strings.TrimSpace(uri)
+		if uri == "" {
 			continue
-		}
-		if acctURI == "" {
-			acctURI = gtsIDToLocalURI[gtsAcctID]
 		}
 		vis := mapGTSVisibility(visInt)
+		mentions := statusMentions[gtsStatusID]
+
+		if strings.TrimSpace(domain) == "" {
+			localID, ok := gtsIDToLocalID[gtsAcctID]
+			if !ok {
+				continue
+			}
+			if acctURI == "" {
+				acctURI = gtsIDToLocalURI[gtsAcctID]
+			}
+			plain := strings.TrimSpace(textRaw)
+			if plain == "" {
+				plain = activitypub.StripHTML(contentHTML)
+			}
+			if plain == "" {
+				continue
+			}
+			isBot := gtsIDIsAgent[gtsAcctID]
+			botHopCount := 0
+			if isBot {
+				botHopCount = 1
+				if inReplyTo != "" {
+					if parentHops, ok := uriToBotHops[inReplyTo]; ok && parentHops > 0 {
+						botHopCount = parentHops + 1
+					}
+				}
+			}
+			noteID := uuid.NewString()
+			if err := dst.CreateNote(ctx, &store.Note{
+				ID:                noteID,
+				URI:               uri,
+				ActorURI:          acctURI,
+				LocalActorID:      localID,
+				Direction:         "outbound",
+				Visibility:        vis,
+				InReplyToURI:      inReplyTo,
+				ContentHTML:       contentHTML,
+				ContentText:       plain,
+				SummaryCW:         cw,
+				Mentions:          mentions,
+				BotHopCount:       botHopCount,
+				SenderIsBot:       isBot,
+				TrustTier:         "local",
+				SignatureVerified: true,
+				CreatedAt:         createdAt.UTC(),
+			}); err == nil {
+				gtsStatusToNote[gtsStatusID] = struct{ noteID, actorID string }{noteID, localID}
+				uriToLocalActorID[uri] = localID
+				uriToBotHops[uri] = botHopCount
+				rep.NotesImported++
+			}
+			continue
+		}
+
+		// Remote status: import only when addressed/linked to at least one active local actor.
+		remoteURI := gtsIDToRemoteURI[gtsAcctID]
+		if remoteURI == "" {
+			remoteURI = strings.TrimSpace(acctURI)
+		}
+		if remoteURI == "" {
+			continue
+		}
+		var recipients []string
+		recipSeen := map[string]bool{}
+		addRecip := func(id string) {
+			if id != "" && !recipSeen[id] {
+				recipSeen[id] = true
+				recipients = append(recipients, id)
+			}
+		}
+		for _, id := range statusLocalRecipients[gtsStatusID] {
+			addRecip(id)
+		}
+		if inReplyToAcctID != "" {
+			if id, ok := gtsIDToLocalID[inReplyToAcctID]; ok {
+				addRecip(id)
+			}
+		}
+		if inReplyTo != "" {
+			if id, ok := uriToLocalActorID[inReplyTo]; ok {
+				addRecip(id)
+			}
+		}
+		for _, id := range repliedByLocals[uri] {
+			addRecip(id)
+		}
+		if len(recipients) == 0 {
+			continue
+		}
+
+		cleanHTML := sanitizer.Sanitize(contentHTML)
 		plain := strings.TrimSpace(textRaw)
 		if plain == "" {
-			plain = activitypub.StripHTML(contentHTML)
+			plain = activitypub.StripHTML(cleanHTML)
 		}
 		if plain == "" {
 			continue
 		}
-		isBot := gtsIDIsAgent[gtsAcctID]
+		isBot := actorType == actorTypeService || actorType == actorTypeApplication
 		botHopCount := 0
 		if isBot {
 			botHopCount = 1
@@ -397,27 +622,33 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				}
 			}
 		}
-		noteID := uuid.NewString()
-		if err := dst.CreateNote(ctx, &store.Note{
-			ID:                noteID,
-			URI:               uri,
-			ActorURI:          acctURI,
-			LocalActorID:      localID,
-			Direction:         "outbound",
-			Visibility:        vis,
-			InReplyToURI:      inReplyTo,
-			ContentHTML:       contentHTML,
-			ContentText:       plain,
-			SummaryCW:         cw,
-			BotHopCount:       botHopCount,
-			SenderIsBot:       isBot,
-			TrustTier:         "local",
-			SignatureVerified: true,
-			CreatedAt:         createdAt.UTC(),
-		}); err == nil {
-			gtsStatusToNote[gtsStatusID] = struct{ noteID, actorID string }{noteID, localID}
+		importedAny := false
+		for _, recipID := range recipients {
+			trustTier := computeImportedTrustTier(recipID, remoteURI, inboundFollows, outboundFollows)
+			if err := dst.CreateNote(ctx, &store.Note{
+				ID:                uuid.NewString(),
+				URI:               uri,
+				ActorURI:          remoteURI,
+				RecipientActorID:  recipID,
+				Direction:         "inbound",
+				Visibility:        vis,
+				InReplyToURI:      inReplyTo,
+				ContentHTML:       cleanHTML,
+				ContentText:       plain,
+				SummaryCW:         cw,
+				Mentions:          mentions,
+				BotHopCount:       botHopCount,
+				SenderIsBot:       isBot,
+				TrustTier:         trustTier,
+				SignatureVerified: true,
+				CreatedAt:         createdAt.UTC(),
+			}); err == nil {
+				importedAny = true
+				rep.InboundNotesImported++
+			}
+		}
+		if importedAny {
 			uriToBotHops[uri] = botHopCount
-			rep.NotesImported++
 		}
 	}
 	if err := sRows.Err(); err != nil {
@@ -485,6 +716,19 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	}
 
 	return rep, nil
+}
+
+func computeImportedTrustTier(localActorID, remoteURI string, inboundFollows, outboundFollows map[string]bool) string {
+	key := localActorID + "\x00" + remoteURI
+	inb := inboundFollows[key]
+	outb := outboundFollows[key]
+	if inb && outb {
+		return "mutual"
+	}
+	if inb {
+		return "follower"
+	}
+	return "stranger"
 }
 
 func mapGTSVisibility(v int) string {

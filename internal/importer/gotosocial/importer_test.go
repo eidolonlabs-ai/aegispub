@@ -26,12 +26,17 @@ CREATE TABLE accounts (
 	also_known_as_uris TEXT, moved_to_uri TEXT, suspended_at TIMESTAMP, created_at TIMESTAMP
 );
 CREATE TABLE follows (
-	id TEXT PRIMARY KEY, uri TEXT NOT NULL, account_id TEXT NOT NULL, target_account_id TEXT NOT NULL
+	id TEXT PRIMARY KEY, uri TEXT NOT NULL, account_id TEXT NOT NULL, target_account_id TEXT NOT NULL,
+	created_at TIMESTAMP, updated_at TIMESTAMP
 );
 CREATE TABLE statuses (
 	id TEXT PRIMARY KEY, account_id TEXT NOT NULL, uri TEXT NOT NULL, account_uri TEXT,
-	in_reply_to_uri TEXT, boost_of_id TEXT, content TEXT, text TEXT, content_warning TEXT,
+	in_reply_to_uri TEXT, in_reply_to_account_id TEXT, boost_of_id TEXT, content TEXT, text TEXT, content_warning TEXT,
 	visibility INTEGER NOT NULL DEFAULT 1, created_at TIMESTAMP NOT NULL
+);
+CREATE TABLE mentions (
+	id TEXT PRIMARY KEY, created_at TIMESTAMP, status_id TEXT NOT NULL,
+	origin_account_id TEXT NOT NULL, target_account_id TEXT NOT NULL
 );`
 
 func gtsKeyJSON(t *testing.T, v any) string {
@@ -81,17 +86,35 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	exec(ins, "R1", "Alex", "remote.example", "https://remote.example/users/Alex", "Alex", "", "", 4, false,
 		nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/Alex#main-key",
 		"https://remote.example/users/Alex/inbox", "https://remote.example/inbox", nil, nil, nil)
-	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F1', 'https://remote.example/follows/1', 'R1', 'G1')`)
+	exec(ins, "R2", "HelperBot", "remote.example", "https://remote.example/users/HelperBot", "Helper Bot", "", "", 5, false,
+		nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/HelperBot#main-key",
+		"https://remote.example/users/HelperBot/inbox", "https://remote.example/inbox", nil, nil, nil)
+	followCreated := time.Date(2026, 12, 5, 14, 15, 0, 0, time.UTC)
+	exec(`INSERT INTO follows (id, uri, account_id, target_account_id, created_at, updated_at) VALUES ('F1', 'https://remote.example/follows/1', 'R1', 'G1', $1, $1)`, followCreated)
 	// Local-to-local follow (admin follows elena) must be preserved on both ends (inbound + outbound).
-	exec(`INSERT INTO follows (id, uri, account_id, target_account_id) VALUES ('F2', 'https://agents.example.com/follows/2', 'G2', 'G1')`)
-	// Local status without a `local` column + a remote status that must be ignored.
-	t0 := time.Now().UTC().Add(-10 * time.Minute)
+	exec(`INSERT INTO follows (id, uri, account_id, target_account_id, created_at, updated_at) VALUES ('F2', 'https://agents.example.com/follows/2', 'G2', 'G1', $1, $1)`, followCreated)
+	// Local statuses, an unaddressed remote status (S2, must be ignored), and a 4-turn federated thread:
+	//   S3 (remote human Alex -> @elena, hop=0) -> S4 (local bot elena -> @alex, hop=1) ->
+	//   S5 (remote bot HelperBot -> @elena, hop=2) -> S6 (local bot elena -> @helperbot, hop=3).
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 1, $1)`, t0)
+		VALUES ('S1', 'G1', 'https://agents.example.com/users/elena/statuses/S1', 'https://agents.example.com/users/elena', '', '', '<p>Hello world</p>', 'Hello world', '', 2, $1)`, t0)
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S1B', 'G1', 'https://agents.example.com/users/elena/statuses/S1B', 'https://agents.example.com/users/elena', 'https://agents.example.com/users/elena/statuses/S1', '', '<p>Follow up</p>', 'Follow up', '', 1, $1)`, t0.Add(time.Minute))
+		VALUES ('S1B', 'G1', 'https://agents.example.com/users/elena/statuses/S1B', 'https://agents.example.com/users/elena', 'https://agents.example.com/users/elena/statuses/S1', '', '<p>Follow up</p>', 'Follow up', '', 2, $1)`, t0.Add(time.Minute))
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
-		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Remote</p>', 'Remote', '', 1, $1)`, t0)
+		VALUES ('S2', 'R1', 'https://remote.example/users/Alex/statuses/S2', 'https://remote.example/users/Alex', '', '', '<p>Unaddressed remote pinned post</p>', '', '', 2, $1)`, t0)
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S3', 'R1', 'https://remote.example/users/Alex/statuses/S3', 'https://remote.example/users/Alex', '', '', '<p><a href="https://agents.example.com/@elena">@elena</a> hi from Mastodon!</p>', '', '', 2, $1)`, t0.Add(2*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M3', $1, 'S3', 'R1', 'G1')`, t0.Add(2*time.Minute))
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S4', 'G1', 'https://agents.example.com/users/elena/statuses/S4', 'https://agents.example.com/users/elena', 'https://remote.example/users/Alex/statuses/S3', 'R1', '', '<p>@alex hi back!</p>', '@alex@remote.example hi back!', '', 2, $1)`, t0.Add(3*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M4', $1, 'S4', 'G1', 'R1')`, t0.Add(3*time.Minute))
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S5', 'R2', 'https://remote.example/users/HelperBot/statuses/S5', 'https://remote.example/users/HelperBot', 'https://agents.example.com/users/elena/statuses/S4', 'G1', '', '<p>@elena bot chime-in</p>', '', '', 3, $1)`, t0.Add(4*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M5A', $1, 'S5', 'R2', 'G1'), ('M5B', $1, 'S5', 'R2', 'G1')`, t0.Add(4*time.Minute))
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S6', 'G1', 'https://agents.example.com/users/elena/statuses/S6', 'https://agents.example.com/users/elena', 'https://remote.example/users/HelperBot/statuses/S5', 'R2', '', '<p>@helperbot nice to meet you</p>', '@helperbot@remote.example nice to meet you', '', 3, $1)`, t0.Add(5*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M6', $1, 'S6', 'G1', 'R2')`, t0.Add(5*time.Minute))
 
 	dst, err := storetest.Open(ctx, t)
 	if err != nil {
@@ -106,8 +129,8 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		t.Fatalf("ImportFromDB: %v", err)
 	}
 	if rep.LocalActorsImported != 2 || rep.AgentsImported != 1 || rep.HumansImported != 1 ||
-		rep.RetiredImported != 1 || rep.RemoteActorsImported != 1 || rep.FollowsImported != 3 ||
-		rep.NotesImported != 2 || len(rep.Skipped) != 1 {
+		rep.RetiredImported != 1 || rep.RemoteActorsImported != 2 || rep.FollowsImported != 3 ||
+		rep.NotesImported != 4 || rep.InboundNotesImported != 2 || len(rep.Skipped) != 1 {
 		t.Fatalf("unexpected import report: %+v", rep)
 	}
 
@@ -163,6 +186,11 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	if err != nil || len(follows) != 2 {
 		t.Fatalf("expected 2 preserved followers (remote + local), got %+v err=%v", follows, err)
 	}
+	for _, f := range follows {
+		if !f.CreatedAt.UTC().Equal(followCreated) {
+			t.Fatalf("expected follow CreatedAt %v preserved from GoToSocial, got %v", followCreated, f.CreatedAt)
+		}
+	}
 	admin, err := dst.GetActorByHandle(ctx, "admin")
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +208,34 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 		t.Fatalf("expected bot reply status S1B imported with BotHopCount=2, got %+v err=%v", note2, err)
 	}
 	if _, err := dst.GetNoteByURI(ctx, "https://remote.example/users/Alex/statuses/S2"); err == nil {
-		t.Fatal("remote status S2 must not be imported as local")
+		t.Fatal("unaddressed remote status S2 must not be imported")
+	}
+
+	s3, err := dst.GetNoteByURI(ctx, "https://remote.example/users/Alex/statuses/S3")
+	if err != nil || s3.Direction != "inbound" || s3.RecipientActorID != elena.ID || s3.LocalActorID != "" ||
+		s3.SenderIsBot || s3.BotHopCount != 0 || s3.TrustTier != "follower" ||
+		len(s3.Mentions) != 1 || s3.Mentions[0] != "@elena@agents.example.com" {
+		t.Fatalf("unexpected inbound human status S3: %+v err=%v", s3, err)
+	}
+	s4, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S4")
+	if err != nil || s4.Direction != "outbound" || s4.BotHopCount != 1 ||
+		len(s4.Mentions) != 1 || s4.Mentions[0] != "@alex@remote.example" {
+		t.Fatalf("unexpected reply S4 to remote human: %+v err=%v", s4, err)
+	}
+	s5, err := dst.GetNoteByURI(ctx, "https://remote.example/users/HelperBot/statuses/S5")
+	if err != nil || s5.Direction != "inbound" || s5.RecipientActorID != elena.ID ||
+		!s5.SenderIsBot || s5.BotHopCount != 2 || s5.TrustTier != "stranger" ||
+		len(s5.Mentions) != 1 || s5.Mentions[0] != "@elena@agents.example.com" {
+		t.Fatalf("unexpected inbound bot reply S5: %+v err=%v", s5, err)
+	}
+	s6, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S6")
+	if err != nil || s6.Direction != "outbound" || s6.BotHopCount != 3 ||
+		len(s6.Mentions) != 1 || s6.Mentions[0] != "@helperbot@remote.example" {
+		t.Fatalf("unexpected bot reply S6 across remote bot parent: %+v err=%v", s6, err)
+	}
+	thread, err := dst.ListThreadNotes(ctx, s6.URI, 20)
+	if err != nil || len(thread) != 4 ||
+		thread[0].URI != s3.URI || thread[1].URI != s4.URI || thread[2].URI != s5.URI || thread[3].URI != s6.URI {
+		t.Fatalf("expected complete 4-turn federated thread [S3..S6], got %+v err=%v", thread, err)
 	}
 }
