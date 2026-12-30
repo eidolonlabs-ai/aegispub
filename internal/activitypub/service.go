@@ -70,8 +70,8 @@ type Service struct {
 	senderLimiter      *ratelimit.Keyed
 	updateActorLimiter *ratelimit.Keyed
 	inboxPool          *jobs.Pool[*store.InboxItem]
-	failedKeys    sync.Map // keyID -> failedKeyEntry
-	deliveryWaker func()
+	failedKeys         sync.Map // keyID -> failedKeyEntry
+	deliveryWaker      func()
 
 	outboundSignMu sync.RWMutex
 	outboundKeyID  string
@@ -117,14 +117,14 @@ func NewService(
 		senderLim = ratelimit.NewPerMinute(12, 6)
 	}
 	s := &Service{
-		Store:         st,
-		Cfg:           cfg,
-		Sealer:        sealer,
-		Governance:    gov,
-		Webhooks:      wh,
-		Telemetry:     tel,
-		Client:        client,
-		Sanitizer:     bluemonday.UGCPolicy(),
+		Store:              st,
+		Cfg:                cfg,
+		Sealer:             sealer,
+		Governance:         gov,
+		Webhooks:           wh,
+		Telemetry:          tel,
+		Client:             client,
+		Sanitizer:          bluemonday.UGCPolicy(),
 		inboxLimiter:       ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
 		senderLimiter:      senderLim,
 		updateActorLimiter: ratelimit.NewPerMinute(5, 5),
@@ -1014,13 +1014,15 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 	if actor == nil || actor.Status != "active" {
 		return
 	}
-	if s.updateActorLimiter != nil && !s.updateActorLimiter.Allow(actor.ID) {
-		return
-	}
 	inboxes, err := s.Store.ListFollowerInboxes(ctx, actor.ID)
 	if err != nil || len(inboxes) == 0 {
 		return
 	}
+	var delay time.Duration
+	if s.updateActorLimiter != nil {
+		delay = s.updateActorLimiter.AllowOrDelay(actor.ID)
+	}
+	nextAttemptAt := time.Now().UTC().Add(delay)
 	actorURI := s.Cfg.ActorURI(actor.Handle)
 	actID := fmt.Sprintf("%s#update-%d", actorURI, time.Now().UTC().UnixNano())
 	actorDoc := s.BuildActorDocument(ctx, actor)
@@ -1046,11 +1048,12 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 			continue
 		}
 		deliveryJobs = append(deliveryJobs, &store.DeliveryJob{
-			ID:           uuid.NewString(),
-			LocalActorID: actor.ID,
-			TargetInbox:  fi.Inbox,
-			ActivityID:   actID,
-			ActivityJSON: string(b),
+			ID:            uuid.NewString(),
+			LocalActorID:  actor.ID,
+			TargetInbox:   fi.Inbox,
+			ActivityID:    actID,
+			ActivityJSON:  string(b),
+			NextAttemptAt: nextAttemptAt,
 		})
 	}
 	if len(deliveryJobs) == 0 {
@@ -1061,7 +1064,9 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 		slog.ErrorContext(ctx, "enqueue Update(Actor) deliveries failed", "actor", actor.Handle, "error", err.Error())
 		return
 	}
-	s.wakeDelivery()
+	if delay == 0 {
+		s.wakeDelivery()
+	}
 }
 
 // DecideInboundFollow approves or rejects a pending (or existing) inbound Follow request,

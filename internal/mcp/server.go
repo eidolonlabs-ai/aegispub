@@ -727,7 +727,9 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		if err := s.Store.UpdateActorProfile(ctx, actor, requireActive); err != nil {
 			return nil, err
 		}
-		s.AP.QueueUpdateActor(ctx, actor)
+		if actor.DisplayName != prev["display_name"] || actor.Bio != prev["bio"] {
+			s.AP.QueueUpdateActor(ctx, actor)
+		}
 		s.Governance.RecordAudit(ctx, reqID, p, "actor.update_profile", "actor", actor.ID, "allowed", "via_mcp", map[string]any{
 			"before": prev,
 			"after":  map[string]any{"display_name": actor.DisplayName, "bio": actor.Bio},

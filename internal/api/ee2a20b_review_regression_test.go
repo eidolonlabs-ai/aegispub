@@ -427,3 +427,89 @@ func TestURLWithEmbeddedHandleNotExtractedAsMention(t *testing.T) {
 		t.Fatalf("expected 2 mentions from prose mentions, got %d", len(notes))
 	}
 }
+
+// TestTrailingProfileEditsDelayedAndDelivered verifies that profile edits exceeding the
+// 5/min Update(Actor) broadcast burst are coalesced into a single delayed delivery rather
+// than dropped, so remote followers always converge on the latest profile.
+func TestTrailingProfileEditsDelayedAndDelivered(t *testing.T) {
+	ctx := context.Background()
+	for _, who := range []string{"sponsor/admin", "agent via MCP"} {
+		t.Run(who, func(t *testing.T) {
+			a := newTestInstance(t, "", "")
+			defer a.cleanup()
+			b := newTestInstance(t, "", "")
+			defer b.cleanup()
+
+			sp := createSponsor(t, a, "sp-burst")
+			tok, _ := provision(t, a, map[string]any{
+				"handle": "chatty", "kind": "agent", "sponsor_id": sp, "mint_token": true,
+				"governance": map[string]any{"autonomy_mode": "bounded_autonomous", "allow_self_profile_edit": true},
+			})
+			provision(t, b, map[string]any{"handle": "fan", "kind": "human"})
+			doJSON(t, http.MethodPost, b.srv.URL+"/api/v1/actors/fan/follow", b.admin, map[string]any{
+				"target_handle": a.cfg.FullHandle("chatty"),
+			})
+			drainAll(t, a, b)
+
+			for i := 1; i <= 8; i++ {
+				var r *http.Response
+				var body []byte
+				if who == "agent via MCP" {
+					r, body = doJSON(t, http.MethodPost, a.srv.URL+"/mcp", tok, map[string]any{
+						"jsonrpc": "2.0",
+						"id":      i,
+						"method":  "tools/call",
+						"params": map[string]any{
+							"name":      "update_my_profile",
+							"arguments": map[string]any{"display_name": fmt.Sprintf("name-%d", i)},
+						},
+					})
+				} else {
+					r, body = doJSON(t, http.MethodPatch, a.srv.URL+"/api/v1/actors/chatty", a.admin, map[string]any{
+						"display_name": fmt.Sprintf("name-%d", i),
+					})
+				}
+				if r.StatusCode != http.StatusOK {
+					t.Fatalf("%s edit %d failed: %d %s", who, i, r.StatusCode, body)
+				}
+				drainAll(t, a, b)
+			}
+
+			localChatty, err := a.store.GetActorByHandle(ctx, "chatty")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if localChatty.DisplayName != "name-8" {
+				t.Fatalf("expected local display_name name-8, got %q", localChatty.DisplayName)
+			}
+
+			_, qRaw := doJSON(t, http.MethodGet, a.srv.URL+"/api/v1/admin/queues", a.admin, nil)
+			var q struct {
+				Delivery struct {
+					Pending   int `json:"pending"`
+					Completed int `json:"completed"`
+				} `json:"delivery"`
+			}
+			if err := json.Unmarshal(qRaw, &q); err != nil {
+				t.Fatal(err)
+			}
+			if q.Delivery.Pending != 1 {
+				t.Fatalf("expected 1 coalesced delayed Update(Actor) job pending, got %d (queues=%s)", q.Delivery.Pending, qRaw)
+			}
+
+			// Simulate the ~12s delay elapsing and verify remote follower converges to name-8.
+			if err := a.store.ReleaseDeferredDeliveries(ctx, localChatty.ID); err != nil {
+				t.Fatal(err)
+			}
+			drainAll(t, a, b)
+
+			ra, err := b.store.GetRemoteActorByURI(ctx, a.cfg.ActorURI("chatty"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ra.DisplayName != "name-8" {
+				t.Fatalf("expected remote follower to receive trailing display_name name-8, got %q", ra.DisplayName)
+			}
+		})
+	}
+}

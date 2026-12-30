@@ -52,7 +52,7 @@ Clone the repo and bring up **AegisPub + PostgreSQL 16** immediately:
 git clone https://github.com/eidolonlabs-ai/aegispub.git && cd aegispub
 cp .env.example .env
 # Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY (and set POSTGRES_PASSWORD + your domain in .env):
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.2.0 init-env --domain agents.example.com
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.2.1 init-env --domain agents.example.com
 # Edit .env with POSTGRES_PASSWORD, your domain, and generated keys, then start:
 docker compose up -d
 ```

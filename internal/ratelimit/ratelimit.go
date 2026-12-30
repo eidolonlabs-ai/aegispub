@@ -18,8 +18,9 @@ type Keyed struct {
 }
 
 type entry struct {
-	lim  *rate.Limiter
-	seen time.Time
+	lim           *rate.Limiter
+	seen          time.Time
+	trailingUntil time.Time
 }
 
 // NewPerMinute returns a limiter allowing perMinute events per key with the given burst.
@@ -65,14 +66,7 @@ func (k *Keyed) HasTokens(key string) bool {
 	return e.lim.TokensAt(now) >= 1
 }
 
-// Allow reports whether an event for key may happen now. A nil *Keyed allows everything.
-func (k *Keyed) Allow(key string) bool {
-	if k == nil {
-		return true
-	}
-	now := time.Now()
-	k.mu.Lock()
-	defer k.mu.Unlock()
+func (k *Keyed) getOrCreateLocked(key string, now time.Time) *entry {
 	if now.Sub(k.lastSweep) > time.Minute || len(k.entries) >= maxKeyedEntries {
 		for existingKey, e := range k.entries {
 			if now.Sub(e.seen) > 10*time.Minute {
@@ -106,5 +100,41 @@ func (k *Keyed) Allow(key string) bool {
 		k.entries[key] = e
 	}
 	e.seen = now
+	return e
+}
+
+// Allow reports whether an event for key may happen now. A nil *Keyed allows everything.
+func (k *Keyed) Allow(key string) bool {
+	if k == nil {
+		return true
+	}
+	now := time.Now()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	e := k.getOrCreateLocked(key, now)
 	return e.lim.AllowN(now, 1)
+}
+
+// AllowOrDelay consumes a token and returns 0 when key is within rate limits.
+// When exhausted, it reserves at most one trailing slot and returns the delay until that slot,
+// so rapid bursts coalesce onto a single delayed delivery without pushing the deadline further out.
+func (k *Keyed) AllowOrDelay(key string) time.Duration {
+	if k == nil {
+		return 0
+	}
+	now := time.Now()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	e := k.getOrCreateLocked(key, now)
+	if e.lim.AllowN(now, 1) {
+		e.trailingUntil = time.Time{}
+		return 0
+	}
+	if e.trailingUntil.After(now) {
+		return e.trailingUntil.Sub(now)
+	}
+	r := e.lim.ReserveN(now, 1)
+	d := r.DelayFrom(now)
+	e.trailingUntil = now.Add(d)
+	return d
 }

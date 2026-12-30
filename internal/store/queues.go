@@ -179,7 +179,7 @@ func (s *Store) DeferDeliveryJob(ctx context.Context, id string, until time.Time
 }
 
 // ReleaseDeferredDeliveries resets next_attempt_at to now for pending delivery jobs that were
-// deferred while an actor was paused or agents were globally frozen (attempt = 0, last_error = '').
+// deferred while an actor was paused or agents were globally frozen (attempt = 0, last_error = ”).
 func (s *Store) ReleaseDeferredDeliveries(ctx context.Context, localActorID string) error {
 	now := time.Now().UTC()
 	if strings.TrimSpace(localActorID) != "" {
@@ -329,7 +329,11 @@ func (s *Store) EnqueueDeliveryJobs(ctx context.Context, jobs []*DeliveryJob) er
 			if j.MaxAttempts <= 0 {
 				j.MaxAttempts = 8
 			}
-			if _, err := querier.ExecContext(txCtx, q, j.ID, j.LocalActorID, j.TargetInbox, j.ActivityID, j.ActivityJSON, j.MaxAttempts, now, now, now); err != nil {
+			nextAt := now
+			if !j.NextAttemptAt.IsZero() {
+				nextAt = j.NextAttemptAt
+			}
+			if _, err := querier.ExecContext(txCtx, q, j.ID, j.LocalActorID, j.TargetInbox, j.ActivityID, j.ActivityJSON, j.MaxAttempts, nextAt, now, now); err != nil {
 				return err
 			}
 		}
