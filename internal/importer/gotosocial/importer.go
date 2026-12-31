@@ -54,8 +54,9 @@ type Report struct {
 	AgentsImported       int      `json:"agents_imported"`
 	HumansImported       int      `json:"humans_imported"`
 	AvatarsImported      int      `json:"avatars_imported"`
-	NotesImported        int      `json:"notes_imported"`
-	InboundNotesImported int      `json:"inbound_notes_imported"`
+	NotesImported           int      `json:"notes_imported"`
+	LocalDeliveriesImported int      `json:"local_deliveries_imported,omitempty"`
+	InboundNotesImported    int      `json:"inbound_notes_imported"`
 	AttachmentsImported  int      `json:"attachments_imported"`
 	RetiredImported      int      `json:"retired_handles_imported"`
 	RemoteActorsImported int      `json:"remote_actors_imported"`
@@ -564,6 +565,31 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				uriToLocalActorID[uri] = localID
 				uriToBotHops[uri] = botHopCount
 				rep.NotesImported++
+				for _, recipID := range statusLocalRecipients[gtsStatusID] {
+					if recipID == localID {
+						continue
+					}
+					if err := dst.CreateNote(ctx, &store.Note{
+						ID:                uuid.NewString(),
+						URI:               uri,
+						ActorURI:          acctURI,
+						RecipientActorID:  recipID,
+						Direction:         "local",
+						Visibility:        vis,
+						InReplyToURI:      inReplyTo,
+						ContentHTML:       contentHTML,
+						ContentText:       plain,
+						SummaryCW:         cw,
+						Mentions:          mentions,
+						BotHopCount:       botHopCount,
+						SenderIsBot:       isBot,
+						TrustTier:         "local",
+						SignatureVerified: true,
+						CreatedAt:         createdAt.UTC(),
+					}); err == nil {
+						rep.LocalDeliveriesImported++
+					}
+				}
 			}
 			continue
 		}

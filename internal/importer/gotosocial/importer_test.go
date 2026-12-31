@@ -115,6 +115,10 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
 		VALUES ('S6', 'G1', 'https://agents.example.com/users/elena/statuses/S6', 'https://agents.example.com/users/elena', 'https://remote.example/users/HelperBot/statuses/S5', 'R2', '', '<p>@helperbot nice to meet you</p>', '@helperbot@remote.example nice to meet you', '', 3, $1)`, t0.Add(5*time.Minute))
 	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M6', $1, 'S6', 'G1', 'R2')`, t0.Add(5*time.Minute))
+	// Local-to-local DM (admin -> @elena) must create both the outbound row and a direction='local' recipient copy.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S7', 'G2', 'https://agents.example.com/users/admin/statuses/S7', 'https://agents.example.com/users/admin', '', '', '<p>@elena local hello</p>', '@elena@agents.example.com local hello', '', 5, $1)`, t0.Add(6*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M7', $1, 'S7', 'G2', 'G1')`, t0.Add(6*time.Minute))
 
 	dst, err := storetest.Open(ctx, t)
 	if err != nil {
@@ -130,7 +134,7 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	if rep.LocalActorsImported != 2 || rep.AgentsImported != 1 || rep.HumansImported != 1 ||
 		rep.RetiredImported != 1 || rep.RemoteActorsImported != 2 || rep.FollowsImported != 3 ||
-		rep.NotesImported != 4 || rep.InboundNotesImported != 2 || len(rep.Skipped) != 1 {
+		rep.NotesImported != 5 || rep.LocalDeliveriesImported != 1 || rep.InboundNotesImported != 2 || len(rep.Skipped) != 1 {
 		t.Fatalf("unexpected import report: %+v", rep)
 	}
 
@@ -237,5 +241,23 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	if err != nil || len(thread) != 4 ||
 		thread[0].URI != s3.URI || thread[1].URI != s4.URI || thread[2].URI != s5.URI || thread[3].URI != s6.URI {
 		t.Fatalf("expected complete 4-turn federated thread [S3..S6], got %+v err=%v", thread, err)
+	}
+	// Verify local-to-local DM (S7) created a direction='local' recipient copy so anti-pester sees admin's message.
+	lastInbound, err := dst.LastInboundFrom(ctx, elena.ID, "https://agents.example.com/users/admin")
+	if err != nil || !lastInbound.UTC().Equal(t0.Add(6*time.Minute)) {
+		t.Fatalf("expected LastInboundFrom(elena, admin) == %v, got %v err=%v", t0.Add(6*time.Minute), lastInbound, err)
+	}
+	inbox, err := dst.ListInboxNotes(ctx, elena.ID, time.Time{}, 20)
+	if err != nil {
+		t.Fatalf("ListInboxNotes: %v", err)
+	}
+	foundLocalS7 := false
+	for _, n := range inbox {
+		if n.URI == "https://agents.example.com/users/admin/statuses/S7" && n.Direction == "local" && n.RecipientActorID == elena.ID {
+			foundLocalS7 = true
+		}
+	}
+	if !foundLocalS7 {
+		t.Fatalf("expected local delivery copy of S7 in elena's inbox, got %+v", inbox)
 	}
 }
