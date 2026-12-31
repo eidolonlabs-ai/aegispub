@@ -3,7 +3,7 @@ app = "my-aegispub"
 primary_region = "sjc"
 
 [build]
-  image = "ghcr.io/eidolonlabs-ai/aegispub:0.2.1"
+  image = "ghcr.io/eidolonlabs-ai/aegispub:0.2.2"
 
 [env]
   AEGIS_LISTEN_ADDR = ":8080"

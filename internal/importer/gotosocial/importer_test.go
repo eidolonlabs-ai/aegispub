@@ -37,6 +37,18 @@ CREATE TABLE statuses (
 CREATE TABLE mentions (
 	id TEXT PRIMARY KEY, created_at TIMESTAMP, status_id TEXT NOT NULL,
 	origin_account_id TEXT NOT NULL, target_account_id TEXT NOT NULL
+);
+CREATE TABLE follow_requests (
+	id TEXT PRIMARY KEY, uri TEXT NOT NULL, account_id TEXT NOT NULL, target_account_id TEXT NOT NULL,
+	created_at TIMESTAMP, updated_at TIMESTAMP
+);
+CREATE TABLE domain_blocks (
+	id TEXT PRIMARY KEY, domain TEXT NOT NULL, created_by_account_id TEXT NOT NULL,
+	private_comment TEXT, public_comment TEXT, created_at TIMESTAMP
+);
+CREATE TABLE blocks (
+	id TEXT PRIMARY KEY, uri TEXT NOT NULL, account_id TEXT NOT NULL, target_account_id TEXT NOT NULL,
+	created_at TIMESTAMP
 );`
 
 func gtsKeyJSON(t *testing.T, v any) string {
@@ -93,6 +105,10 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id, created_at, updated_at) VALUES ('F1', 'https://remote.example/follows/1', 'R1', 'G1', $1, $1)`, followCreated)
 	// Local-to-local follow (admin follows elena) must be preserved on both ends (inbound + outbound).
 	exec(`INSERT INTO follows (id, uri, account_id, target_account_id, created_at, updated_at) VALUES ('F2', 'https://agents.example.com/follows/2', 'G2', 'G1', $1, $1)`, followCreated)
+	// Pending follow request to locked admin account, domain block, and remote account block.
+	exec(`INSERT INTO follow_requests (id, uri, account_id, target_account_id, created_at, updated_at) VALUES ('FR1', 'https://remote.example/follow_requests/1', 'R1', 'G2', $1, $1)`, followCreated)
+	exec(`INSERT INTO domain_blocks (id, domain, created_by_account_id, private_comment, public_comment, created_at) VALUES ('DB1', 'Spam.Example', 'G2', 'priv spam', 'Known spam domain', $1)`, followCreated)
+	exec(`INSERT INTO blocks (id, uri, account_id, target_account_id, created_at) VALUES ('B1', 'https://agents.example.com/blocks/1', 'G1', 'R2', $1), ('B2', 'https://agents.example.com/blocks/2', 'G2', 'R2', $1)`, followCreated)
 	// Local statuses, an unaddressed remote status (S2, must be ignored), and a 4-turn federated thread:
 	//   S3 (remote human Alex -> @elena, hop=0) -> S4 (local bot elena -> @alex, hop=1) ->
 	//   S5 (remote bot HelperBot -> @elena, hop=2) -> S6 (local bot elena -> @helperbot, hop=3).
@@ -134,6 +150,7 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	if rep.LocalActorsImported != 2 || rep.AgentsImported != 1 || rep.HumansImported != 1 ||
 		rep.RetiredImported != 1 || rep.RemoteActorsImported != 2 || rep.FollowsImported != 3 ||
+		rep.FollowRequestsImported != 1 || rep.DomainBlocksImported != 1 || rep.AccountBlocksImported != 1 ||
 		rep.NotesImported != 5 || rep.LocalDeliveriesImported != 1 || rep.InboundNotesImported != 2 || len(rep.Skipped) != 1 {
 		t.Fatalf("unexpected import report: %+v", rep)
 	}
@@ -259,5 +276,22 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	if !foundLocalS7 {
 		t.Fatalf("expected local delivery copy of S7 in elena's inbox, got %+v", inbox)
+	}
+	// Verify domain_blocks, blocks, and pending follow_requests were imported.
+	dp, err := dst.GetDomainPolicy(ctx, "spam.example")
+	if err != nil || dp == nil || dp.Action != "block" || dp.Reason != "Known spam domain" {
+		t.Fatalf("expected domain block on spam.example, got %+v err=%v", dp, err)
+	}
+	blocked, err := dst.IsRemoteActorBlocked(ctx, "https://remote.example/users/HelperBot", "helperbot@remote.example")
+	if err != nil || !blocked {
+		t.Fatalf("expected HelperBot to be blocked, got blocked=%v err=%v", blocked, err)
+	}
+	adminActor, err := dst.GetActorByHandle(ctx, "admin")
+	if err != nil {
+		t.Fatalf("GetActorByHandle(admin): %v", err)
+	}
+	adminFollows, err := dst.ListFollows(ctx, adminActor.ID, "inbound", "pending")
+	if err != nil || len(adminFollows) != 1 || adminFollows[0].RemoteActorURI != "https://remote.example/users/Alex" {
+		t.Fatalf("expected 1 pending follow request on admin from Alex, got %+v err=%v", adminFollows, err)
 	}
 }

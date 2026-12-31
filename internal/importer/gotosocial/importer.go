@@ -50,18 +50,21 @@ var (
 
 // Report summarizes the outcome of a GoToSocial -> AegisPub import.
 type Report struct {
-	LocalActorsImported  int      `json:"local_actors_imported"`
-	AgentsImported       int      `json:"agents_imported"`
-	HumansImported       int      `json:"humans_imported"`
-	AvatarsImported      int      `json:"avatars_imported"`
+	LocalActorsImported     int      `json:"local_actors_imported"`
+	AgentsImported          int      `json:"agents_imported"`
+	HumansImported          int      `json:"humans_imported"`
+	AvatarsImported         int      `json:"avatars_imported"`
 	NotesImported           int      `json:"notes_imported"`
 	LocalDeliveriesImported int      `json:"local_deliveries_imported,omitempty"`
 	InboundNotesImported    int      `json:"inbound_notes_imported"`
-	AttachmentsImported  int      `json:"attachments_imported"`
-	RetiredImported      int      `json:"retired_handles_imported"`
-	RemoteActorsImported int      `json:"remote_actors_imported"`
-	FollowsImported      int      `json:"follows_imported"`
-	Skipped              []string `json:"skipped,omitempty"`
+	AttachmentsImported     int      `json:"attachments_imported"`
+	RetiredImported         int      `json:"retired_handles_imported"`
+	RemoteActorsImported    int      `json:"remote_actors_imported"`
+	FollowsImported         int      `json:"follows_imported"`
+	FollowRequestsImported  int      `json:"follow_requests_imported,omitempty"`
+	AccountBlocksImported   int      `json:"account_blocks_imported,omitempty"`
+	DomainBlocksImported    int      `json:"domain_blocks_imported,omitempty"`
+	Skipped                 []string `json:"skipped,omitempty"`
 }
 
 // Options configures optional GoToSocial migration features (such as local avatar storage).
@@ -334,6 +337,169 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	}
 	if err := fRows.Err(); err != nil {
 		return rep, err
+	}
+
+	// 3b. Import pending follow_requests (for locked accounts or unaccepted outbound follows),
+	// domain_blocks, and remote account blocks when present in the GoToSocial schema.
+	if hasTable(ctx, src, "follow_requests") {
+		frRows, err := src.QueryContext(ctx, `SELECT account_id, target_account_id, uri, created_at, updated_at FROM follow_requests`)
+		if err != nil {
+			return rep, fmt.Errorf("query gotosocial follow_requests: %w", err)
+		}
+		for frRows.Next() {
+			var srcAcct, tgtAcct, uri string
+			var frCreated, frUpdated sql.NullTime
+			if err := frRows.Scan(&srcAcct, &tgtAcct, &uri, &frCreated, &frUpdated); err != nil {
+				frRows.Close()
+				return rep, err
+			}
+			var createdAt, updatedAt time.Time
+			if frCreated.Valid {
+				createdAt = frCreated.Time.UTC()
+			}
+			if frUpdated.Valid {
+				updatedAt = frUpdated.Time.UTC()
+			}
+			srcURI := gtsIDToRemoteURI[srcAcct]
+			if srcURI == "" {
+				srcURI = gtsIDToLocalURI[srcAcct]
+			}
+			tgtURI := gtsIDToRemoteURI[tgtAcct]
+			if tgtURI == "" {
+				tgtURI = gtsIDToLocalURI[tgtAcct]
+			}
+			if localID, ok := gtsIDToLocalID[tgtAcct]; ok && srcURI != "" && !inboundFollows[localID+"\x00"+srcURI] {
+				if err := dst.UpsertFollow(ctx, &store.Follow{
+					ID:             uuid.NewString(),
+					LocalActorID:   localID,
+					RemoteActorURI: srcURI,
+					Direction:      "inbound",
+					ActivityURI:    uri,
+					State:          "pending",
+					CreatedAt:      createdAt,
+					UpdatedAt:      updatedAt,
+				}); err == nil {
+					rep.FollowRequestsImported++
+				}
+			}
+			if localID, ok := gtsIDToLocalID[srcAcct]; ok && tgtURI != "" && !outboundFollows[localID+"\x00"+tgtURI] {
+				if err := dst.UpsertFollow(ctx, &store.Follow{
+					ID:             uuid.NewString(),
+					LocalActorID:   localID,
+					RemoteActorURI: tgtURI,
+					Direction:      "outbound",
+					ActivityURI:    uri,
+					State:          "pending",
+					CreatedAt:      createdAt,
+					UpdatedAt:      updatedAt,
+				}); err == nil {
+					rep.FollowRequestsImported++
+				}
+			}
+		}
+		frRows.Close()
+		if err := frRows.Err(); err != nil {
+			return rep, err
+		}
+	}
+
+	if hasTable(ctx, src, "domain_blocks") {
+		dbRows, err := src.QueryContext(ctx, `SELECT domain, COALESCE(public_comment, ''), COALESCE(private_comment, ''), created_at FROM domain_blocks`)
+		if err != nil {
+			return rep, fmt.Errorf("query gotosocial domain_blocks: %w", err)
+		}
+		seenDomains := map[string]bool{}
+		for dbRows.Next() {
+			var domain, pubComment, privComment string
+			var dbCreated sql.NullTime
+			if err := dbRows.Scan(&domain, &pubComment, &privComment, &dbCreated); err != nil {
+				dbRows.Close()
+				return rep, err
+			}
+			cleanDomain := strings.ToLower(strings.TrimSpace(domain))
+			if cleanDomain == "" || seenDomains[cleanDomain] {
+				continue
+			}
+			reason := strings.TrimSpace(pubComment)
+			if reason == "" {
+				reason = strings.TrimSpace(privComment)
+			}
+			if reason == "" {
+				reason = "imported_from_gotosocial"
+			}
+			var createdAt time.Time
+			if dbCreated.Valid {
+				createdAt = dbCreated.Time.UTC()
+			}
+			if err := dst.UpsertDomainPolicy(ctx, &store.DomainPolicy{
+				Domain:    cleanDomain,
+				Action:    "block",
+				Reason:    reason,
+				CreatedAt: createdAt,
+			}); err == nil {
+				seenDomains[cleanDomain] = true
+				rep.DomainBlocksImported++
+			}
+		}
+		dbRows.Close()
+		if err := dbRows.Err(); err != nil {
+			return rep, err
+		}
+	}
+
+	if hasTable(ctx, src, "blocks") {
+		bRows, err := src.QueryContext(ctx, `
+			SELECT COALESCE(a.uri, ''), COALESCE(a.username, ''), COALESCE(a.domain, ''), b.created_at
+			FROM blocks b
+			JOIN accounts a ON a.id = b.target_account_id
+			WHERE a.domain IS NOT NULL AND a.domain != ''
+			ORDER BY b.created_at ASC`)
+		if err != nil {
+			return rep, fmt.Errorf("query gotosocial blocks: %w", err)
+		}
+		seenBlockedURIs := map[string]bool{}
+		for bRows.Next() {
+			var uri, username, domain string
+			var bCreated sql.NullTime
+			if err := bRows.Scan(&uri, &username, &domain, &bCreated); err != nil {
+				bRows.Close()
+				return rep, err
+			}
+			cleanURI := strings.TrimSpace(uri)
+			cleanUser := strings.ToLower(strings.TrimSpace(username))
+			cleanDom := strings.ToLower(strings.TrimSpace(domain))
+			handle := ""
+			if cleanUser != "" && cleanDom != "" {
+				handle = cleanUser + "@" + cleanDom
+			}
+			if cleanURI == "" && handle == "" {
+				continue
+			}
+			dedupKey := cleanURI
+			if dedupKey == "" {
+				dedupKey = "@" + handle
+			}
+			if seenBlockedURIs[dedupKey] {
+				continue
+			}
+			var createdAt time.Time
+			if bCreated.Valid {
+				createdAt = bCreated.Time.UTC()
+			}
+			if err := dst.UpsertBlockedActor(ctx, &store.BlockedActor{
+				ActorURI:  cleanURI,
+				Handle:    handle,
+				Reason:    "imported_from_gotosocial",
+				CreatedAt: createdAt,
+			}); err == nil {
+				seenBlockedURIs[dedupKey] = true
+				rep.AccountBlocksImported++
+			}
+		}
+		bRows.Close()
+		if err := bRows.Err(); err != nil {
+			return rep, err
+		}
 	}
 
 	// 4. Import avatars from local GoToSocial storage if --storage-dir was provided.
@@ -821,6 +987,16 @@ func convertPublicKey(raw string) (string, error) {
 		return "", err
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})), nil
+}
+
+func hasTable(ctx context.Context, db *sql.DB, tableName string) bool {
+	var exists bool
+	err := db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.tables
+			WHERE table_schema = 'public' AND table_name = $1
+		)`, tableName).Scan(&exists)
+	return err == nil && exists
 }
 
 // parsePGArray parses Postgres text-array output like {a,b} or {"a","b"} (URIs contain no commas).
