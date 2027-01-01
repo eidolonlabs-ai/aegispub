@@ -348,3 +348,204 @@ func TestAPI_DecideDraftApprovedNoDoublePublishAndMultipartUploadCleanup(t *test
 		t.Fatalf("expected 201 for multipart upload, got %d: %s", resp.StatusCode, respBody)
 	}
 }
+
+func TestAPI_CursorValidationDraftEditMentionsAndErrorMapping(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-m7-m9",
+		DisplayName: "Sponsor M7 M9",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	provisionActor := func(handle string, pol *store.GovernancePolicy) (*store.Actor, string) {
+		t.Helper()
+		payload := map[string]any{
+			"handle":       handle,
+			"kind":         "agent",
+			"display_name": handle,
+			"sponsor_id":   "sp-m7-m9",
+			"mint_token":   true,
+		}
+		if pol != nil {
+			payload["governance"] = pol
+		}
+		r, b := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, payload)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("provision %s failed: %d %s", handle, r.StatusCode, b)
+		}
+		var out struct {
+			Actor       store.Actor `json:"actor"`
+			AccessToken string      `json:"access_token"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		return &out.Actor, out.AccessToken
+	}
+
+	supPol := store.DefaultAgentGovernance()
+	supPol.AutonomyMode = "supervised"
+	supPol.AllowColdDMs = true
+	supActor, supTok := provisionActor("sup_edit", &supPol)
+	aliceActor, _ := provisionActor("alice_recv", nil)
+	bobActor, _ := provisionActor("bob_removed", nil)
+
+	// --- 1. Query param validation & before_uri cursor pagination (M9, L3) ---
+	baseTime := time.Date(2026, 8, 2, 10, 0, 0, 123456000, time.UTC)
+	convA := "https://remote.example/notes/tie-a"
+	convB := "https://remote.example/notes/tie-b"
+	for _, n := range []*store.Note{
+		{
+			ID: "tie-1", URI: convA, ActorURI: "https://remote.example/users/x",
+			RecipientActorID: supActor.ID, Direction: "inbound", Visibility: "direct",
+			ConversationURI: convA, DirectlyAddressed: true,
+			ContentText: "@sup_edit hello A", Mentions: []string{inst.cfg.FullHandle("sup_edit")},
+			CreatedAt: baseTime,
+		},
+		{
+			ID: "tie-2", URI: convB, ActorURI: "https://remote.example/users/y",
+			RecipientActorID: supActor.ID, Direction: "inbound", Visibility: "direct",
+			ConversationURI: convB, DirectlyAddressed: true,
+			ContentText: "@sup_edit hello B", Mentions: []string{inst.cfg.FullHandle("sup_edit")},
+			CreatedAt: baseTime,
+		},
+	} {
+		if err := inst.store.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// since_id without since -> 400
+	if r, b := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/sup_edit/inbox?since_id=tie-1", supTok, nil); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for since_id without since, got %d: %s", r.StatusCode, b)
+	}
+	// before_uri without before -> 400
+	if r, b := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/sup_edit/conversations?before_uri="+url.QueryEscape(convB), supTok, nil); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for before_uri without before, got %d: %s", r.StatusCode, b)
+	}
+	// Invalid/out-of-range limit on inbox & conversations -> 400
+	for _, badLim := range []string{"abc", "0", "-5", "101"} {
+		if r, b := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/sup_edit/inbox?limit="+badLim, supTok, nil); r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("inbox?limit=%s: expected 400, got %d: %s", badLim, r.StatusCode, b)
+		}
+		if r, b := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/sup_edit/conversations?limit="+badLim, supTok, nil); r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("conversations?limit=%s: expected 400, got %d: %s", badLim, r.StatusCode, b)
+		}
+	}
+	// before + before_uri cursor tie-breaking on conversations
+	r, b := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/sup_edit/conversations?limit=1", supTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("conversations page 1 failed: %d %s", r.StatusCode, b)
+	}
+	var cPage1 struct {
+		Conversations []store.ConversationSummary `json:"conversations"`
+	}
+	if err := json.Unmarshal(b, &cPage1); err != nil {
+		t.Fatal(err)
+	}
+	if len(cPage1.Conversations) != 1 || cPage1.Conversations[0].ConversationURI != convB {
+		t.Fatalf("expected conversations page 1 = [convB], got %+v", cPage1.Conversations)
+	}
+	q := url.Values{}
+	q.Set("limit", "1")
+	q.Set("before", cPage1.Conversations[0].LastCreatedAt.UTC().Format(time.RFC3339Nano))
+	q.Set("before_uri", cPage1.Conversations[0].ConversationURI)
+	r, b = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/sup_edit/conversations?"+q.Encode(), supTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("conversations page 2 failed: %d %s", r.StatusCode, b)
+	}
+	var cPage2 struct {
+		Conversations []store.ConversationSummary `json:"conversations"`
+	}
+	if err := json.Unmarshal(b, &cPage2); err != nil {
+		t.Fatal(err)
+	}
+	if len(cPage2.Conversations) != 1 || cPage2.Conversations[0].ConversationURI != convA {
+		t.Fatalf("expected conversations page 2 = [convA], got %+v", cPage2.Conversations)
+	}
+
+	// --- 2. handleDecideDraft edited_content does not resurrect removed @mentions (M7) ---
+	aliceHandle := inst.cfg.FullHandle(aliceActor.Handle)
+	bobHandle := inst.cfg.FullHandle(bobActor.Handle)
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_edit/notes", supTok, map[string]any{
+		"content":    "Hello " + aliceHandle + " and " + bobHandle,
+		"visibility": "public",
+	})
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 draft queued, got %d: %s", r.StatusCode, b)
+	}
+	var d1 struct {
+		Draft store.DraftNote `json:"draft"`
+	}
+	if err := json.Unmarshal(b, &d1); err != nil {
+		t.Fatal(err)
+	}
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+d1.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision":       "approve",
+		"edited_content": "Hello " + aliceHandle + " only",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 approving edited draft, got %d: %s", r.StatusCode, b)
+	}
+	var dec1 struct {
+		Note store.Note `json:"note"`
+	}
+	if err := json.Unmarshal(b, &dec1); err != nil {
+		t.Fatal(err)
+	}
+	if len(dec1.Note.Mentions) != 1 || dec1.Note.Mentions[0] != aliceHandle {
+		t.Fatalf("expected mentions to contain only %s (not removed %s), got %+v", aliceHandle, bobHandle, dec1.Note.Mentions)
+	}
+
+	// --- 3. handleDecideDraft error mapping (400 validation, 403 governance) + claim release (M7) ---
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_edit/notes", supTok, map[string]any{
+		"content":    "Secret DM to " + aliceHandle,
+		"visibility": "direct",
+	})
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for direct draft, got %d: %s", r.StatusCode, b)
+	}
+	var d2 struct {
+		Draft store.DraftNote `json:"draft"`
+	}
+	if err := json.Unmarshal(b, &d2); err != nil {
+		t.Fatal(err)
+	}
+	// Editing away the only recipient on a direct draft must return 400 Bad Request (not 403) and release the claim.
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+d2.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision":       "approve",
+		"edited_content": "No mentions left here",
+	})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for validation error on edited direct draft, got %d: %s", r.StatusCode, b)
+	}
+	// Pause actor so governance denies publishing -> must return 403 Forbidden and release the claim.
+	if pr, pb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_edit/pause", inst.admin, nil); pr.StatusCode != http.StatusOK {
+		t.Fatalf("pause failed: %d %s", pr.StatusCode, pb)
+	}
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+d2.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision": "approve",
+	})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for governance denial on paused actor draft, got %d: %s", r.StatusCode, b)
+	}
+	// Resume actor and approve -> must succeed with 200 OK (proving claim was released on both prior failures).
+	if rr, rb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_edit/resume", inst.admin, nil); rr.StatusCode != http.StatusOK {
+		t.Fatalf("resume failed: %d %s", rr.StatusCode, rb)
+	}
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+d2.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision": "approve",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 approving draft after claim release + resume, got %d: %s", r.StatusCode, b)
+	}
+
+	// --- 4. Suspend sponsor succeeds cleanly (exercising InvalidateSigningKeyCache path) ---
+	if sr, sb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/sponsors/sp-m7-m9/suspend", inst.admin, map[string]any{"reason": "audit"}); sr.StatusCode != http.StatusOK {
+		t.Fatalf("suspend sponsor failed: %d %s", sr.StatusCode, sb)
+	}
+}

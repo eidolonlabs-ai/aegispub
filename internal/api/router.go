@@ -1619,6 +1619,9 @@ func (s *Server) handleSuspendSponsor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
+	if s.AP != nil {
+		s.AP.InvalidateSigningKeyCache()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "suspended", "agents_suspended": n})
 }
 
@@ -1980,6 +1983,9 @@ func (s *Server) handleRetireActor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor.Status = "retired"
+	if s.AP != nil {
+		s.AP.InvalidateSigningKeyCache()
+	}
 	if err := s.Store.RevokeActorTokens(r.Context(), actor.ID); err != nil {
 		slog.ErrorContext(r.Context(), "failed to revoke actor tokens on retire",
 			"actor_id", actor.ID,
@@ -2043,6 +2049,9 @@ func (s *Server) setActorStatus(w http.ResponseWriter, r *http.Request, status, 
 		return
 	}
 	actor.Status = status
+	if s.AP != nil {
+		s.AP.InvalidateSigningKeyCache()
+	}
 	if status == "active" {
 		_ = s.Store.ReleaseDeferredDeliveries(r.Context(), actor.ID)
 		s.AP.WakeDelivery()
@@ -2313,9 +2322,21 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		since = parsed
 	}
 	sinceID := strings.TrimSpace(r.URL.Query().Get("since_id"))
+	if sinceID != "" && since.IsZero() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "since_id_requires_since"})
+		return
+	}
 	rawIncludeFollowed := strings.TrimSpace(r.URL.Query().Get("include_followed"))
 	includeFollowed := strings.EqualFold(rawIncludeFollowed, "true") || rawIncludeFollowed == "1"
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit := 0
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 || parsed > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_limit"})
+			return
+		}
+		limit = parsed
+	}
 	notes, err := s.Store.ListInboxNotesWithOptions(r.Context(), store.InboxQuery{
 		RecipientActorID:      actor.ID,
 		DirectlyAddressedOnly: !includeFollowed,
@@ -2362,8 +2383,21 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		}
 		before = parsed
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	convs, err := s.Store.ListConversations(r.Context(), actor.ID, limit, before)
+	beforeURI := strings.TrimSpace(r.URL.Query().Get("before_uri"))
+	if beforeURI != "" && before.IsZero() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "before_uri_requires_before"})
+		return
+	}
+	limit := 0
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 || parsed > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_limit"})
+			return
+		}
+		limit = parsed
+	}
+	convs, err := s.Store.ListConversationsWithCursor(r.Context(), actor.ID, limit, before, beforeURI)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -2691,10 +2725,30 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "draft already decided"})
 			return
 		}
+		releaseClaim := func() {
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			var relErr error
+			if !p.IsAdmin && p.SponsorID != "" {
+				relErr = s.Store.WithSponsorScope(relCtx, p.SponsorID, func(ctx context.Context) error {
+					return s.Store.ReleaseDraftClaim(ctx, draft.ID, claimToken)
+				})
+			} else {
+				relErr = s.Store.ReleaseDraftClaim(relCtx, draft.ID, claimToken)
+			}
+			if relErr != nil {
+				slog.WarnContext(relCtx, "failed to release draft approval claim",
+					"draft_id", draft.ID,
+					"error", relErr,
+				)
+			}
+		}
 		content := draft.ContentText
-		if strings.TrimSpace(req.EditedContent) != "" {
-			content = strings.TrimSpace(req.EditedContent)
+		mentions := draft.Mentions
+		if edited := strings.TrimSpace(req.EditedContent); edited != "" {
+			content = edited
 			draft.ContentText = content
+			mentions = nil
 		}
 		var actor *store.Actor
 		err = runScoped(func(ctx context.Context) error {
@@ -2703,9 +2757,7 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 			return innerErr
 		})
 		if err != nil {
-			_ = runScoped(func(ctx context.Context) error {
-				return s.Store.ReleaseDraftClaim(ctx, draft.ID, claimToken)
-			})
+			releaseClaim()
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "actor_not_found"})
 			return
 		}
@@ -2714,15 +2766,19 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 			ContentText:  content,
 			SummaryCW:    draft.SummaryCW,
 			InReplyToURI: draft.InReplyToURI,
-			Mentions:     draft.Mentions,
+			Mentions:     mentions,
 			MediaIDs:     draft.MediaIDs,
 			SkipApproval: true,
 		})
 		if err != nil {
-			_ = runScoped(func(ctx context.Context) error {
-				return s.Store.ReleaseDraftClaim(ctx, draft.ID, claimToken)
-			})
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+			releaseClaim()
+			status := http.StatusBadRequest
+			if errors.Is(err, governance.ErrForbidden) {
+				status = http.StatusForbidden
+			} else if strings.HasPrefix(err.Error(), "resolve direct message recipient ") {
+				status = http.StatusBadGateway
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		draft.Status = "approved"
@@ -2734,18 +2790,22 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		}
 		updateCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
+		var updated bool
 		var updateErr error
 		if !p.IsAdmin && p.SponsorID != "" {
 			updateErr = s.Store.WithSponsorScope(updateCtx, p.SponsorID, func(ctx context.Context) error {
-				return s.Store.UpdateDraftNote(ctx, draft)
+				var innerErr error
+				updated, innerErr = s.Store.UpdateDraftNoteClaimed(ctx, draft, claimToken)
+				return innerErr
 			})
 		} else {
-			updateErr = s.Store.UpdateDraftNote(updateCtx, draft)
+			updated, updateErr = s.Store.UpdateDraftNoteClaimed(updateCtx, draft, claimToken)
 		}
-		if updateErr != nil {
+		if updateErr != nil || !updated {
 			slog.ErrorContext(updateCtx, "failed to update approved draft after note publish",
 				"draft_id", draft.ID,
 				"published_note_id", draft.PublishedNoteID,
+				"claim_matched", updated,
 				"error", updateErr,
 			)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{

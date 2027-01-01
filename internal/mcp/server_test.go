@@ -837,3 +837,348 @@ func TestMCPMultiChatReadThreadConversationsInboxAndNotifications(t *testing.T) 
 		t.Fatalf("expected invalid since to error, got isErr=%v txt=%q", isErr, txt)
 	}
 }
+
+func TestMCP_ReadThreadScopeJSONRPC20BatchAndCursors(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:                 "http",
+		HostDomain:             "local.test",
+		AccountDomain:          "local.test",
+		AdminAPIKey:            "admin-key",
+		InstanceName:           "MCP Spec Test",
+		AllowPrivateFederation: true,
+	}
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	wh := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	ap := activitypub.NewService(st, cfg, sealer, gov, wh, nil)
+	srv := mcp.NewServer(st, cfg, authn, gov, ap, nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-spec", DisplayName: "Spec", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	aria, err := gov.ProvisionActor(ctx, "req-aria", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle:    "aria",
+		Kind:      "agent",
+		SponsorID: "sp-spec",
+		MintToken: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postOnlyTok, postOnlyHash, err := crypto.GenerateBearerToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateActorToken(ctx, &store.ActorToken{
+		ID:        "tok-spec-post-only",
+		ActorID:   aria.Actor.ID,
+		Name:      "post-only",
+		TokenHash: postOnlyHash,
+		Scopes:    []string{"post"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	postRaw := func(token, rawBody string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(rawBody))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	callTool := func(token, tool string, args map[string]any) (string, bool) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tool, "arguments": args},
+		})
+		rec := postRaw(token, string(payload))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200 from tools/call, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		txt := ""
+		if len(out.Result.Content) > 0 {
+			txt = out.Result.Content[0].Text
+		}
+		return txt, out.Result.IsError
+	}
+
+	// --- 1. H1: read_thread requires read_inbox scope for private threads and dynamic description ---
+	baseTime := time.Date(2026, 8, 1, 12, 0, 0, 500000000, time.UTC)
+	pubURI := cfg.NoteURI("aria", "pub-1")
+	dmURI := "https://remote.example/notes/dm-scoped"
+	follURI := "https://remote.example/notes/foll-scoped"
+	for _, n := range []*store.Note{
+		{
+			ID: "pub-1", URI: pubURI, ActorURI: cfg.ActorURI("aria"),
+			LocalActorID: aria.Actor.ID, Direction: "outbound", Visibility: "public",
+			ConversationURI: pubURI, ContentText: "public hello", CreatedAt: baseTime,
+		},
+		{
+			ID: "dm-s1", URI: dmURI, ActorURI: "https://remote.example/users/alice",
+			RecipientActorID: aria.Actor.ID, Direction: "inbound", Visibility: "direct",
+			ConversationURI: dmURI, DirectlyAddressed: true,
+			ContentText: "@aria@local.test private dm", Mentions: []string{"@aria@local.test"},
+			CreatedAt: baseTime,
+		},
+		{
+			ID: "foll-s1", URI: follURI, ActorURI: "https://remote.example/users/bob",
+			RecipientActorID: aria.Actor.ID, Direction: "inbound", Visibility: "followers",
+			ConversationURI: follURI, DirectlyAddressed: true,
+			ContentText: "@aria@local.test followers only", Mentions: []string{"@aria@local.test"},
+			CreatedAt: baseTime,
+		},
+	} {
+		if err := st.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// tools/list description for read_thread must only advertise private threads when read_inbox scope is present.
+	getReadThreadDesc := func(token string) string {
+		t.Helper()
+		rec := postRaw(token, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tools/list failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Result struct {
+				Tools []struct {
+					Name        string `json:"name"`
+					Description string `json:"description"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, td := range out.Result.Tools {
+			if td.Name == "read_thread" {
+				return td.Description
+			}
+		}
+		t.Fatal("read_thread tool not found in tools/list")
+		return ""
+	}
+	if desc := getReadThreadDesc(postOnlyTok); strings.Contains(desc, "direct or followers-only") {
+		t.Fatalf("post-only token must not advertise direct/followers thread access in read_thread description: %q", desc)
+	}
+	if desc := getReadThreadDesc(aria.AccessToken); !strings.Contains(desc, "direct or followers-only") {
+		t.Fatalf("full-scope token should advertise direct/followers thread access in read_thread description: %q", desc)
+	}
+
+	// post-only token cannot read DM or followers threads, but CAN still read public threads.
+	for _, privURI := range []string{dmURI, follURI} {
+		if txt, isErr := callTool(postOnlyTok, "read_thread", map[string]any{"note_uri": privURI}); !isErr || !strings.Contains(txt, "not found") {
+			t.Fatalf("expected post-only read_thread(%s) to hide private thread, got isErr=%v txt=%q", privURI, isErr, txt)
+		}
+	}
+	if txt, isErr := callTool(postOnlyTok, "read_thread", map[string]any{"note_uri": pubURI}); isErr || !strings.Contains(txt, "public hello") {
+		t.Fatalf("expected post-only read_thread(public) to succeed, got isErr=%v txt=%q", isErr, txt)
+	}
+	if txt, isErr := callTool(aria.AccessToken, "read_thread", map[string]any{"note_uri": dmURI}); isErr || !strings.Contains(txt, "private dm") {
+		t.Fatalf("expected read_inbox token read_thread(dm) to succeed, got isErr=%v txt=%q", isErr, txt)
+	}
+
+	// --- 2. M2: JSON-RPC 2.0 compliance & batch arrays ---
+	// 2a. Explicit "id": null is a request (NOT a notification) and returns "id": null.
+	{
+		rec := postRaw("", `{"jsonrpc":"2.0","id":null,"method":"ping"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for id:null ping, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		idVal, hasID := m["id"]
+		if !hasID || idVal != nil {
+			t.Fatalf("expected explicit id:null in response, got %s", rec.Body.String())
+		}
+		if _, hasResult := m["result"]; !hasResult {
+			t.Fatalf("expected result in id:null ping response, got %s", rec.Body.String())
+		}
+	}
+
+	// 2b. Parse error (-32700) and auth error (-32001) include explicit "id": null.
+	{
+		rec := postRaw("", `{not valid json`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on parse error, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		if idVal, hasID := m["id"]; !hasID || idVal != nil {
+			t.Fatalf("expected explicit id:null on -32700 error, got %s", rec.Body.String())
+		}
+	}
+	{
+		rec := postRaw("bad-token-xyz", `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on bad token, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		if idVal, hasID := m["id"]; !hasID || idVal != nil {
+			t.Fatalf("expected explicit id:null on -32001 error, got %s", rec.Body.String())
+		}
+	}
+
+	// 2c. Invalid jsonrpc version or missing method without id returns -32600 (NOT 202 Accepted).
+	for _, badBody := range []string{
+		`{"jsonrpc":"1.0","method":"ping"}`,
+		`{"jsonrpc":"2.0"}`,
+		`{"jsonrpc":"2.0","id":7,"method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":null,"method":"notifications/progress"}`,
+	} {
+		rec := postRaw("", badBody)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "-32600") {
+			t.Fatalf("expected 200 with -32600 for %s, got %d: %s", badBody, rec.Code, rec.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasID := m["id"]; !hasID {
+			t.Fatalf("expected id field present on -32600 error for %s, got %s", badBody, rec.Body.String())
+		}
+	}
+
+	// 2d. Empty batch [] returns -32600 with id: null.
+	{
+		rec := postRaw("", "  []  ")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "-32600") {
+			t.Fatalf("expected 200 with -32600 for empty batch [], got %d: %s", rec.Code, rec.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		if idVal, hasID := m["id"]; !hasID || idVal != nil {
+			t.Fatalf("expected explicit id:null on empty batch error, got %s", rec.Body.String())
+		}
+	}
+
+	// 2e. Batch of all notifications returns 202 Accepted with empty body.
+	{
+		rec := postRaw("", `[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"notifications/cancelled"}]`)
+		if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+			t.Fatalf("expected 202 with empty body for all-notification batch, got %d %q", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2f. Mixed batch processes elements in order and omits notifications from response array.
+	{
+		batchBody := `[
+			{"jsonrpc":"2.0","id":1,"method":"ping"},
+			{"jsonrpc":"2.0","method":"notifications/initialized"},
+			{"jsonrpc":"2.0","id":null,"method":"ping"},
+			123,
+			{"jsonrpc":"2.0","id":"x","method":"no/such/method"}
+		]`
+		rec := postRaw("", batchBody)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for mixed batch, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resps []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resps); err != nil {
+			t.Fatalf("expected JSON array for mixed batch, got %s: %v", rec.Body.String(), err)
+		}
+		if len(resps) != 4 {
+			t.Fatalf("expected 4 responses (notification omitted), got %d: %s", len(resps), rec.Body.String())
+		}
+		if resps[0]["id"] != float64(1) || resps[0]["result"] == nil {
+			t.Fatalf("unexpected batch resp[0]: %+v", resps[0])
+		}
+		if idVal, hasID := resps[1]["id"]; !hasID || idVal != nil || resps[1]["result"] == nil {
+			t.Fatalf("unexpected batch resp[1]: %+v", resps[1])
+		}
+		if errObj, _ := resps[2]["error"].(map[string]any); errObj == nil || errObj["code"] != float64(-32600) {
+			t.Fatalf("unexpected batch resp[2]: %+v", resps[2])
+		}
+		if errObj, _ := resps[3]["error"].(map[string]any); resps[3]["id"] != "x" || errObj == nil || errObj["code"] != float64(-32601) {
+			t.Fatalf("unexpected batch resp[3]: %+v", resps[3])
+		}
+	}
+
+	// --- 3. M9 & L3: cursor & param validation ---
+	// 3a. read_my_inbox rejects since_id without since.
+	if txt, isErr := callTool(aria.AccessToken, "read_my_inbox", map[string]any{"since_id": "dm-s1"}); !isErr || !strings.Contains(txt, "since_id requires since") {
+		t.Fatalf("expected since_id without since to fail, got isErr=%v txt=%q", isErr, txt)
+	}
+
+	// 3b. list_conversations rejects before_uri without before.
+	if txt, isErr := callTool(aria.AccessToken, "list_conversations", map[string]any{"before_uri": dmURI}); !isErr || !strings.Contains(txt, "before_uri requires before") {
+		t.Fatalf("expected before_uri without before to fail, got isErr=%v txt=%q", isErr, txt)
+	}
+
+	// 3c. list_conversations with (before, before_uri) tie-breaks equal timestamps without skipping.
+	// Both dmURI (".../dm-scoped") and follURI (".../foll-scoped") share baseTime; follURI > dmURI lexicographically.
+	page1Txt, isErr := callTool(aria.AccessToken, "list_conversations", map[string]any{"limit": 1})
+	if isErr {
+		t.Fatalf("list_conversations page 1 failed: %s", page1Txt)
+	}
+	var page1 struct {
+		Conversations []struct {
+			ConversationURI string `json:"conversation_uri"`
+			LastCreatedAt   string `json:"last_created_at"`
+		} `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(page1Txt), &page1); err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Conversations) != 1 || page1.Conversations[0].ConversationURI != follURI {
+		t.Fatalf("expected page 1 to return [follURI], got %+v", page1.Conversations)
+	}
+	page2Txt, isErr := callTool(aria.AccessToken, "list_conversations", map[string]any{
+		"limit":      1,
+		"before":     page1.Conversations[0].LastCreatedAt,
+		"before_uri": page1.Conversations[0].ConversationURI,
+	})
+	if isErr {
+		t.Fatalf("list_conversations page 2 failed: %s", page2Txt)
+	}
+	var page2 struct {
+		Conversations []struct {
+			ConversationURI string `json:"conversation_uri"`
+		} `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(page2Txt), &page2); err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Conversations) != 1 || page2.Conversations[0].ConversationURI != dmURI {
+		t.Fatalf("expected page 2 with (before, before_uri) to return [dmURI], got %+v", page2.Conversations)
+	}
+}
