@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +132,36 @@ func TestRound3_H1_ZonedIPv6AndTranslationPrefixes(t *testing.T) {
 		if err := ValidateIP(netip.MustParseAddr(pub), nil); err != nil {
 			t.Errorf("expected public IPv6 %s allowed, got: %v", pub, err)
 		}
+	}
+}
+
+func TestRound4_M2_NewSafeClientBlocksZonedIPv6URLAndRedirect(t *testing.T) {
+	// 1. Direct request to a zoned IPv6 literal must be rejected before dialing.
+	client := NewSafeClient(Options{})
+	req, err := http.NewRequest(http.MethodGet, "https://[2001:4860:4860::8888%25eth0]/users/alice", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "zoned IPv6 host blocked") {
+		t.Fatalf("expected zoned IPv6 direct request to fail with 'zoned IPv6 host blocked', got resp=%v err=%v", resp, err)
+	}
+
+	// 2. Redirect to a zoned IPv6 literal must also be rejected in CheckRedirect.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://[2001:4860:4860::8888%25eth0]/final", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	allowPrivClient := NewSafeClient(Options{AllowPrivate: true})
+	resp2, err := allowPrivClient.Get(redirector.URL + "/start")
+	if resp2 != nil {
+		resp2.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "zoned IPv6 host blocked") {
+		t.Fatalf("expected redirect to zoned IPv6 to fail with 'zoned IPv6 host blocked', got resp=%v err=%v", resp2, err)
 	}
 }

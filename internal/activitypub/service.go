@@ -1436,7 +1436,7 @@ func (s *Service) SendUnfollow(ctx context.Context, actor *store.Actor, targetHa
 	}
 	if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
 		target, err := s.Store.GetActorByHandle(ctx, uHandle)
-		if err != nil || target == nil || target.Status != "active" {
+		if err != nil || target == nil {
 			return nil, fmt.Errorf("%w: local actor @%s not found", store.ErrNotFound, uHandle)
 		}
 		targetURI := s.Cfg.ActorURI(target.Handle)
@@ -1832,11 +1832,14 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		return
 	}
 
-	// Domain blocklist and per-host rate limit, checked before any remote key fetch (no amplification).
-	keyHost := ""
-	if u, err := url.Parse(parsedSig.KeyID); err == nil {
-		keyHost = u.Hostname()
+	// Validate HTTP Signature keyId upfront before touching domain policy, rate limiter,
+	// failed-key cache, or outbound key resolution.
+	keyURL, err := url.Parse(parsedSig.KeyID)
+	if err != nil || (keyURL.Scheme != "http" && keyURL.Scheme != "https") || keyURL.Host == "" || strings.Contains(keyURL.Host, "%") {
+		s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "invalid_key_id", "invalid HTTP Signature keyId", "key_id", parsedSig.KeyID)
+		return
 	}
+	keyHost := keyURL.Hostname()
 	if keyHost != "" {
 		if dp, err := s.Store.GetDomainPolicy(ctx, keyHost); err == nil && dp.Action == "block" {
 			s.rejectInbox(ctx, w, r, http.StatusForbidden, "domain_blocked", "domain defederated", "remote_host", keyHost, "key_id", parsedSig.KeyID)
@@ -2315,7 +2318,8 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		recipParent := s.visibleParentNoteForActor(ctx, recip.ID, inReplyTo)
 		anyStoredDirect := (storedParentForReply != nil && storedParentForReply.Visibility == "direct") ||
 			(recipParent != nil && recipParent.Visibility == "direct")
-		if recipParent != nil && !s.remoteAuthorizedForParent(ctx, remote, recipParent, vis) {
+		unauthorizedParent := recipParent != nil && !s.remoteAuthorizedForParent(ctx, remote, recipParent, vis)
+		if unauthorizedParent {
 			recipParent = nil
 		}
 		recipHopCount := 0
@@ -2335,8 +2339,23 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		switch {
 		case recipParent != nil && recipParent.ConversationURI != "":
 			recipConvURI = recipParent.ConversationURI
-		case rawConv != "" && conversationMatchesAuthority(rawConv, remote):
-			recipConvURI = rawConv
+		case !unauthorizedParent && !anyStoredDirect && rawConv != "" && conversationMatchesAuthority(rawConv, remote):
+			adoptRawConv := true
+			privConvNote, err := s.Store.FindPrivateConversationNote(ctx, rawConv)
+			if err == nil && privConvNote != nil {
+				if !s.remoteAuthorizedForParent(ctx, remote, privConvNote, vis) {
+					adoptRawConv = false
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				adoptRawConv = false
+			}
+			if adoptRawConv {
+				recipConvURI = rawConv
+			} else if s.isExternalHTTPURI(storedInReplyTo) {
+				recipConvURI = storedInReplyTo
+			} else {
+				recipConvURI = noteURI
+			}
 		case s.isExternalHTTPURI(storedInReplyTo):
 			recipConvURI = storedInReplyTo
 		default:
@@ -2440,6 +2459,9 @@ func (s *Service) handleInboundUpdate(ctx context.Context, remote *store.RemoteA
 			// Refresh the cached remote actor directly from its authoritative origin.
 			_, err := s.FetchRemoteActor(ctx, remote.URI, true)
 			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return err
+				}
 				if !isTransientResolveError(err) {
 					return nil
 				}
@@ -2504,6 +2526,9 @@ func (s *Service) handleInboundMove(ctx context.Context, remote *store.RemoteAct
 	// Per ActivityPub Move semantics, fetch target actor once and verify it lists remote.URI in alsoKnownAs.
 	doc, finalURL, err := s.fetchJSON(ctx, targetURI)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return err
+		}
 		if !isTransientResolveError(err) {
 			return nil
 		}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,6 +81,9 @@ func (t *schemeGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 	if t.requireHTTPS && req.URL.Scheme != "https" {
 		return nil, fmt.Errorf("ssrf: non-https scheme %q blocked", req.URL.Scheme)
 	}
+	if strings.Contains(req.URL.Host, "%") {
+		return nil, errors.New("ssrf: zoned IPv6 host blocked")
+	}
 	return t.next.RoundTrip(req)
 }
 
@@ -142,6 +146,9 @@ func NewSafeClient(opts Options) *http.Client {
 			}
 			if opts.RequireHTTPS && req.URL.Scheme != "https" {
 				return fmt.Errorf("ssrf: redirect to non-https scheme %q blocked", req.URL.Scheme)
+			}
+			if strings.Contains(req.URL.Host, "%") {
+				return errors.New("ssrf: zoned IPv6 host blocked")
 			}
 			// Strip HTTP Signature and Authorization headers on any redirect so signed
 			// outbound requests never send stale (request-target)/Host signatures or leak credentials.

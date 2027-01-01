@@ -3108,3 +3108,337 @@ func TestRound3_L2_SameHostDefaultPortNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestRound4_H2_InboundRawConvPrivateConversationCollisionGuard(t *testing.T) {
+	ctx := context.Background()
+	st, cfg, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r4-h2", DisplayName: "Sponsor R4", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "alice_r4", Kind: "agent", SponsorID: "sp-r4-h2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceURI := cfg.ActorURI(aliceProv.Actor.Handle)
+
+	bobRemote := &store.RemoteActor{
+		URI:      "https://bob.example/users/bob",
+		Handle:   "@bob@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/bob/inbox",
+	}
+	// Same remote domain as Bob!
+	malloryRemote := &store.RemoteActor{
+		URI:      "https://bob.example/users/mallory",
+		Handle:   "@mallory@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/mallory/inbox",
+	}
+	for _, ra := range []*store.RemoteActor{bobRemote, malloryRemote} {
+		if err := st.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed an inbound private DM from Bob to Alice with a conversation URI hosted on bob.example.
+	extDMURI := "https://bob.example/notes/dm-1"
+	extDMConv := "https://bob.example/contexts/secret-dm-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:                "ext-dm-r4-1",
+		URI:               extDMURI,
+		ActorURI:          bobRemote.URI,
+		RecipientActorID:  aliceProv.Actor.ID,
+		Direction:         "inbound",
+		Visibility:        "direct",
+		ConversationURI:   extDMConv,
+		DirectlyAddressed: true,
+		ContentText:       "@alice_r4@local.test secret DM",
+		Mentions:          []string{cfg.FullHandle(aliceProv.Actor.Handle)},
+		RawActivityJSON:   fmt.Sprintf(`{"type":"Create","actor":%q,"to":[%q]}`, bobRemote.URI, aliceURI),
+		CreatedAt:         time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Bob sends a PUBLIC reply with inReplyTo = extDM.URI and context = extDMConv.
+	// Must NOT inherit extDMConv or keep inReplyTo.
+	bobPubReplyURI := "https://bob.example/notes/bob-pub-reply-1"
+	if err := svc.handleInboundCreate(ctx, bobRemote, map[string]any{
+		"id":    "https://bob.example/acts/bob-pub-reply-1",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"object": map[string]any{
+			"id":           bobPubReplyURI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"inReplyTo":    extDMURI,
+			"context":      extDMConv,
+			"to":           []any{PublicCollection, aliceURI},
+			"content":      "<p>accidental public reply</p>",
+		},
+	}, aliceProv.Actor.Handle, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotBobPubReply, err := st.GetNoteByURIForRecipient(ctx, bobPubReplyURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBobPubReply.ConversationURI != bobPubReplyURI {
+		t.Fatalf("expected Bob public reply to fall back to noteURI %q, got %q", bobPubReplyURI, gotBobPubReply.ConversationURI)
+	}
+	if gotBobPubReply.InReplyToURI != "" {
+		t.Fatalf("expected Bob public reply InReplyToURI cleared, got %q", gotBobPubReply.InReplyToURI)
+	}
+
+	// 2. Bob sends a PUBLIC post WITHOUT inReplyTo carrying context = extDMConv.
+	// Must NOT adopt extDMConv.
+	bobPubNoReplyURI := "https://bob.example/notes/bob-pub-noreply-1"
+	if err := svc.handleInboundCreate(ctx, bobRemote, map[string]any{
+		"id":    "https://bob.example/acts/bob-pub-noreply-1",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"object": map[string]any{
+			"id":           bobPubNoReplyURI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"context":      extDMConv,
+			"to":           []any{PublicCollection, aliceURI},
+			"content":      "<p>public post reusing private context</p>",
+		},
+	}, aliceProv.Actor.Handle, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotBobPubNoReply, err := st.GetNoteByURIForRecipient(ctx, bobPubNoReplyURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBobPubNoReply.ConversationURI != bobPubNoReplyURI {
+		t.Fatalf("expected Bob public post without inReplyTo to fall back to noteURI %q, got %q", bobPubNoReplyURI, gotBobPubNoReply.ConversationURI)
+	}
+
+	// 3. Same-host stranger @mallory@bob.example sends a DM WITH inReplyTo = extDM.URI and context = extDMConv.
+	malloryWithReplyURI := "https://bob.example/notes/mallory-dm-reply-1"
+	if err := svc.handleInboundCreate(ctx, malloryRemote, map[string]any{
+		"id":    "https://bob.example/acts/mallory-dm-reply-1",
+		"type":  "Create",
+		"actor": malloryRemote.URI,
+		"object": map[string]any{
+			"id":           malloryWithReplyURI,
+			"type":         "Note",
+			"attributedTo": malloryRemote.URI,
+			"inReplyTo":    extDMURI,
+			"context":      extDMConv,
+			"to":           []any{aliceURI},
+			"content":      "<p>mallory splicing with inReplyTo</p>",
+		},
+	}, aliceProv.Actor.Handle, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotMalloryWithReply, err := st.GetNoteByURIForRecipient(ctx, malloryWithReplyURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMalloryWithReply.ConversationURI != malloryWithReplyURI {
+		t.Fatalf("expected Mallory DM with inReplyTo to fall back to noteURI %q, got %q", malloryWithReplyURI, gotMalloryWithReply.ConversationURI)
+	}
+	if gotMalloryWithReply.InReplyToURI != "" {
+		t.Fatalf("expected Mallory DM InReplyToURI cleared, got %q", gotMalloryWithReply.InReplyToURI)
+	}
+
+	// 4. Same-host stranger @mallory@bob.example sends a DM WITHOUT inReplyTo carrying context = extDMConv.
+	malloryNoReplyURI := "https://bob.example/notes/mallory-dm-noreply-1"
+	if err := svc.handleInboundCreate(ctx, malloryRemote, map[string]any{
+		"id":    "https://bob.example/acts/mallory-dm-noreply-1",
+		"type":  "Create",
+		"actor": malloryRemote.URI,
+		"object": map[string]any{
+			"id":           malloryNoReplyURI,
+			"type":         "Note",
+			"attributedTo": malloryRemote.URI,
+			"context":      extDMConv,
+			"to":           []any{aliceURI},
+			"content":      "<p>mallory splicing without inReplyTo</p>",
+		},
+	}, aliceProv.Actor.Handle, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotMalloryNoReply, err := st.GetNoteByURIForRecipient(ctx, malloryNoReplyURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMalloryNoReply.ConversationURI != malloryNoReplyURI {
+		t.Fatalf("expected Mallory DM without inReplyTo to fall back to noteURI %q, got %q", malloryNoReplyURI, gotMalloryNoReply.ConversationURI)
+	}
+
+	// 5. Authorized participant Bob sending a direct DM without inReplyTo carrying context = extDMConv still adopts extDMConv.
+	bobDMFollowupURI := "https://bob.example/notes/bob-dm-followup-1"
+	if err := svc.handleInboundCreate(ctx, bobRemote, map[string]any{
+		"id":    "https://bob.example/acts/bob-dm-followup-1",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"object": map[string]any{
+			"id":           bobDMFollowupURI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"context":      extDMConv,
+			"to":           []any{aliceURI},
+			"content":      "<p>authorized DM followup</p>",
+		},
+	}, aliceProv.Actor.Handle, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotBobFollowup, err := st.GetNoteByURIForRecipient(ctx, bobDMFollowupURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBobFollowup.ConversationURI != extDMConv {
+		t.Fatalf("expected authorized Bob DM followup to inherit %q, got %q", extDMConv, gotBobFollowup.ConversationURI)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRound4_M2_HandleInboxRejectsZonedIPv6KeyIDWithoutDialing(t *testing.T) {
+	_, _, _, svc := newTestService(t, "local.test", "local.test")
+
+	var dials int
+	svc.Client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dials++
+			return nil, fmt.Errorf("unexpected outbound dial to %s", r.URL.String())
+		}),
+	}
+
+	cases := []string{
+		"https://[2001:4860:4860::8888%25nonce1]/actor#k",
+		"ftp://remote.example/actor#k",
+		"not-a-url",
+	}
+	for _, keyID := range cases {
+		req := httptest.NewRequest(http.MethodPost, "https://local.test/inbox", strings.NewReader(`{"type":"Create"}`))
+		req.Header.Set("Signature", fmt.Sprintf(`keyId=%q,algorithm="rsa-sha256",headers="(request-target) host date",signature="AAAA"`, keyID))
+		rec := httptest.NewRecorder()
+
+		svc.HandleInbox(rec, req, "")
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("keyId=%q: expected 401 Unauthorized, got %d (%s)", keyID, rec.Code, rec.Body.String())
+		}
+		if _, cached := svc.failedKeys.Load(keyID); cached {
+			t.Fatalf("keyId=%q: expected invalid keyId NOT to pollute failedKeys cache", keyID)
+		}
+	}
+	if dials != 0 {
+		t.Fatalf("expected zero outbound dials for invalid/zoned keyIds, got %d", dials)
+	}
+}
+
+func TestRound4_M3_CanceledContextPreservedInMoveAndUpdate(t *testing.T) {
+	_, _, _, svc := newTestService(t, "local.test", "local.test")
+
+	blockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer blockSrv.Close()
+
+	remote := &store.RemoteActor{
+		URI:      blockSrv.URL + "/users/alice",
+		Handle:   "@alice@remote.test",
+		Domain:   "remote.test",
+		InboxURI: blockSrv.URL + "/users/alice/inbox",
+	}
+
+	// 1. handleInboundMove with canceled context must return context.Canceled, not nil.
+	moveCtx, cancelMove := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancelMove()
+	}()
+	moveErr := svc.handleInboundMove(moveCtx, remote, map[string]any{
+		"id":     blockSrv.URL + "/moves/1",
+		"type":   "Move",
+		"actor":  remote.URI,
+		"object": remote.URI,
+		"target": blockSrv.URL + "/users/alice-new",
+	})
+	if !errors.Is(moveErr, context.Canceled) {
+		t.Fatalf("expected handleInboundMove to return context.Canceled on shutdown, got %v", moveErr)
+	}
+
+	// 2. handleInboundUpdate with canceled context must return context.Canceled, not nil.
+	updCtx, cancelUpd := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancelUpd()
+	}()
+	updErr := svc.handleInboundUpdate(updCtx, remote, map[string]any{
+		"id":    blockSrv.URL + "/updates/1",
+		"type":  "Update",
+		"actor": remote.URI,
+		"object": map[string]any{
+			"id":   remote.URI,
+			"type": "Person",
+		},
+	})
+	if !errors.Is(updErr, context.Canceled) {
+		t.Fatalf("expected handleInboundUpdate to return context.Canceled on shutdown, got %v", updErr)
+	}
+}
+
+func TestRound4_L1_SendUnfollowAllowedForInactiveLocalActors(t *testing.T) {
+	ctx := context.Background()
+	st, cfg, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r4-l1", DisplayName: "Sponsor L1", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	followerProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "follower_l1", Kind: "agent", SponsorID: "sp-r4-l1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, status := range []string{"paused", "suspended", "retired"} {
+		handle := "target_" + status + "_l1"
+		targetProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+			Handle: handle, Kind: "agent", SponsorID: "sp-r4-l1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetFull := cfg.FullHandle(handle)
+		if _, err := svc.SendFollow(ctx, followerProv.Actor, targetFull); err != nil {
+			t.Fatalf("SendFollow active %s: %v", handle, err)
+		}
+		if err := st.UpdateActorStatus(ctx, targetProv.Actor.ID, status); err != nil {
+			t.Fatalf("UpdateActorStatus %s -> %s: %v", handle, status, err)
+		}
+
+		// SendUnfollow must still succeed after target becomes paused/suspended/retired.
+		if _, err := svc.SendUnfollow(ctx, followerProv.Actor, targetFull); err != nil {
+			t.Fatalf("expected SendUnfollow to succeed for %s local actor, got: %v", status, err)
+		}
+		if ok, _ := st.HasFollow(ctx, followerProv.Actor.ID, cfg.ActorURI(handle), "outbound"); ok {
+			t.Fatalf("expected outbound follow removed for %s local actor", status)
+		}
+		if ok, _ := st.HasFollow(ctx, targetProv.Actor.ID, cfg.ActorURI(followerProv.Actor.Handle), "inbound"); ok {
+			t.Fatalf("expected inbound follow removed for %s local actor", status)
+		}
+
+		// SendFollow must still reject inactive local actors.
+		if _, err := svc.SendFollow(ctx, followerProv.Actor, targetFull); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected SendFollow on %s local actor to return ErrNotFound, got: %v", status, err)
+		}
+	}
+
+	// Nonexistent local handle must still return store.ErrNotFound on SendUnfollow.
+	if _, err := svc.SendUnfollow(ctx, followerProv.Actor, "@does_not_exist@local.test"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected SendUnfollow on nonexistent local handle to return ErrNotFound, got: %v", err)
+	}
+}
