@@ -683,3 +683,202 @@ func TestEvaluateOutboundNoteRound2Hardening(t *testing.T) {
 		t.Fatalf("M6: expected reverse split-domain alias (@alice@ap.remote.test -> @alice@remote.test) to be denied, got dec=%+v err=%v", dec, err)
 	}
 }
+
+func TestEvaluateOutboundNoteRound3SplitDomainAndSelfChainedAntiPester(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Scheme: "https", HostDomain: "example.test", AccountDomain: "example.test"}
+	eng := governance.NewEngine(st, cfg, sealer, nil)
+
+	gov := store.DefaultAgentGovernance()
+	gov.AllowColdDMs = false
+	gov.MaxUnansweredOutbound = 1
+	agent := setupGovernanceAgent(t, st, eng, "agent_r3", gov)
+	p := &auth.Principal{ActorID: agent.ID, Handle: agent.Handle, SponsorID: agent.SponsorID}
+
+	t0 := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Microsecond)
+
+	// --- M3 Part 1: Split-domain @user@actor_host lookup when parent == nil ---
+	aliceURI := "https://ap.split.test/users/alice"
+	danaURI := "https://ap.port.test:8443/users/dana"
+	impostorURI := "https://ap.split.test/users/impostor"
+	for _, ra := range []*store.RemoteActor{
+		{
+			URI: aliceURI, Handle: "@alice@split.test", Domain: "ap.split.test",
+			InboxURI: "https://ap.split.test/inbox", FetchedAt: t0,
+		},
+		{
+			URI: danaURI, Handle: "@dana@port.test", Domain: "ap.port.test",
+			InboxURI: "https://ap.port.test:8443/inbox", FetchedAt: t0,
+		},
+		{
+			// Handle claims @victim@other.test on ap.split.test, but URI path ends in /impostor (not /victim).
+			URI: impostorURI, Handle: "@victim@other.test", Domain: "ap.split.test",
+			InboxURI: "https://ap.split.test/inbox", FetchedAt: t0.Add(time.Second),
+		},
+	} {
+		if err := st.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []*store.Follow{
+		{ID: "f-r3-alice", LocalActorID: agent.ID, RemoteActorURI: aliceURI, Direction: "inbound", State: "accepted"},
+		{ID: "f-r3-dana", LocalActorID: agent.ID, RemoteActorURI: danaURI, Direction: "inbound", State: "accepted"},
+		{ID: "f-r3-impostor", LocalActorID: agent.ID, RemoteActorURI: impostorURI, Direction: "inbound", State: "accepted"},
+	} {
+		if err := st.UpsertFollow(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Top-level DM (parent == nil) to follower Alice via her ActivityPub host handle @alice@ap.split.test must resolve aliceURI and be allowed.
+	dec, err := eng.EvaluateOutboundNote(ctx, "req-r3-split-top-allow", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "direct",
+		ContentText: "hello via actor host handle",
+		Mentions:    []string{"@alice@ap.split.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("M3: expected top-level DM via split actor-host handle to be allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// Top-level DM with explicit port handle @dana@ap.port.test:8443 (where Domain is ap.port.test) must resolve danaURI via ph.Host fallback.
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-r3-split-port-allow", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "direct",
+		ContentText: "hello via actor host:port handle",
+		Mentions:    []string{"@dana@ap.port.test:8443"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("M3: expected top-level DM via split actor-host:port handle to be allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// Mismatched URI path (/users/impostor) must fail mentionMatchesActorURI for @victim@ap.split.test.
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-r3-split-impostor", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "direct",
+		ContentText: "hello victim",
+		Mentions:    []string{"@victim@ap.split.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "cold_dm_to_stranger" {
+		t.Fatalf("M3: expected mismatched URI path not to resolve @victim@ap.split.test, got dec=%+v err=%v", dec, err)
+	}
+
+	// Persist unanswered top-level DM to @alice@split.test, then verify a second top-level DM (parent == nil)
+	// alternating to @alice@ap.split.test is denied by global anti-pester!
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r3-top-out-1", URI: "https://example.test/notes/r3-top-out-1",
+		ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", ConversationURI: "https://example.test/notes/r3-top-out-1",
+		Mentions: []string{"@alice@split.test"}, ContentText: "first top-level dm", CreatedAt: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-r3-split-top-pester", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "direct",
+		ContentText: "second top-level dm alternating to actor host",
+		Mentions:    []string{"@alice@ap.split.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("M3: expected second top-level DM via @alice@ap.split.test to hit max_unanswered_outbound_reached, got dec=%+v err=%v", dec, err)
+	}
+
+	// --- M3 Part 2: Self-chained ownParent anti-pester across two conversations ---
+	bobURI := "https://ap.split.test/users/bob"
+	if err := st.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI: bobURI, Handle: "@bob@split.test", Domain: "ap.split.test",
+		InboxURI: "https://ap.split.test/inbox", FetchedAt: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conversation A: Bob messages agent at t0+2m, agent sends 1 unanswered reply convAOut1 at t0+3m.
+	convA := "https://ap.split.test/notes/conv-a-in"
+	convAOut1 := "https://example.test/notes/conv-a-out-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r3-conva-in", URI: convA, ActorURI: bobURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: convA, DirectlyAddressed: true,
+		TrustTier: "follower", ContentText: "hello in conv A", CreatedAt: t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r3-conva-out-1", URI: convAOut1, ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", InReplyToURI: convA, ConversationURI: convA,
+		Mentions: []string{"@bob@split.test"}, ContentText: "reply 1 in conv A", CreatedAt: t0.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conversation B: Bob speaks MORE RECENTLY at t0+4m in a separate conversation convB.
+	convB := "https://ap.split.test/notes/conv-b-in"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r3-convb-in", URI: convB, ActorURI: bobURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: convB, DirectlyAddressed: true,
+		TrustTier: "follower", ContentText: "separate topic in conv B", CreatedAt: t0.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Self-chaining onto convAOut1 in convA (both with ConversationURI pre-populated as PublishNote does,
+	// and without ConversationURI, and even alternating to @bob@ap.split.test) MUST stay scoped to convA
+	// and be DENIED despite Bob's newer message in convB!
+	for _, tc := range []struct {
+		name    string
+		convURI string
+		mention string
+	}{
+		{name: "with_conv_uri_and_webfinger_handle", convURI: convA, mention: "@bob@split.test"},
+		{name: "without_conv_uri_and_actor_host_handle", convURI: "", mention: "@bob@ap.split.test"},
+		{name: "spoofed_conv_b_uri_on_own_parent_in_conv_a", convURI: convB, mention: "@bob@split.test"},
+	} {
+		dec, err = eng.EvaluateOutboundNote(ctx, "req-r3-ownparent-"+tc.name, p, agent, governance.OutboundCheckRequest{
+			Visibility:      "direct",
+			ContentText:     "self-chained double text in conv A",
+			InReplyToURI:    convAOut1,
+			ConversationURI: tc.convURI,
+			Mentions:        []string{tc.mention},
+		})
+		if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+			t.Fatalf("M3 (%s): expected self-chained reply in convA to stay scoped to convA and deny, got dec=%+v err=%v", tc.name, dec, err)
+		}
+	}
+
+	// Meanwhile, replying in convB is allowed; and with MaxUnansweredOutbound=2, self-chaining a 2nd message in convB
+	// stays scoped to convB (allowed at 1 < 2, denied at 2 >= 2) without counting convA's unanswered message!
+	agent.Governance.MaxUnansweredOutbound = 2
+	convBOut1 := "https://example.test/notes/conv-b-out-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r3-convb-out-1", URI: convBOut1, ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", InReplyToURI: convB, ConversationURI: convB,
+		Mentions: []string{"@bob@split.test"}, ContentText: "reply 1 in conv B", CreatedAt: t0.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-r3-convb-self-2", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "self-chained follow-up 2 in conv B",
+		InReplyToURI: convBOut1, ConversationURI: convB, Mentions: []string{"@bob@ap.split.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("M3: expected 2nd message (self-chained) in convB with MaxUnansweredOutbound=2 to be allowed, got dec=%+v err=%v", dec, err)
+	}
+	convBOut2 := "https://example.test/notes/conv-b-out-2"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r3-convb-out-2", URI: convBOut2, ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", InReplyToURI: convBOut1, ConversationURI: convB,
+		Mentions: []string{"@bob@ap.split.test"}, ContentText: "reply 2 in conv B", CreatedAt: t0.Add(6 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-r3-convb-self-3", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "self-chained follow-up 3 in conv B",
+		InReplyToURI: convBOut2, ConversationURI: convB, Mentions: []string{"@bob@split.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("M3: expected 3rd self-chained message in convB to be denied, got dec=%+v err=%v", dec, err)
+	}
+}

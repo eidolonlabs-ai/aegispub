@@ -853,10 +853,13 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 		gov := actor.Governance
 
 		var parent *store.Note
+		var ownParent *store.Note
 		if req.InReplyToURI != "" {
 			if pNote, err := e.Store.GetNoteByURIForRecipient(ctx, req.InReplyToURI, actor.ID); err == nil && pNote != nil &&
 				(pNote.Direction == "inbound" || pNote.Direction == "local") && pNote.RecipientActorID == actor.ID {
 				parent = pNote
+			} else if own, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && own != nil && own.LocalActorID == actor.ID {
+				ownParent = own
 			}
 		}
 
@@ -868,14 +871,18 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			} else {
 				conversationURI = parent.URI
 			}
+		} else if ownParent != nil {
+			if ownParent.ConversationURI != "" {
+				conversationURI = ownParent.ConversationURI
+			} else if c := strings.TrimSpace(req.ConversationURI); c != "" {
+				conversationURI = c
+			} else {
+				conversationURI = ownParent.URI
+			}
 		} else if c := strings.TrimSpace(req.ConversationURI); c != "" {
 			conversationURI = c
 		} else if req.InReplyToURI != "" {
-			if own, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && own != nil && own.LocalActorID == actor.ID && own.ConversationURI != "" {
-				conversationURI = own.ConversationURI
-			} else {
-				conversationURI = req.InReplyToURI
-			}
+			conversationURI = req.InReplyToURI
 		}
 
 		isParentAuthor := func(ph ParsedHandle, targetURI string) bool {
@@ -1008,7 +1015,7 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 					if isParentAuthor(ph, targetURI) && (convLastInbound.IsZero() || parent.CreatedAt.After(convLastInbound)) {
 						convLastInbound = parent.CreatedAt
 					}
-					if parent != nil && conversationURI != "" && !convLastInbound.IsZero() {
+					if (parent != nil || ownParent != nil) && conversationURI != "" && !convLastInbound.IsZero() {
 						n, err = e.Store.CountDirectMentionsAliasesSince(ctx, actor.ID, conversationURI, aliases, convLastInbound)
 					} else {
 						n, err = e.Store.CountDirectMentionsAliasesSince(ctx, actor.ID, "", aliases, lastInboundByMention[idx])
@@ -1264,6 +1271,14 @@ func (e *Engine) resolveParsedHandleURI(ctx context.Context, ph ParsedHandle) st
 	}
 	if ph.HostPort != ph.Host {
 		if ra, err := e.Store.GetRemoteActorByHandle(ctx, ph.CanonicalHostOnly()); err == nil {
+			return ra.URI
+		}
+	}
+	if ra, err := e.Store.GetRemoteActorByDomainAndUser(ctx, ph.HostPort, ph.User); err == nil && ra != nil && mentionMatchesActorURI(ph.Canonical(), ra.URI) {
+		return ra.URI
+	}
+	if ph.HostPort != ph.Host {
+		if ra, err := e.Store.GetRemoteActorByDomainAndUser(ctx, ph.Host, ph.User); err == nil && ra != nil && mentionMatchesActorURI(ph.Canonical(), ra.URI) {
 			return ra.URI
 		}
 	}

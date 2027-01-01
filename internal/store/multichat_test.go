@@ -1015,3 +1015,221 @@ func TestListThreadNotesMissingIntermediateAndTrustTierMasking(t *testing.T) {
 		t.Fatalf("ListThreadNotesForActor(act_a) unexpectedly masked own note: %+v", forA[0])
 	}
 }
+
+func TestGetRemoteActorByDomainAndUser(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 6, 6, 12, 0, 0, 0, time.UTC)
+	for _, ra := range []*RemoteActor{
+		{
+			URI: "https://ap.remote.test/users/alice", Handle: "@alice@remote.test",
+			Domain: "ap.remote.test", InboxURI: "https://ap.remote.test/inbox", FetchedAt: t0,
+		},
+		{
+			URI: "https://misskey.test/@Bob_1", Handle: "",
+			Domain: "Misskey.Test", InboxURI: "https://misskey.test/inbox", IsBot: true, FetchedAt: t0.Add(time.Second),
+		},
+		{
+			URI: "https://ap.opaque.test/users/uuid-999", Handle: "@carol@opaque.test",
+			Domain: "ap.opaque.test", InboxURI: "https://ap.opaque.test/inbox", FetchedAt: t0.Add(2 * time.Second),
+		},
+	} {
+		if err := s.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotAlice, err := s.GetRemoteActorByDomainAndUser(ctx, "AP.REMOTE.TEST", "Alice")
+	if err != nil || gotAlice.URI != "https://ap.remote.test/users/alice" {
+		t.Fatalf("GetRemoteActorByDomainAndUser split-domain alice = %+v, err=%v", gotAlice, err)
+	}
+
+	gotBob, err := s.GetRemoteActorByDomainAndUser(ctx, "misskey.test", "@bob_1")
+	if err != nil || gotBob.URI != "https://misskey.test/@Bob_1" || !gotBob.IsBot {
+		t.Fatalf("GetRemoteActorByDomainAndUser /@Bob_1 = %+v, err=%v", gotBob, err)
+	}
+
+	gotCarol, err := s.GetRemoteActorByDomainAndUser(ctx, "ap.opaque.test", "CAROL")
+	if err != nil || gotCarol.URI != "https://ap.opaque.test/users/uuid-999" {
+		t.Fatalf("GetRemoteActorByDomainAndUser handle fallback carol = %+v, err=%v", gotCarol, err)
+	}
+
+	if _, err := s.GetRemoteActorByDomainAndUser(ctx, "ap.remote.test", "nobody"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown user, got %v", err)
+	}
+	if _, err := s.GetRemoteActorByDomainAndUser(ctx, "unknown.test", "alice"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown domain, got %v", err)
+	}
+	if _, err := s.GetRemoteActorByDomainAndUser(ctx, "", "alice"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for empty domain, got %v", err)
+	}
+}
+
+func TestListThreadNotesPrivateConversationAndBotHopMasking(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "act_a")
+	seedActor(t, s, "act_b")
+	seedActor(t, s, "act_c")
+
+	base := time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)
+	secretConv := "urn:secret-dm-thread"
+	dm1URI := "https://remote.test/notes/priv-dm-1"
+	dm2URI := "https://local.test/users/act_a/notes/priv-dm-2"
+	pubBotBranchURI := "https://remote.test/notes/pub-bot-branch"
+	pubHumanBranchURI := "https://remote.test/notes/pub-human-branch"
+	pubDisjointURI := "https://remote.test/notes/pub-disjoint-same-conv"
+
+	for _, n := range []*Note{
+		// 2-hop private bot DM thread belonging to act_a under opaque conversation URI secretConv.
+		{
+			ID: "m4-dm-1", URI: dm1URI, ActorURI: "https://remote.test/users/bot1",
+			RecipientActorID: "act_a", Direction: "inbound", Visibility: "direct",
+			ConversationURI: secretConv, DirectlyAddressed: true,
+			BotHopCount: 1, SenderIsBot: true, TrustTier: "follower",
+			ContentText: "private dm 1", CreatedAt: base,
+		},
+		{
+			ID: "m4-dm-2", URI: dm2URI, ActorURI: "https://local.test/users/act_a",
+			LocalActorID: "act_a", Direction: "outbound", Visibility: "direct",
+			InReplyToURI: dm1URI, ConversationURI: secretConv, DirectlyAddressed: true,
+			BotHopCount: 2, SenderIsBot: true, TrustTier: "local",
+			ContentText: "private dm 2", CreatedAt: base.Add(time.Second),
+		},
+		// Inbound public bot reply branching off act_a's private DM (stored only for act_a with BotHopCount=3 and ConversationURI=secretConv).
+		{
+			ID: "m4-pub-bot", URI: pubBotBranchURI, ActorURI: "https://remote.test/users/bot1",
+			RecipientActorID: "act_a", Direction: "inbound", Visibility: "public",
+			InReplyToURI: dm2URI, ConversationURI: secretConv, DirectlyAddressed: true,
+			BotHopCount: 3, SenderIsBot: true, TrustTier: "follower",
+			ContentText: "public bot branch reply", CreatedAt: base.Add(2 * time.Second),
+		},
+		// Inbound public human reply branching off act_a's private DM (BotHopCount=0 or legacy >0, SenderIsBot=false).
+		{
+			ID: "m4-pub-human", URI: pubHumanBranchURI, ActorURI: "https://remote.test/users/alice",
+			RecipientActorID: "act_a", Direction: "inbound", Visibility: "public",
+			InReplyToURI: dm2URI, ConversationURI: secretConv, DirectlyAddressed: true,
+			BotHopCount: 2, SenderIsBot: false, TrustTier: "follower",
+			ContentText: "public human branch reply", CreatedAt: base.Add(3 * time.Second),
+		},
+		// Another public note carrying secretConv without a public in_reply_to chain from pubBotBranchURI.
+		{
+			ID: "m4-pub-disjoint", URI: pubDisjointURI, ActorURI: "https://remote.test/users/carol",
+			RecipientActorID: "act_a", Direction: "inbound", Visibility: "public",
+			InReplyToURI: "https://remote.test/notes/missing-dm", ConversationURI: secretConv,
+			BotHopCount: 1, SenderIsBot: true, TrustTier: "stranger",
+			ContentText: "disjoint public note with same conv token", CreatedAt: base.Add(4 * time.Second),
+		},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Probing opaque private conversation_uri directly must return [] even when public branch notes carry that conversation_uri.
+	if leaked, err := s.ListThreadNotes(ctx, secretConv, 20); err != nil || len(leaked) != 0 {
+		t.Fatalf("ListThreadNotes(%q) leaked notes from private conversation_uri: len=%d err=%v", secretConv, len(leaked), err)
+	}
+	if leaked, err := s.ListThreadNotesForActor(ctx, "act_b", secretConv, 20); err != nil || len(leaked) != 0 {
+		t.Fatalf("ListThreadNotesForActor(act_b, %q) leaked notes from act_a's private conversation_uri: len=%d err=%v", secretConv, len(leaked), err)
+	}
+
+	// 2. Public ListThreadNotes on pubBotBranchURI must NOT expand conv_seeds via secretConv,
+	//    must mask conversation_uri to pubBotBranchURI, and must mask bot_hop_count from 3 -> 1.
+	pubBotThread, err := s.ListThreadNotes(ctx, pubBotBranchURI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubBotThread) != 1 || pubBotThread[0].URI != pubBotBranchURI {
+		t.Fatalf("expected only [%s] in public branch view, got %+v", pubBotBranchURI, pubBotThread)
+	}
+	if pubBotThread[0].ConversationURI != pubBotBranchURI {
+		t.Fatalf("ListThreadNotes leaked private conversation_uri: got %q, want %q", pubBotThread[0].ConversationURI, pubBotBranchURI)
+	}
+	if pubBotThread[0].BotHopCount != 1 {
+		t.Fatalf("ListThreadNotes leaked private bot_hop_count on bot reply: got %d, want 1", pubBotThread[0].BotHopCount)
+	}
+
+	// Human reply branching off private DM must mask bot_hop_count to 0.
+	pubHumanThread, err := s.ListThreadNotes(ctx, pubHumanBranchURI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubHumanThread) != 1 || pubHumanThread[0].ConversationURI != pubHumanBranchURI || pubHumanThread[0].BotHopCount != 0 {
+		t.Fatalf("unexpected human branch masking in ListThreadNotes: %+v", pubHumanThread)
+	}
+
+	// 3. ListThreadNotesForActor(act_b) must likewise mask act_a's private conversation_uri and bot_hop_count,
+	//    and avoid expanding conv_seeds across act_a's private conversation_uri.
+	bBotThread, err := s.ListThreadNotesForActor(ctx, "act_b", pubBotBranchURI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bBotThread) != 1 || bBotThread[0].URI != pubBotBranchURI {
+		t.Fatalf("expected only [%s] for act_b, got %+v", pubBotBranchURI, bBotThread)
+	}
+	if bBotThread[0].ConversationURI != pubBotBranchURI || bBotThread[0].BotHopCount != 1 {
+		t.Fatalf("ListThreadNotesForActor(act_b) leaked act_a private metadata: conv=%q hops=%d", bBotThread[0].ConversationURI, bBotThread[0].BotHopCount)
+	}
+	bHumanThread, err := s.ListThreadNotesForActor(ctx, "act_b", pubHumanBranchURI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bHumanThread) != 1 || bHumanThread[0].ConversationURI != pubHumanBranchURI || bHumanThread[0].BotHopCount != 0 {
+		t.Fatalf("unexpected human branch masking for act_b: %+v", bHumanThread)
+	}
+
+	// 4. ListThreadNotesForActor(act_a) must still see the full thread and unmasked conversation_uri / bot_hop_count.
+	aThread, err := s.ListThreadNotesForActor(ctx, "act_a", secretConv, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aThread) != 5 {
+		t.Fatalf("expected act_a to see all 5 notes in own thread, got %d: %+v", len(aThread), aThread)
+	}
+	for _, n := range aThread {
+		if n.ConversationURI != secretConv {
+			t.Fatalf("act_a note %s conversation_uri = %q, want %q", n.URI, n.ConversationURI, secretConv)
+		}
+		if n.URI == pubBotBranchURI && n.BotHopCount != 3 {
+			t.Fatalf("act_a own pubBotBranch bot_hop_count = %d, want 3", n.BotHopCount)
+		}
+	}
+
+	// 5. Local-to-local DM (outbound row for act_a + local row for act_c sharing URI & opaque conversation_uri):
+	//    both participants can query by opaque conversation_uri, while act_b and public get [].
+	localSharedConv := "urn:local-dm-ac"
+	localDMURI := "https://local.test/users/act_a/notes/local-dm-1"
+	for _, n := range []*Note{
+		{
+			ID: "m4-loc-out", URI: localDMURI, ActorURI: "https://local.test/users/act_a",
+			LocalActorID: "act_a", Direction: "outbound", Visibility: "direct",
+			ConversationURI: localSharedConv, DirectlyAddressed: true, ContentText: "hi c", CreatedAt: base.Add(10 * time.Second),
+		},
+		{
+			ID: "m4-loc-in", URI: localDMURI, ActorURI: "https://local.test/users/act_a",
+			RecipientActorID: "act_c", Direction: "local", Visibility: "direct",
+			ConversationURI: localSharedConv, DirectlyAddressed: true, ContentText: "hi c", CreatedAt: base.Add(10 * time.Second),
+		},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gotA, err := s.ListThreadNotesForActor(ctx, "act_a", localSharedConv, 20); err != nil || len(gotA) != 1 {
+		t.Fatalf("expected act_a to read shared local DM by conv URI, len=%d err=%v", len(gotA), err)
+	}
+	if gotC, err := s.ListThreadNotesForActor(ctx, "act_c", localSharedConv, 20); err != nil || len(gotC) != 1 {
+		t.Fatalf("expected act_c to read shared local DM by conv URI, len=%d err=%v", len(gotC), err)
+	}
+	if gotB, err := s.ListThreadNotesForActor(ctx, "act_b", localSharedConv, 20); err != nil || len(gotB) != 0 {
+		t.Fatalf("ListThreadNotesForActor(act_b) leaked shared local DM: len=%d err=%v", len(gotB), err)
+	}
+}

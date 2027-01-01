@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -1112,6 +1113,79 @@ func (s *Store) GetRemoteActorByHandle(ctx context.Context, handle string) (*Rem
 	return &ra, nil
 }
 
+// GetRemoteActorByDomainAndUser looks up a cached remote actor by its ActivityPub URI domain
+// and username when its WebFinger handle uses a split account domain (e.g. handle @alice@example.com
+// with actor URI https://ap.example.com/users/alice and domain ap.example.com).
+func (s *Store) GetRemoteActorByDomainAndUser(ctx context.Context, domain, username string) (*RemoteActor, error) {
+	domain = strings.TrimSpace(domain)
+	user := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if domain == "" || user == "" {
+		return nil, ErrNotFound
+	}
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(
+		`SELECT uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		 FROM remote_actors WHERE LOWER(domain) = LOWER(?) ORDER BY fetched_at DESC LIMIT 25`), domain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var handleFallback *RemoteActor
+	for rows.Next() {
+		var ra RemoteActor
+		var isBotInt int
+		if err := rows.Scan(
+			&ra.URI, &ra.ProfileURL, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+			&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
+		); err != nil {
+			return nil, err
+		}
+		ra.IsBot = isBotInt != 0
+		if remoteActorURIPathMatchesUser(ra.URI, user) {
+			return &ra, nil
+		}
+		if handleFallback == nil && remoteActorHandleMatchesUser(ra.Handle, user) {
+			cp := ra
+			handleFallback = &cp
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if handleFallback != nil {
+		return handleFallback, nil
+	}
+	return nil, ErrNotFound
+}
+
+func remoteActorHandleMatchesUser(handle, user string) bool {
+	if user == "" {
+		return false
+	}
+	if h := strings.TrimPrefix(strings.TrimSpace(handle), "@"); h != "" {
+		if hUser, hDomain, ok := strings.Cut(h, "@"); ok && hDomain != "" && strings.EqualFold(hUser, user) {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteActorURIPathMatchesUser(rawURI, user string) bool {
+	if user == "" {
+		return false
+	}
+	if u, err := url.Parse(strings.TrimSpace(rawURI)); err == nil && u.Path != "" {
+		seg := strings.Trim(u.Path, "/")
+		if idx := strings.LastIndex(seg, "/"); idx >= 0 {
+			seg = seg[idx+1:]
+		}
+		seg = strings.TrimPrefix(seg, "@")
+		if seg != "" && strings.EqualFold(seg, user) {
+			return true
+		}
+	}
+	return false
+}
+
 // AcceptOutboundFollowByActivity marks an outbound follow accepted, matching the original Follow activity URI.
 func (s *Store) AcceptOutboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
 	activityURI = strings.TrimSpace(activityURI)
@@ -1632,7 +1706,13 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			WHERE n.visibility IN ('public', 'unlisted')
 			  AND n.conversation_uri <> ''
 			  AND n.conversation_uri IN (
-				SELECT a.conversation_uri FROM ancestors a WHERE a.conversation_uri <> ''
+				SELECT a.conversation_uri FROM ancestors a
+				WHERE a.conversation_uri <> ''
+				  AND NOT EXISTS (
+					SELECT 1 FROM notes priv
+					WHERE (priv.uri = a.conversation_uri OR priv.conversation_uri = a.conversation_uri)
+					  AND priv.visibility NOT IN ('public', 'unlisted')
+				  )
 			  )
 			UNION
 			SELECT DISTINCT n.uri
@@ -1640,7 +1720,8 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
 			  AND NOT EXISTS (
 				SELECT 1 FROM notes priv
-				WHERE priv.uri = $1 AND priv.visibility NOT IN ('public', 'unlisted')
+				WHERE (priv.uri = $1 OR priv.conversation_uri = $1)
+				  AND priv.visibility NOT IN ('public', 'unlisted')
 			  )
 			  AND n.conversation_uri = $1
 			  AND n.visibility IN ('public', 'unlisted')
@@ -1657,7 +1738,8 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			  AND NOT EXISTS (SELECT 1 FROM conv_seeds)
 			  AND NOT EXISTS (
 				SELECT 1 FROM notes priv
-				WHERE priv.uri = $1 AND priv.visibility NOT IN ('public', 'unlisted')
+				WHERE (priv.uri = $1 OR priv.conversation_uri = $1)
+				  AND priv.visibility NOT IN ('public', 'unlisted')
 			  )
 		),
 		thread_uris(uri, depth, visited) AS (
@@ -1680,10 +1762,26 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 				n.id, n.uri, n.actor_uri, n.local_actor_id,
 				'' AS recipient_actor_id,
 				n.direction, n.visibility,
-				n.in_reply_to_uri, n.conversation_uri,
+				n.in_reply_to_uri,
+				CASE
+					WHEN n.conversation_uri <> '' AND EXISTS (
+						SELECT 1 FROM notes priv
+						WHERE (priv.uri = n.conversation_uri OR priv.conversation_uri = n.conversation_uri)
+						  AND priv.visibility NOT IN ('public', 'unlisted')
+					) THEN n.uri
+					ELSE n.conversation_uri
+				END AS conversation_uri,
 				FALSE AS directly_addressed,
 				n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
-				n.bot_hop_count, n.sender_is_bot,
+				CASE
+					WHEN n.in_reply_to_uri <> '' AND EXISTS (
+						SELECT 1 FROM notes p
+						WHERE p.uri = n.in_reply_to_uri
+						  AND p.visibility NOT IN ('public', 'unlisted')
+					) THEN CASE WHEN n.sender_is_bot <> 0 THEN 1 ELSE 0 END
+					ELSE n.bot_hop_count
+				END AS bot_hop_count,
+				n.sender_is_bot,
 				CASE WHEN n.direction IN ('outbound', 'local') THEN 'local' ELSE 'stranger' END AS trust_tier,
 				n.signature_verified, n.raw_activity_json, n.created_at
 			FROM (SELECT DISTINCT uri FROM thread_uris) t
@@ -1779,7 +1877,20 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			WHERE (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
 			  AND n.conversation_uri <> ''
 			  AND n.conversation_uri IN (
-				SELECT a.conversation_uri FROM ancestors a WHERE a.conversation_uri <> ''
+				SELECT a.conversation_uri FROM ancestors a
+				WHERE a.conversation_uri <> ''
+				  AND NOT EXISTS (
+					SELECT 1 FROM notes priv
+					WHERE (priv.uri = a.conversation_uri OR priv.conversation_uri = a.conversation_uri)
+					  AND priv.visibility NOT IN ('public', 'unlisted')
+					  AND COALESCE(priv.local_actor_id, '') <> $1
+					  AND COALESCE(priv.recipient_actor_id, '') <> $1
+					  AND NOT EXISTS (
+						SELECT 1 FROM notes own
+						WHERE own.uri = priv.uri
+						  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
+					  )
+				  )
 			  )
 			UNION
 			SELECT DISTINCT n.uri
@@ -1787,10 +1898,15 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
 			  AND NOT EXISTS (
 				SELECT 1 FROM notes priv
-				WHERE priv.uri = $2
+				WHERE (priv.uri = $2 OR priv.conversation_uri = $2)
 				  AND priv.visibility NOT IN ('public', 'unlisted')
 				  AND COALESCE(priv.local_actor_id, '') <> $1
 				  AND COALESCE(priv.recipient_actor_id, '') <> $1
+				  AND NOT EXISTS (
+					SELECT 1 FROM notes own
+					WHERE own.uri = priv.uri
+					  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
+				  )
 			  )
 			  AND n.conversation_uri = $2
 			  AND (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
@@ -1807,10 +1923,15 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			  AND NOT EXISTS (SELECT 1 FROM conv_seeds)
 			  AND NOT EXISTS (
 				SELECT 1 FROM notes priv
-				WHERE priv.uri = $2
+				WHERE (priv.uri = $2 OR priv.conversation_uri = $2)
 				  AND priv.visibility NOT IN ('public', 'unlisted')
 				  AND COALESCE(priv.local_actor_id, '') <> $1
 				  AND COALESCE(priv.recipient_actor_id, '') <> $1
+				  AND NOT EXISTS (
+					SELECT 1 FROM notes own
+					WHERE own.uri = priv.uri
+					  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
+				  )
 			  )
 		),
 		thread_uris(uri, depth, visited) AS (
@@ -1833,10 +1954,46 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 				n.id, n.uri, n.actor_uri, n.local_actor_id,
 				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1 THEN '' ELSE n.recipient_actor_id END AS recipient_actor_id,
 				n.direction, n.visibility,
-				n.in_reply_to_uri, n.conversation_uri,
+				n.in_reply_to_uri,
+				CASE
+					WHEN COALESCE(n.recipient_actor_id, '') <> $1
+					  AND COALESCE(n.local_actor_id, '') <> $1
+					  AND n.conversation_uri <> ''
+					  AND EXISTS (
+						SELECT 1 FROM notes priv
+						WHERE (priv.uri = n.conversation_uri OR priv.conversation_uri = n.conversation_uri)
+						  AND priv.visibility NOT IN ('public', 'unlisted')
+						  AND COALESCE(priv.local_actor_id, '') <> $1
+						  AND COALESCE(priv.recipient_actor_id, '') <> $1
+						  AND NOT EXISTS (
+							SELECT 1 FROM notes own
+							WHERE own.uri = priv.uri
+							  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
+						  )
+					  ) THEN n.uri
+					ELSE n.conversation_uri
+				END AS conversation_uri,
 				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1 THEN FALSE ELSE n.directly_addressed END AS directly_addressed,
 				n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
-				n.bot_hop_count, n.sender_is_bot,
+				CASE
+					WHEN COALESCE(n.recipient_actor_id, '') <> $1
+					  AND COALESCE(n.local_actor_id, '') <> $1
+					  AND n.in_reply_to_uri <> ''
+					  AND EXISTS (
+						SELECT 1 FROM notes p
+						WHERE p.uri = n.in_reply_to_uri
+						  AND p.visibility NOT IN ('public', 'unlisted')
+						  AND COALESCE(p.local_actor_id, '') <> $1
+						  AND COALESCE(p.recipient_actor_id, '') <> $1
+						  AND NOT EXISTS (
+							SELECT 1 FROM notes own
+							WHERE own.uri = p.uri
+							  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
+						  )
+					  ) THEN CASE WHEN n.sender_is_bot <> 0 THEN 1 ELSE 0 END
+					ELSE n.bot_hop_count
+				END AS bot_hop_count,
+				n.sender_is_bot,
 				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1
 					THEN CASE WHEN n.direction IN ('outbound', 'local') THEN 'local' ELSE 'stranger' END
 					ELSE n.trust_tier
