@@ -2570,7 +2570,14 @@ func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	ra, err := s.AP.SendFollow(r.Context(), actor, req.TargetHandle)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		status := http.StatusBadGateway
+		switch {
+		case errors.Is(err, governance.ErrForbidden):
+			status = http.StatusForbidden
+		case errors.Is(err, store.ErrNotFound):
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "follow_sent", "target_uri": ra.URI})
@@ -2603,7 +2610,14 @@ func (s *Server) handleUnfollowAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	ra, err := s.AP.SendUnfollow(r.Context(), actor, req.TargetHandle)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		status := http.StatusBadGateway
+		switch {
+		case errors.Is(err, governance.ErrForbidden):
+			status = http.StatusForbidden
+		case errors.Is(err, store.ErrNotFound):
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "unfollow_sent", "target_uri": ra.URI})

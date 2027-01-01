@@ -75,6 +75,7 @@ func TestLoad(t *testing.T) {
 				w.WriteHeader(http.StatusAccepted)
 			default:
 				actor := srv.URL + r.URL.Path
+				w.Header().Set("Content-Type", "application/activity+json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"id": actor, "type": "Person", "preferredUsername": r.URL.Path[len("/users/"):],
 					"inbox": actor + "/inbox", "endpoints": map[string]any{"sharedInbox": srv.URL + "/inbox"},

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
@@ -24,6 +25,8 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/telemetry"
 )
+
+const maxRPCBatchSize = 32
 
 // Server implements a Streamable HTTP MCP JSON-RPC 2.0 server at /mcp
 // serving both visiting agents (public read-only discovery) and resident agents (governed self-service).
@@ -166,9 +169,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600, Message: "invalid request"}})
 			return
 		}
+		if len(batch) > maxRPCBatchSize {
+			writeRPC(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600, Message: "batch size exceeds maximum"}})
+			return
+		}
+		if parentSpan := trace.SpanFromContext(ctx); parentSpan != nil && parentSpan.IsRecording() {
+			parentSpan.SetAttributes(
+				attribute.Bool("mcp.batch", true),
+				attribute.Int("mcp.batch_size", len(batch)),
+			)
+		}
+		tracer := otel.Tracer("aegispub/mcp")
 		responses := make([]rpcResponse, 0, len(batch))
 		for _, item := range batch {
-			if resp := s.handleRPCRequest(ctx, r, principal, item); resp != nil {
+			if resp := s.handleBatchItem(ctx, tracer, r, principal, item); resp != nil {
 				responses = append(responses, *resp)
 			}
 		}
@@ -193,6 +207,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRPC(w, http.StatusOK, *resp)
+}
+
+func (s *Server) handleBatchItem(ctx context.Context, tracer trace.Tracer, r *http.Request, principal *auth.Principal, item json.RawMessage) *rpcResponse {
+	itemCtx, span := tracer.Start(ctx, "mcp.batch_item")
+	defer span.End()
+	return s.handleRPCRequest(itemCtx, r, principal, item)
 }
 
 func (s *Server) handleRPCRequest(ctx context.Context, r *http.Request, principal *auth.Principal, raw json.RawMessage) *rpcResponse {

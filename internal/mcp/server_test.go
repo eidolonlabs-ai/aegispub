@@ -19,6 +19,10 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestMCPFollowGovernancePausedFreezeSandboxAndInboxAttachments(t *testing.T) {
@@ -1180,5 +1184,196 @@ func TestMCP_ReadThreadScopeJSONRPC20BatchAndCursors(t *testing.T) {
 	}
 	if len(page2.Conversations) != 1 || page2.Conversations[0].ConversationURI != dmURI {
 		t.Fatalf("expected page 2 with (before, before_uri) to return [dmURI], got %+v", page2.Conversations)
+	}
+}
+
+func TestMCPBatchCapAndOTelChildSpans(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "http",
+		HostDomain:    "local.test",
+		AccountDomain: "local.test",
+		AdminAPIKey:   "admin-key",
+		InstanceName:  "Batch OTel Test",
+	}
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	wh := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	ap := activitypub.NewService(st, cfg, sealer, gov, wh, nil)
+	srv := mcp.NewServer(st, cfg, authn, gov, ap, nil)
+
+	// 1. M1: Batch of 32 items is accepted (200 OK with 32 responses).
+	{
+		items := make([]map[string]any, 32)
+		for i := range items {
+			items[i] = map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "ping"}
+		}
+		body, _ := json.Marshal(items)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for batch of 32, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resps []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resps); err != nil {
+			t.Fatalf("invalid batch response JSON: %v", err)
+		}
+		if len(resps) != 32 {
+			t.Fatalf("expected 32 responses, got %d", len(resps))
+		}
+	}
+
+	// 2. M1: Batch of 33 items is rejected before executing any items with 400 Bad Request and -32600.
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prevTP)
+		_ = tp.Shutdown(ctx)
+	}()
+
+	{
+		items := make([]map[string]any, 33)
+		for i := range items {
+			items[i] = map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "ping"}
+		}
+		body, _ := json.Marshal(items)
+		parentCtx, parentSpan := tp.Tracer("test-http").Start(ctx, "POST /mcp oversized")
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body)).WithContext(parentCtx)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		parentSpan.End()
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for batch of 33, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			JSONRPC string `json:"jsonrpc"`
+			ID      any    `json:"id"`
+			Error   *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("invalid error JSON: %v", err)
+		}
+		if out.Error == nil || out.Error.Code != -32600 || out.Error.Message != "batch size exceeds maximum" {
+			t.Fatalf("unexpected error payload for oversized batch: %s", rec.Body.String())
+		}
+		for _, sp := range sr.Ended() {
+			if sp.Name() == "mcp.batch_item" {
+				t.Fatalf("oversized batch must not execute any items, found child span %s", sp.Name())
+			}
+		}
+	}
+
+	// 3. L5: Batch items get isolated OTel child spans and parent HTTP span records mcp.batch & mcp.batch_size.
+	{
+		sr2 := tracetest.NewSpanRecorder()
+		tp2 := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr2))
+		otel.SetTracerProvider(tp2)
+		defer func() { _ = tp2.Shutdown(ctx) }()
+
+		batchBody := `[
+			{"jsonrpc":"2.0","id":1,"method":"ping"},
+			{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"instance_info","arguments":{}}},
+			{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_actor_profile","arguments":{"handle":"nonexistent_xyz"}}}
+		]`
+		parentCtx, parentSpan := tp2.Tracer("test-http").Start(ctx, "POST /mcp")
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(batchBody)).WithContext(parentCtx)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		parentSpan.End()
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for 3-item batch, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		attrMap := func(attrs []attribute.KeyValue) map[string]attribute.Value {
+			m := make(map[string]attribute.Value, len(attrs))
+			for _, a := range attrs {
+				m[string(a.Key)] = a.Value
+			}
+			return m
+		}
+
+		var parentEnded sdktrace.ReadOnlySpan
+		var childSpans []sdktrace.ReadOnlySpan
+		for _, sp := range sr2.Ended() {
+			switch sp.Name() {
+			case "POST /mcp":
+				parentEnded = sp
+			case "mcp.batch_item":
+				childSpans = append(childSpans, sp)
+			}
+		}
+		if parentEnded == nil {
+			t.Fatalf("expected parent span POST /mcp")
+		}
+		pAttrs := attrMap(parentEnded.Attributes())
+		if v, ok := pAttrs["mcp.batch"]; !ok || !v.AsBool() {
+			t.Fatalf("expected parent span mcp.batch=true, got %+v", pAttrs)
+		}
+		if v, ok := pAttrs["mcp.batch_size"]; !ok || v.AsInt64() != 3 {
+			t.Fatalf("expected parent span mcp.batch_size=3, got %+v", pAttrs)
+		}
+		for _, forbidden := range []string{"mcp.method", "mcp.tool.name", "mcp.is_error"} {
+			if _, exists := pAttrs[forbidden]; exists {
+				t.Fatalf("parent span must not carry per-item attribute %s, got %+v", forbidden, pAttrs)
+			}
+		}
+
+		if len(childSpans) != 3 {
+			t.Fatalf("expected 3 mcp.batch_item child spans, got %d", len(childSpans))
+		}
+		parentID := parentEnded.SpanContext().SpanID()
+		for i, cs := range childSpans {
+			if cs.Parent().SpanID() != parentID {
+				t.Fatalf("child span[%d] parent=%s want %s", i, cs.Parent().SpanID(), parentID)
+			}
+		}
+
+		// Item 0: ping
+		a0 := attrMap(childSpans[0].Attributes())
+		if a0["mcp.method"].AsString() != "ping" {
+			t.Fatalf("child[0] mcp.method = %q, want ping", a0["mcp.method"].AsString())
+		}
+		if _, exists := a0["mcp.tool.name"]; exists {
+			t.Fatalf("child[0] should not have mcp.tool.name, got %+v", a0)
+		}
+		if _, exists := a0["mcp.is_error"]; exists {
+			t.Fatalf("child[0] should not have mcp.is_error, got %+v", a0)
+		}
+
+		// Item 1: tools/call instance_info (success)
+		a1 := attrMap(childSpans[1].Attributes())
+		if a1["mcp.method"].AsString() != "tools/call" || a1["mcp.tool.name"].AsString() != "instance_info" {
+			t.Fatalf("child[1] unexpected attrs: %+v", a1)
+		}
+		if _, exists := a1["mcp.is_error"]; exists {
+			t.Fatalf("child[1] succeeded and must not have mcp.is_error, got %+v", a1)
+		}
+
+		// Item 2: tools/call get_actor_profile (error)
+		a2 := attrMap(childSpans[2].Attributes())
+		if a2["mcp.method"].AsString() != "tools/call" || a2["mcp.tool.name"].AsString() != "get_actor_profile" {
+			t.Fatalf("child[2] unexpected attrs: %+v", a2)
+		}
+		if v, ok := a2["mcp.is_error"]; !ok || !v.AsBool() {
+			t.Fatalf("child[2] expected mcp.is_error=true, got %+v", a2)
+		}
 	}
 }

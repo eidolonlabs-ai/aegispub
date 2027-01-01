@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -547,5 +548,155 @@ func TestAPI_CursorValidationDraftEditMentionsAndErrorMapping(t *testing.T) {
 	// --- 4. Suspend sponsor succeeds cleanly (exercising InvalidateSigningKeyCache path) ---
 	if sr, sb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/sponsors/sp-m7-m9/suspend", inst.admin, map[string]any{"reason": "audit"}); sr.StatusCode != http.StatusOK {
 		t.Fatalf("suspend sponsor failed: %d %s", sr.StatusCode, sb)
+	}
+}
+
+func TestAPI_FollowErrorMappingForbiddenOnBlockedOrSandboxedTarget(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-follow-l1",
+		DisplayName: "Sponsor Follow L1",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second remote server whose resolved actor is blocked by the agent's governance policy.
+	var sandboxedSrv *httptest.Server
+	sandboxedSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/webfinger":
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": r.URL.Query().Get("resource"),
+				"links": []map[string]any{{
+					"rel":  "self",
+					"type": "application/activity+json",
+					"href": sandboxedSrv.URL + "/users/carol",
+				}},
+			})
+		case "/users/carol":
+			w.Header().Set("Content-Type", "application/activity+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context":          "https://www.w3.org/ns/activitystreams",
+				"id":                sandboxedSrv.URL + "/users/carol",
+				"type":              "Person",
+				"preferredUsername": "carol",
+				"name":              "Carol",
+				"inbox":             sandboxedSrv.URL + "/users/carol/inbox",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sandboxedSrv.Close()
+
+	// Primary remote server whose host IS allowed by the agent's sandbox.
+	var remoteSrv *httptest.Server
+	remoteSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/webfinger":
+			res := r.URL.Query().Get("resource")
+			w.Header().Set("Content-Type", "application/jrd+json")
+			switch {
+			case strings.Contains(res, "bob@"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"subject": res,
+					"links": []map[string]any{{
+						"rel":  "self",
+						"type": "application/activity+json",
+						"href": remoteSrv.URL + "/users/bob",
+					}},
+				})
+			case strings.Contains(res, "alias@"):
+				// Cross-domain WebFinger resolution to sandboxedSrv (outside sandbox).
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"subject": res,
+					"links": []map[string]any{{
+						"rel":  "self",
+						"type": "application/activity+json",
+						"href": sandboxedSrv.URL + "/users/carol",
+					}},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		case "/users/bob":
+			w.Header().Set("Content-Type", "application/activity+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context":          "https://www.w3.org/ns/activitystreams",
+				"id":                remoteSrv.URL + "/users/bob",
+				"type":              "Person",
+				"preferredUsername": "bob",
+				"name":              "Bob",
+				"inbox":             remoteSrv.URL + "/users/bob/inbox",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	remoteURL, err := url.Parse(remoteSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Access remoteSrv via "localhost:<port>" (allowed by sandbox), while sandboxedSrv uses "127.0.0.1:<port>" (outside sandbox).
+	allowedHostPort := "localhost:" + remoteURL.Port()
+
+	// Provision an agent with AllowSelfFollow=true and AllowedDomains limited to "localhost".
+	pol := store.DefaultAgentGovernance()
+	pol.AllowSelfFollow = true
+	pol.AllowedDomains = []string{"localhost"}
+
+	pr, pb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, map[string]any{
+		"handle":       "follow_bot",
+		"kind":         "agent",
+		"display_name": "Follow Bot",
+		"sponsor_id":   "sp-follow-l1",
+		"governance":   pol,
+		"mint_token":   true,
+	})
+	if pr.StatusCode != http.StatusCreated {
+		t.Fatalf("provision follow_bot failed: %d %s", pr.StatusCode, pb)
+	}
+	var prov struct {
+		Actor       store.Actor `json:"actor"`
+		AccessToken string      `json:"access_token"`
+	}
+	if err := json.Unmarshal(pb, &prov); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Remote actor URI is blocked in blocked_actors; EvaluateFollow passes, SendFollow returns ErrForbidden -> 403.
+	if err := inst.store.UpsertBlockedActor(ctx, &store.BlockedActor{
+		ActorURI: remoteSrv.URL + "/users/bob",
+		Handle:   "bob@" + allowedHostPort,
+		Reason:   "spam",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, body := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/follow_bot/follow", prov.AccessToken, map[string]any{
+		"target_handle": "@bob@" + allowedHostPort,
+	})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for blocked remote actor in SendFollow, got %d: %s", r.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "remote_actor_blocked") {
+		t.Fatalf("expected remote_actor_blocked error body, got %s", body)
+	}
+
+	// Case 2: WebFinger alias on allowed host resolves to sandboxedSrv (127.0.0.1, outside AllowedDomains=["localhost"]) -> 403.
+	r, body = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/follow_bot/follow", prov.AccessToken, map[string]any{
+		"target_handle": "@alias@" + allowedHostPort,
+	})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for post-resolution blocked/sandboxed target in SendFollow, got %d: %s", r.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "handle_blocked_or_sandboxed") {
+		t.Fatalf("expected handle_blocked_or_sandboxed error body, got %s", body)
 	}
 }

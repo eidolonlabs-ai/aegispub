@@ -265,6 +265,7 @@ func TestBlocker3_FollowersOnlyRulesAndEidolonPublicPostCeiling(t *testing.T) {
 			if strings.Contains(res, "fan@") {
 				user = "fan"
 			}
+			w.Header().Set("Content-Type", "application/jrd+json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"subject": res,
 				"links": []map[string]any{{
@@ -276,6 +277,7 @@ func TestBlocker3_FollowersOnlyRulesAndEidolonPublicPostCeiling(t *testing.T) {
 			return
 		case "/users/stranger", "/users/fan":
 			user := strings.TrimPrefix(r.URL.Path, "/users/")
+			w.Header().Set("Content-Type", "application/activity+json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"@context":          "https://www.w3.org/ns/activitystreams",
 				"id":                "http://" + r.Host + "/users/" + user,
@@ -563,6 +565,7 @@ func TestConcurrentLimits_ManualFollowerApproval_UpdateActor_And_XFFRateLimit(t 
 	remSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/users/carol":
+			w.Header().Set("Content-Type", "application/activity+json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"@context":          "https://www.w3.org/ns/activitystreams",
 				"id":                remSrv.URL + "/users/carol",
@@ -722,6 +725,7 @@ func TestInboundFederation_PostSigSenderRateLimit_And_CrossHostObjectSquattingBl
 			})
 			return
 		}
+		w.Header().Set("Content-Type", "application/activity+json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"@context":          "https://www.w3.org/ns/activitystreams",
 			"id":                honestSrv.URL + "/users/alice",
@@ -738,6 +742,7 @@ func TestInboundFederation_PostSigSenderRateLimit_And_CrossHostObjectSquattingBl
 	defer honestSrv.Close()
 
 	evilSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/activity+json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"@context":          "https://www.w3.org/ns/activitystreams",
 			"id":                evilSrv.URL + "/users/mallory",
