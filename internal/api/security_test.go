@@ -206,6 +206,34 @@ func TestSecurity_BotHopsComputedByServer(t *testing.T) {
 	if code, _ = post("bota", tokA, n2); code != http.StatusForbidden { // chain 3
 		t.Fatalf("expected third bot hop to be denied despite bot_hop_count=0, got %d", code)
 	}
+
+	// Human sponsor/admin approval breaks the automated loop and resets bot_hop_count to 1,
+	// while autonomous replies remain capped at max_bot_hops thereafter.
+	postWithHops := func(handle, tok, inReplyTo string) (int, string, int) {
+		resp, data := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/"+handle+"/notes", tok, map[string]any{
+			"content": "hop", "visibility": "public", "in_reply_to": inReplyTo,
+		})
+		var out struct {
+			Note struct {
+				URI         string `json:"uri"`
+				BotHopCount int    `json:"bot_hop_count"`
+			} `json:"note"`
+		}
+		_ = json.Unmarshal(data, &out)
+		return resp.StatusCode, out.Note.URI, out.Note.BotHopCount
+	}
+
+	code, n3, hops3 := postWithHops("bota", inst.admin, n2)
+	if code != http.StatusCreated || hops3 != 1 {
+		t.Fatalf("expected admin-approved reply to succeed with bot_hop_count=1, got code=%d hops=%d", code, hops3)
+	}
+	code, n4, hops4 := postWithHops("botb", tokB, n3)
+	if code != http.StatusCreated || hops4 != 2 {
+		t.Fatalf("expected peer bot reply after human reset to succeed with bot_hop_count=2, got code=%d hops=%d", code, hops4)
+	}
+	if code, _, _ = postWithHops("bota", tokA, n4); code != http.StatusForbidden {
+		t.Fatalf("expected autonomous third hop after human reset to be denied again, got %d", code)
+	}
 }
 
 func signedPost(t *testing.T, url, keyID string, priv *rsa.PrivateKey, activity map[string]any) int {

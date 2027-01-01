@@ -1008,10 +1008,13 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	}
 
 	// Bot-hop count is computed by the server from the reply chain, never taken from the caller.
+	// When a human sponsor or admin explicitly approves or publishes a note on behalf of an agent,
+	// treat that human review as breaking the consecutive automated bot-to-bot chain (resetting to 1).
+	humanApproved := in.SkipApproval || (p != nil && (p.IsAdmin || p.IsSponsorOf(actor.SponsorID)))
 	hopCount := 0
 	if actor.Kind == "agent" {
 		hopCount = 1
-		if parentNote != nil && parentNote.SenderIsBot {
+		if !humanApproved && parentNote != nil && parentNote.SenderIsBot {
 			hopCount += parentNote.BotHopCount
 		}
 	}
