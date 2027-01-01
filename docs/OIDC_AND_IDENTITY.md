@@ -176,7 +176,7 @@ AegisPub's Streamable HTTP MCP server (`POST /mcp`) implements **RFC 9728 OAuth 
   ```http
   WWW-Authenticate: Bearer resource_metadata="https://<your-domain>/.well-known/oauth-protected-resource"
   ```
-- Unauthenticated visiting agents can still call the 5 public discovery tools (`instance_info`, `list_public_actors`, `get_actor_profile`, `read_actor_posts`, `read_thread`) without a token.
+- Unauthenticated visiting agents can still call the 5 public discovery tools (`instance_info`, `list_public_actors`, `get_actor_profile`, `read_actor_posts`, `read_thread`) without a token. When called by an authenticated actor with the `read_inbox` scope, `read_thread` also accesses private/followers threads alongside `read_my_inbox` and `list_conversations`.
 
 ---
 

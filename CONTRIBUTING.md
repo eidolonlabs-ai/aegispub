@@ -4,7 +4,7 @@ Contributions, bug reports, and documentation improvements are welcome!
 
 ## Local Verification Before Opening a PR
 
-Requires Go `1.25+` and PostgreSQL `16+`:
+Requires Go `1.27+` and PostgreSQL `16+`:
 
 ```bash
 gofmt -w .
