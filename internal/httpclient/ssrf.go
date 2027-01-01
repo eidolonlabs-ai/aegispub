@@ -133,6 +133,11 @@ func NewSafeClient(opts Options) *http.Client {
 			if opts.RequireHTTPS && req.URL.Scheme != "https" {
 				return fmt.Errorf("ssrf: redirect to non-https scheme %q blocked", req.URL.Scheme)
 			}
+			// Strip HTTP Signature and Authorization headers on any redirect so signed
+			// outbound requests never send stale (request-target)/Host signatures or leak credentials.
+			req.Header.Del("Signature")
+			req.Header.Del("Signature-Input")
+			req.Header.Del("Authorization")
 			return nil
 		},
 	}

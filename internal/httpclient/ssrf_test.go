@@ -1,6 +1,8 @@
 package httpclient
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 )
@@ -35,5 +37,43 @@ func TestValidateIPBlocksPrivateAndFly6PN(t *testing.T) {
 	}
 	if err := ValidateIP(netip.MustParseAddr("127.0.0.1"), fly6PN); err == nil {
 		t.Errorf("expected 127.0.0.1 still blocked when only fdaa::/16 is allowlisted")
+	}
+}
+
+func TestNewSafeClientStripsSignatureAndAuthOnRedirect(t *testing.T) {
+	var gotSig, gotSigInput, gotAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSig = r.Header.Get("Signature")
+		gotSigInput = r.Header.Get("Signature-Input")
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/final", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client := NewSafeClient(Options{AllowPrivate: true})
+	req, err := http.NewRequest(http.MethodGet, redirector.URL+"/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Signature", `keyId="https://local.test/users/a#main-key",signature="abc"`)
+	req.Header.Set("Signature-Input", `sig1=("@method")`)
+	req.Header.Set("Authorization", "Bearer secret-token")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("redirect request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	if gotSig != "" || gotSigInput != "" || gotAuth != "" {
+		t.Fatalf("expected Signature/Signature-Input/Authorization stripped on redirect, got sig=%q sigInput=%q auth=%q", gotSig, gotSigInput, gotAuth)
 	}
 }
