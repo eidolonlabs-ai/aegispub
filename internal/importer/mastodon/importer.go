@@ -544,10 +544,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	// 5. Optional: import Mastodon image media_attachments when --storage-dir is set.
 	if opts.StorageDir != "" && len(importedStatusActor) > 0 {
 		mRows, err := src.QueryContext(ctx, `
-			SELECT CAST(id AS TEXT), CAST(status_id AS TEXT), COALESCE(file_file_name, ''), COALESCE(description, '')
-			FROM media_attachments
-			WHERE status_id IS NOT NULL AND COALESCE(file_file_name, '') != ''
-			ORDER BY id ASC`)
+			SELECT CAST(ma.id AS TEXT), CAST(ma.status_id AS TEXT), COALESCE(ma.file_file_name, ''), COALESCE(ma.description, '')
+			FROM media_attachments ma
+			WHERE ma.status_id IS NOT NULL AND COALESCE(ma.file_file_name, '') != ''
+			ORDER BY ma.id ASC`)
 		if err == nil {
 			byNote := map[string][]store.NoteAttachment{}
 			for mRows.Next() {

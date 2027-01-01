@@ -657,12 +657,15 @@ func TestMastodonImportPreservesMediaAttachmentOrder(t *testing.T) {
 		VALUES (9001, 42, $1, 'Gallery post', '', 0, $2)`, statusURI, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	// Insert media attachments out of ID order (300, 100, 200) to verify ORDER BY id ASC.
+	// Insert media attachments out of ID order across digit-length boundaries (9, 10, 999, 1000)
+	// so numeric BIGINT ORDER BY ma.id ASC ([9, 10, 999, 1000]) is distinguishable from both
+	// physical heap order ([999, 10, 1000, 9]) and lexicographic TEXT order (["10", "1000", "9", "999"]).
 	if _, err := src.ExecContext(ctx, `
 		INSERT INTO media_attachments (id, status_id, file_file_name, description) VALUES
-		(300, 9001, 'img3.png', 'third'),
-		(100, 9001, 'img1.png', 'first'),
-		(200, 9001, 'img2.png', 'second')`); err != nil {
+		(999, 9001, 'img3.png', 'third'),
+		(10, 9001, 'img2.png', 'second'),
+		(1000, 9001, 'img4.png', 'fourth'),
+		(9, 9001, 'img1.png', 'first')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -671,9 +674,10 @@ func TestMastodonImportPreservesMediaAttachmentOrder(t *testing.T) {
 	for _, m := range []struct {
 		dir, file string
 	}{
-		{"000/000/100", "img1.png"},
-		{"000/000/200", "img2.png"},
-		{"000/000/300", "img3.png"},
+		{"000/000/009", "img1.png"},
+		{"000/000/010", "img2.png"},
+		{"000/000/999", "img3.png"},
+		{"000/001/000", "img4.png"},
 	} {
 		p := filepath.Join(storageDir, "media_attachments", "files", m.dir, "original", m.file)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -691,17 +695,17 @@ func TestMastodonImportPreservesMediaAttachmentOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mastodon import: %v", err)
 	}
-	if rep.AttachmentsImported != 3 {
-		t.Fatalf("expected 3 attachments imported, got %+v", rep)
+	if rep.AttachmentsImported != 4 {
+		t.Fatalf("expected 4 attachments imported, got %+v", rep)
 	}
 	note, err := dst.GetNoteByURI(ctx, statusURI)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(note.Attachments) != 3 {
-		t.Fatalf("expected 3 attachments on note, got %d", len(note.Attachments))
+	if len(note.Attachments) != 4 {
+		t.Fatalf("expected 4 attachments on note, got %d", len(note.Attachments))
 	}
-	wantAlt := []string{"first", "second", "third"}
+	wantAlt := []string{"first", "second", "third", "fourth"}
 	for i, want := range wantAlt {
 		if note.Attachments[i].AltText != want {
 			t.Fatalf("attachment[%d].AltText = %q, want %q (all=%+v)", i, note.Attachments[i].AltText, want, note.Attachments)
