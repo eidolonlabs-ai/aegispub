@@ -181,19 +181,39 @@ func runServe() {
 
 	<-ctx.Done()
 	tel.Logger.Info("aegispub shutting down")
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutCancel()
-	_ = httpSrv.Shutdown(shutCtx)
+	gracefulShutdown(tel.Logger, httpSrv.Shutdown, bgWG.Wait, httpShutdownTimeout, bgShutdownTimeout)
+}
 
+const (
+	httpShutdownTimeout = 5 * time.Second
+	bgShutdownTimeout   = 10 * time.Second
+)
+
+func gracefulShutdown(
+	logger *slog.Logger,
+	shutdownHTTP func(context.Context) error,
+	waitBG func(),
+	httpTimeout, bgTimeout time.Duration,
+) {
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
+	defer httpCancel()
+	if err := shutdownHTTP(httpCtx); err != nil && logger != nil {
+		logger.Warn("http server shutdown did not complete cleanly", slog.Any("error", err))
+	}
+
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), bgTimeout)
+	defer bgCancel()
 	bgDone := make(chan struct{})
 	go func() {
-		bgWG.Wait()
+		waitBG()
 		close(bgDone)
 	}()
 	select {
 	case <-bgDone:
-	case <-shutCtx.Done():
-		tel.Logger.Warn("background workers did not finish before shutdown timeout")
+	case <-bgCtx.Done():
+		if logger != nil {
+			logger.Warn("background workers did not finish before shutdown timeout")
+		}
 	}
 }
 

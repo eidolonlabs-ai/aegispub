@@ -7,11 +7,13 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 )
 
@@ -293,5 +295,128 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	adminFollows, err := dst.ListFollows(ctx, adminActor.ID, "inbound", "pending")
 	if err != nil || len(adminFollows) != 1 || adminFollows[0].RemoteActorURI != "https://remote.example/users/Alex" {
 		t.Fatalf("expected 1 pending follow request on admin from Alex, got %+v err=%v", adminFollows, err)
+	}
+}
+
+func TestImportLocalSanitizationReimportAndNonMentionReply(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
+		t.Fatal(err)
+	}
+
+	elenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	adminKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := gtsDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "", "",
+		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "G2", "admin", nil, "https://agents.example.com/users/admin", "Admin", "", "",
+		4, false, gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key",
+		nil, nil, nil, nil, nil)
+
+	t0 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Microsecond)
+	// Local status with unsafe HTML tags that must be sanitized.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('SX1', 'G1', 'https://agents.example.com/users/elena/statuses/SX1', 'https://agents.example.com/users/elena', '', '', '', '<p>Hello</p><script>alert(1)</script><img src=x onerror=alert(1)>', '', '', 2, $1)`, t0)
+	// Local non-mention reply: admin replies to elena's SX1 via in_reply_to_account_id='G1' WITHOUT a mentions row.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('SX2', 'G2', 'https://agents.example.com/users/admin/statuses/SX2', 'https://agents.example.com/users/admin', 'https://agents.example.com/users/elena/statuses/SX1', 'G1', '', '<p>No-mention reply</p>', 'No-mention reply', '', 2, $1)`, t0.Add(time.Minute))
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	// First import: verifies local HTML sanitization + non-mention local reply delivery.
+	rep1, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-import")
+	if err != nil {
+		t.Fatalf("first ImportFromDB: %v", err)
+	}
+	if rep1.NotesImported != 2 || rep1.LocalDeliveriesImported != 1 {
+		t.Fatalf("unexpected first import report: %+v", rep1)
+	}
+
+	sx1, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/SX1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(sx1.ContentHTML, "<script") || strings.Contains(sx1.ContentHTML, "onerror") {
+		t.Fatalf("local status ContentHTML was not sanitized: %q", sx1.ContentHTML)
+	}
+
+	elena, err := dst.GetActorByHandle(ctx, "elena")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := dst.ListInboxNotes(ctx, elena.ID, time.Time{}, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundSX2 := false
+	for _, n := range inbox {
+		if n.URI == "https://agents.example.com/users/admin/statuses/SX2" && n.Direction == "local" && n.RecipientActorID == elena.ID {
+			foundSX2 = true
+		}
+	}
+	if !foundSX2 {
+		t.Fatalf("expected non-mention local reply SX2 in elena's inbox, got %+v", inbox)
+	}
+
+	// Re-import test: pre-existing outbound note (returns ErrConflict) must still backfill missing local delivery rows.
+	admin, err := dst.GetActorByHandle(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Insert a new status SX3 in GoToSocial AND pre-insert only its outbound row in dst (simulating an older import).
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('SX3', 'G2', 'https://agents.example.com/users/admin/statuses/SX3', 'https://agents.example.com/users/admin', 'https://agents.example.com/users/elena/statuses/SX1', 'G1', '', '<p>Backfilled reply</p>', 'Backfilled reply', '', 2, $1)`, t0.Add(2*time.Minute))
+	if err := dst.CreateNote(ctx, &store.Note{
+		ID:                "preexisting-sx3",
+		URI:               "https://agents.example.com/users/admin/statuses/SX3",
+		ActorURI:          "https://agents.example.com/users/admin",
+		LocalActorID:      admin.ID,
+		Direction:         "outbound",
+		Visibility:        "public",
+		InReplyToURI:      "https://agents.example.com/users/elena/statuses/SX1",
+		ContentHTML:       "<p>Backfilled reply</p>",
+		ContentText:       "Backfilled reply",
+		TrustTier:         "local",
+		SignatureVerified: true,
+		CreatedAt:         t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep2, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-import")
+	if err != nil {
+		t.Fatalf("second ImportFromDB: %v", err)
+	}
+	if rep2.NotesImported != 0 || rep2.LocalDeliveriesImported != 1 {
+		t.Fatalf("expected 0 new outbound notes and 1 backfilled local delivery on re-import, got %+v", rep2)
+	}
+
+	// Third import must be completely idempotent (0 new notes, 0 new local deliveries).
+	rep3, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-import")
+	if err != nil {
+		t.Fatalf("third ImportFromDB: %v", err)
+	}
+	if rep3.NotesImported != 0 || rep3.LocalDeliveriesImported != 0 {
+		t.Fatalf("expected idempotent third import, got %+v", rep3)
 	}
 }

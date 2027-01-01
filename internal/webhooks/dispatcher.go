@@ -265,8 +265,13 @@ func (d *Dispatcher) deliverOne(ctx context.Context, job *store.WebhookDelivery)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook target returned HTTP %d", resp.StatusCode)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
 	}
-	return nil
+	herr := fmt.Errorf("webhook target returned HTTP %d", resp.StatusCode)
+	// 4xx (other than timeout / rate limit) will not succeed on retry and says nothing about host health.
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		return jobs.Permanent(herr)
+	}
+	return herr
 }

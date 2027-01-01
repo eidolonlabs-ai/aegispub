@@ -3,6 +3,8 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -189,5 +191,100 @@ func TestPoolSweepIdleConcurrencyAndSubThresholdBreakerSweep(t *testing.T) {
 	b2.mu.Unlock()
 	if stillThere {
 		t.Fatal("expected stale sub-threshold breaker entry to be swept")
+	}
+}
+
+func TestPoolPanicRecovery(t *testing.T) {
+	items := []int{1, 2}
+	var mu sync.Mutex
+	var doneMu sync.Mutex
+	results := map[int]error{}
+
+	p := &Pool[int]{
+		Concurrency: 2,
+		PerHost:     2,
+		Breaker:     NewBreaker(5, time.Minute, time.Hour),
+		Claim: func(ctx context.Context, n int) ([]int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(items) == 0 {
+				return nil, nil
+			}
+			if n > len(items) {
+				n = len(items)
+			}
+			out := items[:n]
+			items = items[n:]
+			return out, nil
+		},
+		Host: func(int) string { return "panic.example" },
+		Handle: func(ctx context.Context, i int) error {
+			if i == 1 {
+				panic("unexpected handler crash")
+			}
+			return nil
+		},
+		Done: func(ctx context.Context, i int, err error) {
+			doneMu.Lock()
+			results[i] = err
+			doneMu.Unlock()
+		},
+	}
+
+	if _, err := p.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if results[1] == nil || !strings.Contains(results[1].Error(), "unexpected handler crash") {
+		t.Fatalf("expected item 1 to fail with panic error, got %v", results[1])
+	}
+	if results[2] != nil {
+		t.Fatalf("expected item 2 to succeed after item 1 panicked, got %v", results[2])
+	}
+}
+
+func TestDeferredErrorsDoNotModifyBreaker(t *testing.T) {
+	baseErr := errors.New("actor paused")
+	wrapped := fmt.Errorf("wrapped: %w", Deferred(baseErr))
+	if !IsDeferred(wrapped) {
+		t.Fatal("IsDeferred should match wrapped DeferredError")
+	}
+	if IsDeferred(baseErr) {
+		t.Fatal("IsDeferred must be false for plain errors")
+	}
+
+	b := NewBreaker(2, time.Minute, time.Hour)
+	// Record 1 prior failure (one short of opening).
+	b.Failure("h")
+
+	items := []int{1, 2, 3}
+	var doneCount int32
+	p := &Pool[int]{
+		Breaker:     b,
+		Concurrency: 1,
+		Claim: func(ctx context.Context, n int) ([]int, error) {
+			if len(items) == 0 {
+				return nil, nil
+			}
+			it := items[:1]
+			items = items[1:]
+			return it, nil
+		},
+		Host:   func(int) string { return "h" },
+		Handle: func(ctx context.Context, i int) error { return Deferred(baseErr) },
+		Done:   func(ctx context.Context, i int, err error) { atomic.AddInt32(&doneCount, 1) },
+	}
+	if _, err := p.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt32(&doneCount) != 3 {
+		t.Fatalf("expected Done called 3 times, got %d", doneCount)
+	}
+	if _, open := b.OpenUntil("h"); open {
+		t.Fatal("deferred errors must not open the breaker")
+	}
+	// One more real failure must open the breaker immediately, proving Deferred did not call Success().
+	b.Failure("h")
+	if _, open := b.OpenUntil("h"); !open {
+		t.Fatal("deferred errors must not reset prior breaker failure count")
 	}
 }

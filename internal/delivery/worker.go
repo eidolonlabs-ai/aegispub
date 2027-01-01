@@ -94,12 +94,14 @@ func (w *Worker) Wake() {
 // ProcessBatch synchronously delivers everything currently due (tests and one-shot tools).
 func (w *Worker) ProcessBatch(ctx context.Context, _ int) (int, error) { return w.pool.Drain(ctx) }
 
+const deferDeliveryInterval = 5 * time.Minute
+
 func (w *Worker) done(ctx context.Context, job *store.DeliveryJob, err error) {
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 
 	if errors.Is(err, errDeferDelivery) {
-		if dErr := w.Store.DeferDeliveryJob(dbCtx, job.ID, time.Now().UTC().Add(15*time.Second)); dErr != nil {
+		if dErr := w.Store.DeferDeliveryJob(dbCtx, job.ID, time.Now().UTC().Add(deferDeliveryInterval)); dErr != nil {
 			slog.ErrorContext(dbCtx, "defer delivery job failed", "job_id", job.ID, "error", dErr.Error())
 		}
 		return
@@ -253,7 +255,7 @@ func (w *Worker) handleJob(ctx context.Context, job *store.DeliveryJob) error {
 	err := w.deliverOne(ctx, job)
 	if errors.Is(err, errDeferDelivery) {
 		w.done(ctx, job, err)
-		return nil
+		return jobs.Deferred(err)
 	}
 	if err != nil {
 		span.RecordError(err)

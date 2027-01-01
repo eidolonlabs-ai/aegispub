@@ -5,7 +5,9 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -24,6 +26,23 @@ func Permanent(err error) error { return &PermanentError{Err: err} }
 func IsPermanent(err error) bool {
 	var p *PermanentError
 	return errors.As(err, &p)
+}
+
+// DeferredError marks a job that was deferred locally (e.g. actor paused or agents frozen)
+// rather than succeeding or failing against the remote host. It neither closes nor trips
+// the host's circuit breaker.
+type DeferredError struct{ Err error }
+
+func (e *DeferredError) Error() string { return e.Err.Error() }
+func (e *DeferredError) Unwrap() error { return e.Err }
+
+// Deferred wraps err as a DeferredError.
+func Deferred(err error) error { return &DeferredError{Err: err} }
+
+// IsDeferred reports whether err is (or wraps) a DeferredError.
+func IsDeferred(err error) bool {
+	var d *DeferredError
+	return errors.As(err, &d)
 }
 
 type hostSemaphore struct {
@@ -120,6 +139,20 @@ func (p *Pool[T]) sweepIdle() {
 	}
 }
 
+func (p *Pool[T]) runHandle(ctx context.Context, item T, host string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(ctx, "job handler panicked",
+				"host", host,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+			err = fmt.Errorf("job handler panic: %v", r)
+		}
+	}()
+	return p.Handle(ctx, item)
+}
+
 // dispatch claims up to the free capacity and starts workers. It returns the number claimed.
 func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 	freeGlobal := cap(p.sem) - len(p.sem)
@@ -155,6 +188,15 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 				default:
 				}
 			}()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.ErrorContext(ctx, "job worker panicked",
+						"host", host,
+						"panic", r,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
 			// Acquire the per-host slot BEFORE occupying a global worker slot so one slow remote
 			// host never starves deliveries to healthy hosts.
 			hs := p.acquireHostSem(host)
@@ -184,12 +226,12 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 				}
 				return
 			}
-			err := p.Handle(ctx, item)
+			err := p.runHandle(ctx, item, host)
 			<-p.sem
 
 			if err == nil {
 				p.Breaker.Success(host)
-			} else if !IsPermanent(err) && ctx.Err() == nil {
+			} else if !IsPermanent(err) && !IsDeferred(err) && ctx.Err() == nil {
 				p.Breaker.Failure(host)
 			}
 			if p.Done != nil {

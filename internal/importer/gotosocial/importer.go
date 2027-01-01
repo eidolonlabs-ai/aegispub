@@ -219,6 +219,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			CreatedAt:                 actorCreatedAt,
 		}
 		if err := dst.CreateActor(ctx, actor); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				if existing, gErr := dst.GetActorByHandle(ctx, handle); gErr == nil {
+					gtsIDToLocalID[r.gtsID] = existing.ID
+					gtsIDToLocalURI[r.gtsID] = cfg.ActorURI(existing.Handle)
+					gtsIDIsAgent[r.gtsID] = existing.Kind == "agent"
+					continue
+				}
+			}
 			rep.Skipped = append(rep.Skipped, handle+" (create: "+err.Error()+")")
 			continue
 		}
@@ -691,12 +699,18 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			if acctURI == "" {
 				acctURI = gtsIDToLocalURI[gtsAcctID]
 			}
+			cleanHTML := sanitizer.Sanitize(contentHTML)
 			plain := strings.TrimSpace(textRaw)
 			if plain == "" {
-				plain = activitypub.StripHTML(contentHTML)
+				plain = activitypub.StripHTML(cleanHTML)
 			}
 			if plain == "" {
 				continue
+			}
+			if inReplyToAcctID != "" {
+				if id, ok := gtsIDToLocalID[inReplyToAcctID]; ok {
+					addStatusRecip(gtsStatusID, id)
+				}
 			}
 			isBot := gtsIDIsAgent[gtsAcctID]
 			botHopCount := 0
@@ -709,7 +723,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				}
 			}
 			noteID := uuid.NewString()
-			if err := dst.CreateNote(ctx, &store.Note{
+			createErr := dst.CreateNote(ctx, &store.Note{
 				ID:                noteID,
 				URI:               uri,
 				ActorURI:          acctURI,
@@ -717,7 +731,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				Direction:         "outbound",
 				Visibility:        vis,
 				InReplyToURI:      inReplyTo,
-				ContentHTML:       contentHTML,
+				ContentHTML:       cleanHTML,
 				ContentText:       plain,
 				SummaryCW:         cw,
 				Mentions:          mentions,
@@ -726,11 +740,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				TrustTier:         "local",
 				SignatureVerified: true,
 				CreatedAt:         createdAt.UTC(),
-			}); err == nil {
+			})
+			if createErr == nil {
 				gtsStatusToNote[gtsStatusID] = struct{ noteID, actorID string }{noteID, localID}
+				rep.NotesImported++
+			}
+			if createErr == nil || errors.Is(createErr, store.ErrConflict) {
 				uriToLocalActorID[uri] = localID
 				uriToBotHops[uri] = botHopCount
-				rep.NotesImported++
 				for _, recipID := range statusLocalRecipients[gtsStatusID] {
 					if recipID == localID {
 						continue
@@ -743,7 +760,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 						Direction:         "local",
 						Visibility:        vis,
 						InReplyToURI:      inReplyTo,
-						ContentHTML:       contentHTML,
+						ContentHTML:       cleanHTML,
 						ContentText:       plain,
 						SummaryCW:         cw,
 						Mentions:          mentions,

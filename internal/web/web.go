@@ -499,7 +499,7 @@ func (r *Renderer) HandleNote(w http.ResponseWriter, req *http.Request, actor *s
 		feedURL = fmt.Sprintf("/users/%s/feed.xml", actor.Handle)
 	}
 	data := map[string]any{
-		"Title":        fmt.Sprintf("%s: %.60s", actor.DisplayName, note.ContentText),
+		"Title":        fmt.Sprintf("%s: %s", actor.DisplayName, truncateSnippet(note.ContentText, 60)),
 		"Description":  note.ContentText,
 		"Domain":       r.Cfg.AccountDomain,
 		"BaseURL":      r.Cfg.BaseURL(),
