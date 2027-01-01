@@ -774,13 +774,14 @@ func (e *Engine) UpdateGovernance(ctx context.Context, reqID string, p *auth.Pri
 
 // OutboundCheckRequest describes an outbound note being evaluated by the governance engine.
 type OutboundCheckRequest struct {
-	Visibility   string
-	ContentText  string
-	SummaryCW    string
-	InReplyToURI string
-	Mentions     []string // e.g. ["@alice@remote.example"]
-	BotHopCount  int
-	SkipApproval bool // set true when publishing a sponsor-approved draft
+	Visibility      string
+	ContentText     string
+	SummaryCW       string
+	InReplyToURI    string
+	ConversationURI string
+	Mentions        []string // e.g. ["@alice@remote.example"]
+	BotHopCount     int
+	SkipApproval    bool // set true when publishing a sponsor-approved draft
 }
 
 // OutboundDecision is the outcome of EvaluateOutboundNote.
@@ -851,26 +852,71 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 
 		gov := actor.Governance
 
+		var parent *store.Note
+		if req.InReplyToURI != "" {
+			if pNote, err := e.Store.GetNoteByURIForRecipient(ctx, req.InReplyToURI, actor.ID); err == nil && pNote != nil &&
+				(pNote.Direction == "inbound" || pNote.Direction == "local") && pNote.RecipientActorID == actor.ID {
+				parent = pNote
+			}
+		}
+
+		// Resolve conversationURI for conversation-scoped anti-pester checks.
+		conversationURI := ""
+		if parent != nil {
+			if parent.ConversationURI != "" {
+				conversationURI = parent.ConversationURI
+			} else {
+				conversationURI = parent.URI
+			}
+		} else if c := strings.TrimSpace(req.ConversationURI); c != "" {
+			conversationURI = c
+		} else if req.InReplyToURI != "" {
+			if own, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && own != nil && own.LocalActorID == actor.ID && own.ConversationURI != "" {
+				conversationURI = own.ConversationURI
+			} else {
+				conversationURI = req.InReplyToURI
+			}
+		}
+
+		isParentCoParticipant := func(ph ParsedHandle, targetURI string) bool {
+			if parent == nil {
+				return false
+			}
+			m := ph.Canonical()
+			if (targetURI != "" && strings.EqualFold(targetURI, parent.ActorURI)) ||
+				(targetURI == "" && mentionMatchesActorURI(m, parent.ActorURI)) {
+				return true
+			}
+			for _, pm := range parent.Mentions {
+				if pParsed, err := ParseFediverseHandle(pm); err == nil {
+					if pParsed.Canonical() == ph.Canonical() || pParsed.CanonicalHostOnly() == ph.CanonicalHostOnly() {
+						return true
+					}
+				} else if (targetURI != "" && strings.EqualFold(pm, targetURI)) || mentionMatchesActorURI(m, pm) {
+					return true
+				}
+			}
+			return false
+		}
+
+		targetURIs := make([]string, len(parsedMentions))
+		for idx, ph := range parsedMentions {
+			targetURIs[idx] = e.resolveParsedHandleURI(ctx, ph)
+		}
+
 		checkAuthorizedContacts := func(denialCode string) ([]time.Time, *OutboundDecision, error) {
 			lastInboundByMention := make([]time.Time, len(parsedMentions))
 			for idx, ph := range parsedMentions {
-				m := ph.Canonical()
-				targetURI := e.resolveParsedHandleURI(ctx, ph)
+				targetURI := targetURIs[idx]
 				var lastInbound time.Time
 				if targetURI != "" {
 					lastInbound, _ = e.Store.LastInboundFrom(ctx, actor.ID, targetURI)
 				}
 				repliedToInbound := false
-				if req.InReplyToURI != "" {
-					if parent, err := e.Store.GetNoteByURI(ctx, req.InReplyToURI); err == nil && parent != nil &&
-						parent.Direction == "inbound" && parent.RecipientActorID == actor.ID {
-						if (targetURI != "" && strings.EqualFold(targetURI, parent.ActorURI)) ||
-							(targetURI == "" && mentionMatchesActorURI(m, parent.ActorURI)) {
-							repliedToInbound = true
-							if lastInbound.IsZero() || parent.CreatedAt.After(lastInbound) {
-								lastInbound = parent.CreatedAt
-							}
-						}
+				if isParentCoParticipant(ph, targetURI) {
+					repliedToInbound = true
+					if lastInbound.IsZero() || parent.CreatedAt.After(lastInbound) {
+						lastInbound = parent.CreatedAt
 					}
 				}
 				if !gov.AllowColdDMs && !req.SkipApproval && !repliedToInbound && lastInbound.IsZero() {
@@ -915,10 +961,26 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			if dec != nil || dErr != nil {
 				return dec, dErr
 			}
-			// Anti-pester: at most N direct messages to someone since they last replied.
+			// Anti-pester: at most N direct messages to someone since they last replied
+			// (scoped per conversation when replying in an existing thread, global for brand-new DMs).
 			if gov.MaxUnansweredOutbound > 0 {
 				for idx, ph := range parsedMentions {
-					n, err := e.Store.CountDirectMentionsSince(ctx, actor.ID, ph.Canonical(), lastInboundByMention[idx])
+					var (
+						n   int
+						err error
+					)
+					if conversationURI != "" {
+						var convLastInbound time.Time
+						if targetURIs[idx] != "" {
+							convLastInbound, _ = e.Store.LastInboundInConversation(ctx, actor.ID, conversationURI, targetURIs[idx])
+						}
+						if isParentCoParticipant(ph, targetURIs[idx]) && (convLastInbound.IsZero() || parent.CreatedAt.After(convLastInbound)) {
+							convLastInbound = parent.CreatedAt
+						}
+						n, err = e.Store.CountDirectMentionsInConversationSince(ctx, actor.ID, conversationURI, ph.Canonical(), convLastInbound)
+					} else {
+						n, err = e.Store.CountDirectMentionsSince(ctx, actor.ID, ph.Canonical(), lastInboundByMention[idx])
+					}
 					if err != nil {
 						return nil, fmt.Errorf("check unanswered outbound count: %w", err)
 					}

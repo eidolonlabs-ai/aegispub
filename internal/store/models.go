@@ -209,6 +209,8 @@ type Note struct {
 	Direction         string           `json:"direction"`  // inbound | outbound | local
 	Visibility        string           `json:"visibility"` // public | unlisted | followers | direct
 	InReplyToURI      string           `json:"in_reply_to_uri,omitempty"`
+	ConversationURI   string           `json:"conversation_uri,omitempty"`
+	DirectlyAddressed bool             `json:"directly_addressed"`
 	ContentHTML       string           `json:"content_html"`
 	ContentText       string           `json:"content_text"`
 	SummaryCW         string           `json:"summary_cw,omitempty"`
@@ -220,6 +222,28 @@ type Note struct {
 	SignatureVerified bool             `json:"signature_verified"`
 	RawActivityJSON   string           `json:"-"`
 	CreatedAt         time.Time        `json:"created_at"`
+}
+
+// InboxQuery configures filtered, cursor-paginated inbox note queries.
+type InboxQuery struct {
+	RecipientActorID      string
+	DirectlyAddressedOnly bool
+	Since                 time.Time
+	SinceID               string
+	Limit                 int
+}
+
+// ConversationSummary summarizes a multi-turn conversation (DM or addressed thread) for an actor.
+type ConversationSummary struct {
+	ConversationURI string    `json:"conversation_uri"`
+	Visibility      string    `json:"visibility"`
+	Participants    []string  `json:"participants"`
+	MessageCount    int       `json:"message_count"`
+	LastNoteURI     string    `json:"last_note_uri"`
+	LastSenderURI   string    `json:"last_sender_uri"`
+	LastDirection   string    `json:"last_direction"`
+	LastContentText string    `json:"last_content_text"`
+	LastCreatedAt   time.Time `json:"last_created_at"`
 }
 
 // DraftNote is a pending outbound note awaiting Human Sponsor approval (supervised autonomy).

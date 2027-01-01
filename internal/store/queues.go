@@ -298,6 +298,23 @@ func (s *Store) LastInboundFrom(ctx context.Context, recipientActorID, senderURI
 	return t, err
 }
 
+// LastInboundInConversation returns when senderURI last sent a note to recipientActorID
+// within conversationURI (zero if never).
+func (s *Store) LastInboundInConversation(ctx context.Context, recipientActorID, conversationURI, senderURI string) (time.Time, error) {
+	conv := strings.TrimSpace(conversationURI)
+	if conv == "" {
+		return time.Time{}, nil
+	}
+	var t time.Time
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT created_at FROM notes
+		WHERE recipient_actor_id = ? AND conversation_uri = ? AND actor_uri = ? AND direction IN ('inbound', 'local')
+		ORDER BY created_at DESC LIMIT 1`), recipientActorID, conv, senderURI).Scan(&t)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return t, err
+}
+
 // CountDirectMentionsSince counts direct notes from the local actor that mention handle after since.
 func (s *Store) CountDirectMentionsSince(ctx context.Context, localActorID, handle string, since time.Time) (int, error) {
 	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(handle)), "@")
@@ -312,6 +329,25 @@ func (s *Store) CountDirectMentionsSince(ctx context.Context, localActorID, hand
 		WHERE local_actor_id = ? AND direction = 'outbound' AND visibility = 'direct'
 		AND (mentions_json LIKE ? ESCAPE '\' OR mentions_json LIKE ? ESCAPE '\') AND created_at > ?`),
 		localActorID, `%"`+escWithAt+`"%`, `%"`+escNoAt+`"%`, since).Scan(&n)
+	return n, err
+}
+
+// CountDirectMentionsInConversationSince counts outbound direct notes from localActorID
+// within conversationURI that mention targetHandle after since.
+func (s *Store) CountDirectMentionsInConversationSince(ctx context.Context, localActorID, conversationURI, targetHandle string, since time.Time) (int, error) {
+	conv := strings.TrimSpace(conversationURI)
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(targetHandle)), "@")
+	if conv == "" || norm == "" {
+		return 0, nil
+	}
+	escRepl := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	escWithAt := escRepl.Replace("@" + norm)
+	escNoAt := escRepl.Replace(norm)
+	var n int
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
+		WHERE local_actor_id = ? AND conversation_uri = ? AND direction = 'outbound' AND visibility = 'direct'
+		AND (mentions_json LIKE ? ESCAPE '\' OR mentions_json LIKE ? ESCAPE '\') AND created_at > ?`),
+		localActorID, conv, `%"`+escWithAt+`"%`, `%"`+escNoAt+`"%`, since).Scan(&n)
 	return n, err
 }
 
@@ -366,6 +402,75 @@ func (s *Store) ListFollowerInboxes(ctx context.Context, localActorID string) ([
 		if fi.Inbox != "" {
 			out = append(out, fi)
 		}
+	}
+	return out, rows.Err()
+}
+
+// ListLocalFollowerIDs returns the IDs of active local actors who have an accepted follow of localActorID.
+func (s *Store) ListLocalFollowerIDs(ctx context.Context, localActorID string) ([]string, error) {
+	if strings.TrimSpace(localActorID) == "" {
+		return []string{}, nil
+	}
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(`SELECT DISTINCT a.id
+		FROM follows f
+		JOIN actors a
+		  ON a.status = 'active'
+		 AND (
+			a.public_key_uri = f.remote_actor_uri || '#main-key'
+			OR (
+				f.activity_uri <> ''
+				AND EXISTS (
+					SELECT 1 FROM follows f_out
+					WHERE f_out.local_actor_id = a.id
+					  AND f_out.direction = 'outbound'
+					  AND f_out.state = 'accepted'
+					  AND f_out.activity_uri = f.activity_uri
+				)
+			)
+		 )
+		WHERE f.local_actor_id = ?
+		  AND f.direction = 'inbound'
+		  AND f.state = 'accepted'
+		  AND a.id <> ?
+		ORDER BY a.id ASC`), localActorID, localActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ListLocalFollowersOfRemote returns all active local actors with an accepted outbound follow of remoteActorURI.
+func (s *Store) ListLocalFollowersOfRemote(ctx context.Context, remoteActorURI string) ([]*Actor, error) {
+	uri := strings.TrimSpace(remoteActorURI)
+	if uri == "" {
+		return []*Actor{}, nil
+	}
+	q := s.rebind(`SELECT ` + actorSelectColsQualified + `
+		FROM follows f
+		JOIN actors a ON a.id = f.local_actor_id
+		WHERE f.remote_actor_uri = ? AND f.direction = 'outbound' AND f.state = 'accepted' AND a.status = 'active'
+		ORDER BY a.handle ASC`)
+	rows, err := s.q(ctx).QueryContext(ctx, q, uri)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*Actor, 0)
+	for rows.Next() {
+		a, err := scanActorScanner(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }

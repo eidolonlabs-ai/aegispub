@@ -484,6 +484,13 @@ const actorSelectCols = `id, handle, kind, sponsor_id, sponsor_visibility, oidc_
 	governance_json, webhook_url, webhook_secret_enc, attestation_expires_at,
 	created_at, updated_at`
 
+const actorSelectColsQualified = `a.id, a.handle, a.kind, a.sponsor_id, a.sponsor_visibility, a.oidc_issuer, a.oidc_client_id,
+	a.display_name, a.bio, a.fields_json, a.avatar_content_type, a.avatar_etag,
+	a.rsa_private_key_enc, a.rsa_public_key_pem, a.public_key_uri,
+	a.also_known_as_json, a.pinned_note_ids_json, a.moved_to_uri, a.status, a.manually_approves_followers,
+	a.governance_json, a.webhook_url, a.webhook_secret_enc, a.attestation_expires_at,
+	a.created_at, a.updated_at`
+
 func (s *Store) GetActorByHandle(ctx context.Context, handle string) (*Actor, error) {
 	return s.scanActorRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
 		`SELECT `+actorSelectCols+` FROM actors WHERE handle = ?`), strings.ToLower(strings.TrimSpace(handle))))
@@ -1265,6 +1272,9 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 	if n.CreatedAt.IsZero() {
 		n.CreatedAt = time.Now().UTC()
 	}
+	if n.ConversationURI == "" && n.InReplyToURI == "" {
+		n.ConversationURI = n.URI
+	}
 	mentionsJSON, _ := json.Marshal(n.Mentions)
 	if len(n.Mentions) == 0 {
 		mentionsJSON = []byte("[]")
@@ -1282,12 +1292,14 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 	}
 	q := s.rebind(`INSERT INTO notes (
 		id, uri, actor_uri, local_actor_id, recipient_actor_id, direction, visibility,
-		in_reply_to_uri, content_html, content_text, summary_cw, mentions_json, attachments_json,
+		in_reply_to_uri, conversation_uri, directly_addressed,
+		content_html, content_text, summary_cw, mentions_json, attachments_json,
 		bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	_, err := s.q(ctx).ExecContext(ctx, q,
 		n.ID, n.URI, n.ActorURI, localID, recipID, n.Direction, n.Visibility,
-		n.InReplyToURI, n.ContentHTML, n.ContentText, n.SummaryCW, string(mentionsJSON), string(attachmentsJSON),
+		n.InReplyToURI, n.ConversationURI, n.DirectlyAddressed,
+		n.ContentHTML, n.ContentText, n.SummaryCW, string(mentionsJSON), string(attachmentsJSON),
 		n.BotHopCount, boolToInt(n.SenderIsBot), n.TrustTier, boolToInt(n.SignatureVerified),
 		n.RawActivityJSON, n.CreatedAt,
 	)
@@ -1295,11 +1307,13 @@ func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 }
 
 const noteSelectCols = `id, uri, actor_uri, local_actor_id, recipient_actor_id, direction, visibility,
-	in_reply_to_uri, content_html, content_text, summary_cw, mentions_json, attachments_json,
+	in_reply_to_uri, conversation_uri, directly_addressed,
+	content_html, content_text, summary_cw, mentions_json, attachments_json,
 	bot_hop_count, sender_is_bot, trust_tier, signature_verified, raw_activity_json, created_at`
 
 const noteSelectColsQualified = `n.id, n.uri, n.actor_uri, n.local_actor_id, n.recipient_actor_id, n.direction, n.visibility,
-	n.in_reply_to_uri, n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
+	n.in_reply_to_uri, n.conversation_uri, n.directly_addressed,
+	n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
 	n.bot_hop_count, n.sender_is_bot, n.trust_tier, n.signature_verified, n.raw_activity_json, n.created_at`
 
 func (s *Store) GetNoteByID(ctx context.Context, id string) (*Note, error) {
@@ -1310,6 +1324,13 @@ func (s *Store) GetNoteByURI(ctx context.Context, uri string) (*Note, error) {
 	return s.scanNoteRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
 		`SELECT `+noteSelectCols+` FROM notes WHERE uri = ?
 		 ORDER BY CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC LIMIT 1`), uri))
+}
+
+// GetNoteByURIForRecipient returns the specific note copy delivered to recipientActorID.
+func (s *Store) GetNoteByURIForRecipient(ctx context.Context, uri, recipientActorID string) (*Note, error) {
+	return s.scanNoteRow(s.q(ctx).QueryRowContext(ctx, s.rebind(
+		`SELECT `+noteSelectCols+` FROM notes WHERE uri = ? AND recipient_actor_id = ? LIMIT 1`),
+		uri, recipientActorID))
 }
 
 // DeleteRemoteNote deletes inbound copies of a note, only when the requesting remote actor authored it.
@@ -1512,24 +1533,52 @@ func (s *Store) ListPublicThread(ctx context.Context, focus *Note, maxAncestors,
 }
 
 func (s *Store) ListInboxNotes(ctx context.Context, recipientActorID string, since time.Time, limit int) ([]*Note, error) {
+	return s.ListInboxNotesWithOptions(ctx, InboxQuery{
+		RecipientActorID: recipientActorID,
+		Since:            since,
+		Limit:            limit,
+	})
+}
+
+// ListInboxNotesWithOptions lists inbox notes for a recipient with optional direct-addressing
+// filtering and (created_at, id) cursor tie-breaking.
+func (s *Store) ListInboxNotesWithOptions(ctx context.Context, opts InboxQuery) ([]*Note, error) {
+	if strings.TrimSpace(opts.RecipientActorID) == "" {
+		return []*Note{}, nil
+	}
+	limit := opts.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	if since.IsZero() {
-		q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
-			WHERE recipient_actor_id = ? AND direction IN ('inbound', 'local')
-			ORDER BY created_at DESC LIMIT ?`)
-		return s.queryNotes(ctx, q, recipientActorID, limit)
+	var conds []string
+	var args []any
+	conds = append(conds, "recipient_actor_id = ?", "direction IN ('inbound', 'local')")
+	args = append(args, opts.RecipientActorID)
+	if opts.DirectlyAddressedOnly {
+		conds = append(conds, "directly_addressed = TRUE")
 	}
-	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes
-		WHERE recipient_actor_id = ? AND direction IN ('inbound', 'local') AND created_at > ?
-		ORDER BY created_at ASC LIMIT ?`)
-	return s.queryNotes(ctx, q, recipientActorID, since, limit)
+	var orderBy string
+	if opts.Since.IsZero() {
+		orderBy = "ORDER BY created_at DESC, id DESC LIMIT ?"
+		args = append(args, limit)
+	} else {
+		if opts.SinceID != "" {
+			conds = append(conds, "(created_at, id) > (?, ?)")
+			args = append(args, opts.Since, opts.SinceID)
+		} else {
+			conds = append(conds, "created_at > ?")
+			args = append(args, opts.Since)
+		}
+		orderBy = "ORDER BY created_at ASC, id ASC LIMIT ?"
+		args = append(args, limit)
+	}
+	q := s.rebind(`SELECT ` + noteSelectCols + ` FROM notes WHERE ` + strings.Join(conds, " AND ") + ` ` + orderBy)
+	return s.queryNotes(ctx, q, args...)
 }
 
 // ListThreadNotes walks up known public/unlisted ancestors to the highest stored conversation root
 // and recursively collects all known public/unlisted descendants (deduplicated by canonical URI,
-// ordered oldest-first).
+// ordered oldest-first, depth-capped, and anchored so rootOrReplyURI is never dropped by limit).
 func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limit int) ([]*Note, error) {
 	uri := strings.TrimSpace(rootOrReplyURI)
 	if uri == "" {
@@ -1577,24 +1626,279 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			) candidate
 			WHERE uri IS NOT NULL
 		),
-		thread_uris(uri) AS (
-			SELECT r.uri FROM root r
-			UNION
-			SELECT c.uri
+		thread_uris(uri, depth, visited) AS (
+			SELECT r.uri, 0, ARRAY[r.uri] FROM root r
+			UNION ALL
+			SELECT c.uri, t.depth + 1, t.visited || c.uri
 			FROM thread_uris t
-			JOIN notes c ON c.in_reply_to_uri = t.uri
-			WHERE c.visibility IN ('public', 'unlisted')
-		)
-		SELECT ` + noteSelectCols + ` FROM (
+			JOIN (
+				SELECT DISTINCT uri, in_reply_to_uri
+				FROM notes
+				WHERE visibility IN ('public', 'unlisted')
+			) c ON c.in_reply_to_uri = t.uri
+			WHERE t.depth < 50
+			  AND NOT (c.uri = ANY(t.visited))
+		),
+		dedup AS (
 			SELECT DISTINCT ON (n.uri) ` + noteSelectColsQualified + `
-			FROM thread_uris t
+			FROM (SELECT DISTINCT uri FROM thread_uris) t
 			JOIN notes n ON n.uri = t.uri
 			WHERE n.visibility IN ('public', 'unlisted')
 			ORDER BY n.uri, CASE n.direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, n.created_at ASC
-		) sub
-		ORDER BY created_at ASC, id ASC
-		LIMIT $2`
+		),
+		ordered AS (
+			SELECT ` + noteSelectCols + `,
+				ROW_NUMBER() OVER (ORDER BY created_at ASC, id ASC) AS rn,
+				COUNT(*) OVER () AS total_cnt
+			FROM dedup
+		),
+		bounds AS (
+			SELECT
+				COALESCE((SELECT rn FROM ordered WHERE uri = $1 LIMIT 1), 1) AS target_rn,
+				COALESCE((SELECT MAX(total_cnt) FROM ordered), 0) AS total_cnt
+		),
+		win AS (
+			SELECT
+				CASE
+					WHEN target_rn <= $2 THEN 1
+					ELSE GREATEST(1, LEAST(total_cnt, target_rn + ($2 / 4)) - $2 + 1)
+				END AS start_rn,
+				CASE
+					WHEN target_rn <= $2 THEN $2
+					ELSE LEAST(total_cnt, target_rn + ($2 / 4))
+				END AS end_rn
+			FROM bounds
+		)
+		SELECT ` + noteSelectCols + `
+		FROM ordered, win
+		WHERE ordered.rn BETWEEN win.start_rn AND win.end_rn
+		ORDER BY created_at ASC, id ASC`
 	return s.queryNotes(ctx, q, uri, limit)
+}
+
+// ListThreadNotesForActor returns thread notes visible to actorID: all public/unlisted notes
+// plus direct/followers notes where local_actor_id = actorID or recipient_actor_id = actorID
+// (including the actor's own outbound replies). Depth-capped and anchored around rootOrReplyURI.
+func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrReplyURI string, limit int) ([]*Note, error) {
+	if strings.TrimSpace(actorID) == "" {
+		return s.ListThreadNotes(ctx, rootOrReplyURI, limit)
+	}
+	uri := strings.TrimSpace(rootOrReplyURI)
+	if uri == "" {
+		return []*Note{}, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	q := `WITH RECURSIVE
+		ancestors(uri, in_reply_to_uri, depth, visited) AS (
+			SELECT seed.uri, seed.in_reply_to_uri, 0, ARRAY[seed.uri]
+			FROM (
+				SELECT uri, in_reply_to_uri
+				FROM notes
+				WHERE uri = $2
+				  AND (visibility IN ('public', 'unlisted') OR local_actor_id = $1 OR recipient_actor_id = $1)
+				ORDER BY CASE
+					WHEN recipient_actor_id = $1 THEN 0
+					WHEN local_actor_id = $1 THEN 1
+					WHEN direction = 'outbound' THEN 2
+					WHEN direction = 'local' THEN 3
+					ELSE 4
+				END, created_at ASC
+				LIMIT 1
+			) seed
+			UNION ALL
+			SELECT p.uri, p.in_reply_to_uri, a.depth + 1, a.visited || p.uri
+			FROM ancestors a
+			CROSS JOIN LATERAL (
+				SELECT uri, in_reply_to_uri
+				FROM notes
+				WHERE uri = a.in_reply_to_uri
+				  AND (visibility IN ('public', 'unlisted') OR local_actor_id = $1 OR recipient_actor_id = $1)
+				ORDER BY CASE
+					WHEN recipient_actor_id = $1 THEN 0
+					WHEN local_actor_id = $1 THEN 1
+					WHEN direction = 'outbound' THEN 2
+					WHEN direction = 'local' THEN 3
+					ELSE 4
+				END, created_at ASC
+				LIMIT 1
+			) p
+			WHERE a.in_reply_to_uri <> ''
+			  AND a.depth < 50
+			  AND NOT (p.uri = ANY(a.visited))
+		),
+		root AS (
+			SELECT uri FROM (
+				SELECT COALESCE(
+					(SELECT uri FROM ancestors ORDER BY depth DESC LIMIT 1),
+					CASE
+						WHEN NOT EXISTS (
+							SELECT 1 FROM notes priv
+							WHERE priv.uri = $2
+							  AND priv.visibility NOT IN ('public', 'unlisted')
+							  AND COALESCE(priv.local_actor_id, '') <> $1
+							  AND COALESCE(priv.recipient_actor_id, '') <> $1
+						) THEN $2
+						ELSE NULL
+					END
+				) AS uri
+			) candidate
+			WHERE uri IS NOT NULL
+		),
+		thread_uris(uri, depth, visited) AS (
+			SELECT r.uri, 0, ARRAY[r.uri] FROM root r
+			UNION ALL
+			SELECT c.uri, t.depth + 1, t.visited || c.uri
+			FROM thread_uris t
+			JOIN (
+				SELECT DISTINCT uri, in_reply_to_uri
+				FROM notes
+				WHERE visibility IN ('public', 'unlisted') OR local_actor_id = $1 OR recipient_actor_id = $1
+			) c ON c.in_reply_to_uri = t.uri
+			WHERE t.depth < 50
+			  AND NOT (c.uri = ANY(t.visited))
+		),
+		dedup AS (
+			SELECT DISTINCT ON (n.uri) ` + noteSelectColsQualified + `
+			FROM (SELECT DISTINCT uri FROM thread_uris) t
+			JOIN notes n ON n.uri = t.uri
+			WHERE n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1
+			ORDER BY n.uri, CASE
+				WHEN n.local_actor_id = $1 AND n.direction = 'outbound' THEN 0
+				WHEN n.recipient_actor_id = $1 THEN 1
+				WHEN n.direction = 'outbound' THEN 2
+				WHEN n.direction = 'local' THEN 3
+				ELSE 4
+			END, n.created_at ASC
+		),
+		ordered AS (
+			SELECT ` + noteSelectCols + `,
+				ROW_NUMBER() OVER (ORDER BY created_at ASC, id ASC) AS rn,
+				COUNT(*) OVER () AS total_cnt
+			FROM dedup
+		),
+		bounds AS (
+			SELECT
+				COALESCE((SELECT rn FROM ordered WHERE uri = $2 LIMIT 1), 1) AS target_rn,
+				COALESCE((SELECT MAX(total_cnt) FROM ordered), 0) AS total_cnt
+		),
+		win AS (
+			SELECT
+				CASE
+					WHEN target_rn <= $3 THEN 1
+					ELSE GREATEST(1, LEAST(total_cnt, target_rn + ($3 / 4)) - $3 + 1)
+				END AS start_rn,
+				CASE
+					WHEN target_rn <= $3 THEN $3
+					ELSE LEAST(total_cnt, target_rn + ($3 / 4))
+				END AS end_rn
+			FROM bounds
+		)
+		SELECT ` + noteSelectCols + `
+		FROM ordered, win
+		WHERE ordered.rn BETWEEN win.start_rn AND win.end_rn
+		ORDER BY created_at ASC, id ASC`
+	return s.queryNotes(ctx, q, actorID, uri, limit)
+}
+
+// ListConversations groups direct messages and addressed threads for actorID by conversation_uri
+// (falling back to uri), ordered by most recent activity descending.
+func (s *Store) ListConversations(ctx context.Context, actorID string, limit int, before time.Time) ([]*ConversationSummary, error) {
+	if strings.TrimSpace(actorID) == "" {
+		return []*ConversationSummary{}, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	q := `WITH dedup AS (
+			SELECT DISTINCT ON (uri)
+				COALESCE(NULLIF(conversation_uri, ''), uri) AS conv_uri,
+				uri, actor_uri, direction, visibility, content_text, mentions_json, created_at, id
+			FROM notes
+			WHERE (
+				(local_actor_id = ? AND (visibility = 'direct' OR in_reply_to_uri <> '' OR mentions_json <> '[]'))
+				OR (recipient_actor_id = ? AND (visibility = 'direct' OR directly_addressed = TRUE))
+			)
+			ORDER BY uri, CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
+		),
+		agg AS (
+			SELECT
+				conv_uri,
+				COUNT(*) AS msg_count,
+				COALESCE(json_agg(DISTINCT actor_uri), '[]'::json)::text AS actor_uris_json,
+				COALESCE(json_agg(DISTINCT mentions_json), '[]'::json)::text AS mentions_jsons
+			FROM dedup
+			GROUP BY conv_uri
+		),
+		latest AS (
+			SELECT DISTINCT ON (conv_uri)
+				conv_uri, uri, actor_uri, direction, visibility, content_text, created_at
+			FROM dedup
+			ORDER BY conv_uri, created_at DESC, id DESC
+		)
+		SELECT
+			a.conv_uri, l.visibility, a.actor_uris_json, a.mentions_jsons,
+			a.msg_count, l.uri, l.actor_uri, l.direction, l.content_text, l.created_at
+		FROM agg a
+		JOIN latest l ON l.conv_uri = a.conv_uri`
+	args := []any{actorID, actorID}
+	if !before.IsZero() {
+		q += ` WHERE l.created_at < ?`
+		args = append(args, before)
+	}
+	q += ` ORDER BY l.created_at DESC, a.conv_uri DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]*ConversationSummary, 0)
+	for rows.Next() {
+		var cs ConversationSummary
+		var actorURIsRaw, mentionsArrayRaw string
+		if err := rows.Scan(
+			&cs.ConversationURI, &cs.Visibility, &actorURIsRaw, &mentionsArrayRaw,
+			&cs.MessageCount, &cs.LastNoteURI, &cs.LastSenderURI, &cs.LastDirection, &cs.LastContentText, &cs.LastCreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		seen := make(map[string]bool)
+		var actorURIs []string
+		if err := json.Unmarshal([]byte(actorURIsRaw), &actorURIs); err == nil {
+			for _, u := range actorURIs {
+				u = strings.TrimSpace(u)
+				if u != "" && !seen[strings.ToLower(u)] {
+					seen[strings.ToLower(u)] = true
+					cs.Participants = append(cs.Participants, u)
+				}
+			}
+		}
+		var mentionBlobs []string
+		if err := json.Unmarshal([]byte(mentionsArrayRaw), &mentionBlobs); err == nil {
+			for _, blob := range mentionBlobs {
+				var mentions []string
+				if err := json.Unmarshal([]byte(blob), &mentions); err == nil {
+					for _, m := range mentions {
+						m = strings.TrimSpace(m)
+						if m != "" && !seen[strings.ToLower(m)] {
+							seen[strings.ToLower(m)] = true
+							cs.Participants = append(cs.Participants, m)
+						}
+					}
+				}
+			}
+		}
+		sort.Strings(cs.Participants)
+		if cs.Participants == nil {
+			cs.Participants = []string{}
+		}
+		out = append(out, &cs)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) CountOutboundNotesSince(ctx context.Context, localActorID string, visibility string, since time.Time) (int, error) {
@@ -1653,7 +1957,8 @@ func scanNoteScanner(row rowScanner) (*Note, error) {
 	var isBotInt, sigVerInt int
 	err := row.Scan(
 		&n.ID, &n.URI, &n.ActorURI, &localID, &recipID, &n.Direction, &n.Visibility,
-		&n.InReplyToURI, &n.ContentHTML, &n.ContentText, &n.SummaryCW, &mentionsRaw, &attachmentsRaw,
+		&n.InReplyToURI, &n.ConversationURI, &n.DirectlyAddressed,
+		&n.ContentHTML, &n.ContentText, &n.SummaryCW, &mentionsRaw, &attachmentsRaw,
 		&n.BotHopCount, &isBotInt, &n.TrustTier, &sigVerInt, &n.RawActivityJSON, &n.CreatedAt,
 	)
 	if err != nil {
