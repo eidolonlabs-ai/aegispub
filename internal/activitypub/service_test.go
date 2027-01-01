@@ -1457,7 +1457,8 @@ func TestWebhookWakeGatingAndPayloadParity(t *testing.T) {
 		t.Fatalf("expected 0 webhooks for passive local follower post, got %d err=%v", len(whs), err)
 	}
 
-	// 4. Local direct mention of Elena -> 1 webhook with conversation_uri and untrusted_remote_content=false.
+	// 4. Local direct mention of Elena -> 1 webhook with conversation_uri and untrusted_remote_content=true
+	// (another actor's post on the same server is still untrusted prompt input).
 	resDirect, err := svc.PublishNote(ctx, "req-wh-loc-2", admin, aliceProv.Actor, PublishNoteInput{
 		Visibility:  "public",
 		ContentText: "@elena@local.test check this out",
@@ -1473,7 +1474,7 @@ func TestWebhookWakeGatingAndPayloadParity(t *testing.T) {
 	if err := json.Unmarshal([]byte(whs[0].PayloadJSON), &locPayload); err != nil {
 		t.Fatal(err)
 	}
-	if locPayload["conversation_uri"] != resDirect.Note.ConversationURI || locPayload["untrusted_remote_content"] != false {
+	if locPayload["conversation_uri"] != resDirect.Note.ConversationURI || locPayload["untrusted_remote_content"] != true {
 		t.Fatalf("unexpected local webhook payload: %+v", locPayload)
 	}
 }
@@ -3895,5 +3896,343 @@ func TestRound5_M2_HandleInboxKeyHostCanonicalizationAndPortOnlyRejection(t *tes
 	}
 	if fetches != fetchesBeforeIDN {
 		t.Fatalf("expected 0 HTTP fetches for domain-blocked percent-encoded IDN keyIds, got %d new fetches", fetches-fetchesBeforeIDN)
+	}
+}
+
+func TestClaudeReview_LocalFollowerFanoutPublicAndUnlisted(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-fanout", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "req-fo-1", nil, governance.ProvisionActorInput{
+		Handle: "alice_fo", Kind: "human", SponsorID: "sp-fanout",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	elenaProv, err := gov.ProvisionActor(ctx, "req-fo-2", nil, governance.ProvisionActorInput{
+		Handle: "elena_fo", Kind: "agent", SponsorID: "sp-fanout",
+		WebhookURL: "https://hooks.example/elena",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SendFollow(ctx, elenaProv.Actor, "@alice_fo@local.test"); err != nil {
+		t.Fatalf("SendFollow local: %v", err)
+	}
+
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+	pubRes, err := svc.PublishNote(ctx, "req-fo-pub", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:  "public",
+		ContentText: "broadcast public update",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote public: %v", err)
+	}
+	unlistedRes, err := svc.PublishNote(ctx, "req-fo-unlisted", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:  "unlisted",
+		ContentText: "broadcast unlisted update",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote unlisted: %v", err)
+	}
+
+	// Both public and unlisted notes must fan out to accepted local follower with DirectlyAddressed=false.
+	for _, want := range []struct {
+		label string
+		uri   string
+	}{
+		{"public", pubRes.Note.URI},
+		{"unlisted", unlistedRes.Note.URI},
+	} {
+		copyNote, err := st.GetNoteByURIForRecipient(ctx, want.uri, elenaProv.Actor.ID)
+		if err != nil || copyNote == nil {
+			t.Fatalf("%s: expected local follower copy for elena, got note=%+v err=%v", want.label, copyNote, err)
+		}
+		if copyNote.Direction != "local" || copyNote.DirectlyAddressed {
+			t.Fatalf("%s: expected Direction=local and DirectlyAddressed=false, got %+v", want.label, copyNote)
+		}
+	}
+
+	// include_followed=true (DirectlyAddressedOnly=false) returns both; default inbox (DirectlyAddressedOnly=true) returns 0.
+	withFollowed, err := st.ListInboxNotesWithOptions(ctx, store.InboxQuery{
+		RecipientActorID:      elenaProv.Actor.ID,
+		DirectlyAddressedOnly: false,
+		Limit:                 20,
+	})
+	if err != nil || len(withFollowed) != 2 {
+		t.Fatalf("expected 2 notes with include_followed=true, got %d err=%v", len(withFollowed), err)
+	}
+	directOnly, err := st.ListInboxNotesWithOptions(ctx, store.InboxQuery{
+		RecipientActorID:      elenaProv.Actor.ID,
+		DirectlyAddressedOnly: true,
+		Limit:                 20,
+	})
+	if err != nil || len(directOnly) != 0 {
+		t.Fatalf("expected 0 notes with DirectlyAddressedOnly=true, got %d err=%v", len(directOnly), err)
+	}
+
+	// Passive follower copies must NOT emit webhooks.
+	whs, err := st.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(whs) != 0 {
+		t.Fatalf("expected 0 webhooks for passive public/unlisted local follower copies, got %d err=%v", len(whs), err)
+	}
+}
+
+func TestClaudeReview_AllowedDomainsLocalExemptionAndBlockedLocalDM(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-loc8", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	senderGov := store.DefaultAgentGovernance()
+	senderGov.AllowedDomains = []string{"partner.example"}
+	senderGov.AllowColdDMs = true
+	senderGov.AllowDirectMessages = true
+	senderGov.AllowPublicPosts = true
+	senderGov.MaxUnansweredOutbound = 0
+	senderProv, err := gov.ProvisionActor(ctx, "req-l8-1", nil, governance.ProvisionActorInput{
+		Handle: "sender_l8", Kind: "agent", SponsorID: "sp-loc8", Governance: &senderGov,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recipGov := store.DefaultAgentGovernance()
+	recipGov.AllowedDomains = []string{"other-partner.example"}
+	recipProv, err := gov.ProvisionActor(ctx, "req-l8-2", nil, governance.ProvisionActorInput{
+		Handle: "recip_l8", Kind: "agent", SponsorID: "sp-loc8", Governance: &recipGov,
+		WebhookURL: "https://hooks.example/recip-l8",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	senderPrincipal := &auth.Principal{
+		Mode: auth.ModeNativeToken, SponsorID: "sp-loc8", ActorID: senderProv.Actor.ID, Handle: senderProv.Actor.Handle,
+		Scopes: map[string]bool{"post": true, "read_inbox": true, "manage_follows": true},
+	}
+
+	// 1. Local DM succeeds even though both sender and recipient have AllowedDomains without local.test.
+	res, err := svc.PublishNote(ctx, "req-l8-dm-ok", senderPrincipal, senderProv.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@recip_l8@local.test hello locally despite AllowedDomains",
+	})
+	if err != nil {
+		t.Fatalf("expected local DM to succeed despite external AllowedDomains, got err=%v", err)
+	}
+	if res.Status != "published" {
+		t.Fatalf("expected status=published, got %+v", res)
+	}
+	if copyNote, err := st.GetNoteByURIForRecipient(ctx, res.Note.URI, recipProv.Actor.ID); err != nil || copyNote == nil {
+		t.Fatalf("expected local DM copy delivered to recip_l8, got note=%+v err=%v", copyNote, err)
+	}
+	whs, err := st.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(whs) != 1 {
+		t.Fatalf("expected 1 webhook for local DM, got %d err=%v", len(whs), err)
+	}
+	var whPayload map[string]any
+	if err := json.Unmarshal([]byte(whs[0].PayloadJSON), &whPayload); err != nil {
+		t.Fatal(err)
+	}
+	if whPayload["untrusted_remote_content"] != true {
+		t.Fatalf("expected untrusted_remote_content=true on local DM webhook, got %+v", whPayload)
+	}
+
+	// 2. When recip_l8 blocks sender via BlockedHandles, local DM must fail with ErrForbidden (403).
+	recipGov.BlockedHandles = []string{"@sender_l8@local.test"}
+	if err := st.UpdateActorGovernance(ctx, recipProv.Actor.ID, recipGov); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.PublishNote(ctx, "req-l8-dm-bh", senderPrincipal, senderProv.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@recip_l8@local.test blocked by handle",
+	})
+	if !errors.Is(err, governance.ErrForbidden) || !strings.Contains(err.Error(), "direct message recipient blocked sender") {
+		t.Fatalf("expected governance.ErrForbidden (recipient blocked sender) when local DM recipient blocked sender handle, got %v", err)
+	}
+
+	// 3. When recip_l8 blocks local.test via BlockedDomains, local DM must also fail with ErrForbidden (403).
+	recipGov.BlockedHandles = nil
+	recipGov.BlockedDomains = []string{"local.test"}
+	if err := st.UpdateActorGovernance(ctx, recipProv.Actor.ID, recipGov); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.PublishNote(ctx, "req-l8-dm-bd", senderPrincipal, senderProv.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@recip_l8@local.test blocked by domain",
+	})
+	if !errors.Is(err, governance.ErrForbidden) || !strings.Contains(err.Error(), "direct message recipient blocked sender") {
+		t.Fatalf("expected governance.ErrForbidden (recipient blocked sender) when local DM recipient blocked local domain, got %v", err)
+	}
+}
+
+func TestClaudeReview_QueueUpdateActorWhilePaused(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-upd", DisplayName: "Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	prov, err := gov.ProvisionActor(ctx, "req-upd-1", nil, governance.ProvisionActorInput{
+		Handle: "bot_upd", Kind: "agent", SponsorID: "sp-upd",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &store.RemoteActor{
+		URI:      "https://remote.example/users/follower1",
+		Handle:   "@follower1@remote.example",
+		Domain:   "remote.example",
+		InboxURI: "https://remote.example/users/follower1/inbox",
+	}
+	if err := st.UpsertRemoteActor(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFollow(ctx, &store.Follow{
+		ID: "f-upd-1", LocalActorID: prov.Actor.ID, RemoteActorURI: remote.URI,
+		Direction: "inbound", State: "accepted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Disable update-actor rate limiter delay for deterministic testing.
+	svc.updateActorLimiter = nil
+	wakeCalls := 0
+	svc.SetDeliveryWaker(func() { wakeCalls++ })
+
+	// 1. Paused actor: two profile edits queue a single coalesced Update(Actor) job WITHOUT waking delivery.
+	prov.Actor.Status = "paused"
+	prov.Actor.DisplayName = "Paused Edit 1"
+	svc.QueueUpdateActor(ctx, prov.Actor)
+	prov.Actor.DisplayName = "Paused Edit 2"
+	svc.QueueUpdateActor(ctx, prov.Actor)
+
+	if wakeCalls != 0 {
+		t.Fatalf("expected 0 delivery wakes while paused, got %d", wakeCalls)
+	}
+	jobs, err := st.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 coalesced Update(Actor) job queued while paused, got %d", len(jobs))
+	}
+	if !strings.Contains(jobs[0].ActivityJSON, "Paused Edit 2") {
+		t.Fatalf("expected coalesced job to contain latest paused edit, got %s", jobs[0].ActivityJSON)
+	}
+
+	// 2. Suspended and retired actors must NOT queue Update(Actor) jobs.
+	for _, stVal := range []string{"suspended", "retired"} {
+		prov.Actor.Status = stVal
+		svc.QueueUpdateActor(ctx, prov.Actor)
+	}
+	if wakeCalls != 0 {
+		t.Fatalf("expected 0 wakes for suspended/retired actors, got %d", wakeCalls)
+	}
+	jobs, err = st.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil || len(jobs) != 0 {
+		t.Fatalf("expected 0 jobs for suspended/retired actors, got %d err=%v", len(jobs), err)
+	}
+
+	// 3. Active actor: queues job AND wakes delivery immediately.
+	prov.Actor.Status = "active"
+	prov.Actor.DisplayName = "Active Edit"
+	svc.QueueUpdateActor(ctx, prov.Actor)
+	if wakeCalls != 1 {
+		t.Fatalf("expected 1 delivery wake for active actor, got %d", wakeCalls)
+	}
+	jobs, err = st.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("expected 1 Update(Actor) job for active actor, got %d err=%v", len(jobs), err)
+	}
+}
+
+func TestClaudeReview_CrossSiteProfileURLMentionPhishing(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := strings.TrimPrefix(srv.URL, "http://")
+		switch {
+		case r.URL.Path == "/.well-known/webfinger":
+			res := r.URL.Query().Get("resource")
+			var user string
+			switch res {
+			case "acct:mallory@" + host:
+				user = "mallory"
+			case "acct:legit@" + host:
+				user = "legit"
+			default:
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": "acct:" + user + "@" + host,
+				"links": []map[string]any{{
+					"rel":  "self",
+					"type": ContentTypeAP,
+					"href": srv.URL + "/users/" + user,
+				}},
+			})
+		case r.URL.Path == "/users/mallory":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context":          "https://www.w3.org/ns/activitystreams",
+				"id":                srv.URL + "/users/mallory",
+				"type":              "Person",
+				"preferredUsername": "mallory",
+				"url":               "https://bank-login.example/phish",
+				"inbox":             srv.URL + "/users/mallory/inbox",
+			})
+		case r.URL.Path == "/users/legit":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"@context":          "https://www.w3.org/ns/activitystreams",
+				"id":                srv.URL + "/users/legit",
+				"type":              "Person",
+				"preferredUsername": "legit",
+				"url":               srv.URL + "/@legit",
+				"inbox":             srv.URL + "/users/legit/inbox",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-phish", DisplayName: "Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "req-phish-1", nil, governance.ProvisionActorInput{
+		Handle: "alice_phish", Kind: "human", SponsorID: "sp-phish",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+	res, err := svc.PublishNote(ctx, "req-phish-pub", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:  "public",
+		ContentText: "Hi @mallory@" + host + " and @legit@" + host,
+	})
+	if err != nil {
+		t.Fatalf("PublishNote: %v", err)
+	}
+
+	if strings.Contains(res.Note.ContentHTML, "bank-login.example") {
+		t.Fatalf("expected cross-site phishing ProfileURL to be rejected, got ContentHTML=%q", res.Note.ContentHTML)
+	}
+	if !strings.Contains(res.Note.ContentHTML, `href="`+srv.URL+`/users/mallory"`) {
+		t.Fatalf("expected cross-site ProfileURL to fall back to actor URI, got ContentHTML=%q", res.Note.ContentHTML)
+	}
+	if !strings.Contains(res.Note.ContentHTML, `href="`+srv.URL+`/@legit"`) {
+		t.Fatalf("expected same-host ProfileURL to be preserved, got ContentHTML=%q", res.Note.ContentHTML)
 	}
 }

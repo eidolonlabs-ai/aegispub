@@ -882,3 +882,95 @@ func TestEvaluateOutboundNoteRound3SplitDomainAndSelfChainedAntiPester(t *testin
 		t.Fatalf("M3: expected 3rd self-chained message in convB to be denied, got dec=%+v err=%v", dec, err)
 	}
 }
+
+func TestEvaluateOutboundNoteAndFollowAllowedDomainsLocalExemption(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Scheme: "https", HostDomain: "ap.example.test", AccountDomain: "example.test"}
+	eng := governance.NewEngine(st, cfg, sealer, nil)
+
+	gov := store.DefaultAgentGovernance()
+	gov.AllowedDomains = []string{"partner.example"}
+	gov.AllowColdDMs = true
+	gov.AllowPublicPosts = true
+	gov.AllowSelfFollow = true
+	agent := setupGovernanceAgent(t, st, eng, "agent_local_exempt", gov)
+	p := &auth.Principal{
+		ActorID:   agent.ID,
+		Handle:    agent.Handle,
+		SponsorID: agent.SponsorID,
+		Scopes:    map[string]bool{"post": true, "manage_follows": true},
+	}
+
+	// 1. Same-instance local mentions (AccountDomain and HostDomain) are exempt from AllowedDomains.
+	for _, localHandle := range []string{"@bob@example.test", "@bob@ap.example.test"} {
+		dec, err := eng.EvaluateOutboundNote(ctx, "req-loc-ok", p, agent, governance.OutboundCheckRequest{
+			Visibility:  "direct",
+			ContentText: "hello local " + localHandle,
+			Mentions:    []string{localHandle},
+		})
+		if err != nil || dec.Decision != "allowed" {
+			t.Fatalf("expected local handle %s allowed despite external AllowedDomains, got dec=%+v err=%v", localHandle, dec, err)
+		}
+		if err := eng.EvaluateFollow(ctx, "req-fol-loc-ok", p, agent, localHandle, "actor.follow"); err != nil {
+			t.Fatalf("expected local follow %s allowed despite external AllowedDomains, got err=%v", localHandle, err)
+		}
+	}
+
+	// 2. External allowed domain passes; external non-allowed domain is denied.
+	dec, err := eng.EvaluateOutboundNote(ctx, "req-ext-ok", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "public",
+		ContentText: "hello partner",
+		Mentions:    []string{"@alice@partner.example"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("expected partner.example allowed, got dec=%+v err=%v", dec, err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-ext-deny", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "public",
+		ContentText: "hello outsider",
+		Mentions:    []string{"@alice@outsider.example"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "target_domain_not_in_sandbox_allowlist" {
+		t.Fatalf("expected outsider.example denied by allowlist, got dec=%+v err=%v", dec, err)
+	}
+	if err := eng.EvaluateFollow(ctx, "req-fol-ext-deny", p, agent, "@alice@outsider.example", "actor.follow"); err == nil {
+		t.Fatal("expected external follow outside AllowedDomains to fail")
+	}
+
+	// 3. BlockedHandles still blocks same-instance local targets.
+	agent.Governance.BlockedHandles = []string{"@bob@example.test"}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-loc-bh", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "direct",
+		ContentText: "hello blocked bob",
+		Mentions:    []string{"@bob@example.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "target_handle_blocked" {
+		t.Fatalf("expected local BlockedHandles to deny, got dec=%+v err=%v", dec, err)
+	}
+	if err := eng.EvaluateFollow(ctx, "req-fol-loc-bh", p, agent, "@bob@example.test", "actor.follow"); err == nil {
+		t.Fatal("expected local follow blocked by BlockedHandles to fail")
+	}
+
+	// 4. BlockedDomains still blocks same-instance local targets.
+	agent.Governance.BlockedHandles = nil
+	agent.Governance.BlockedDomains = []string{"example.test"}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-loc-bd", p, agent, governance.OutboundCheckRequest{
+		Visibility:  "direct",
+		ContentText: "hello blocked local domain",
+		Mentions:    []string{"@bob@example.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "target_domain_blocked" {
+		t.Fatalf("expected local BlockedDomains to deny, got dec=%+v err=%v", dec, err)
+	}
+	if err := eng.EvaluateFollow(ctx, "req-fol-loc-bd", p, agent, "@bob@example.test", "actor.follow"); err == nil {
+		t.Fatal("expected local follow blocked by BlockedDomains to fail")
+	}
+}

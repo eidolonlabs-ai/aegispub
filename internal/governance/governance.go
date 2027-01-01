@@ -1084,12 +1084,14 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			if HandleBlocked(gov, ph.Canonical()) {
 				return deny("target_handle_blocked")
 			}
-			if !DomainAllowed(gov, ph.Host) {
-				for _, bd := range gov.BlockedDomains {
-					if DomainMatches(bd, ph.Host) {
-						return deny("target_domain_blocked")
-					}
+			for _, bd := range gov.BlockedDomains {
+				if DomainMatches(bd, ph.Host) {
+					return deny("target_domain_blocked")
 				}
+			}
+			// Same-instance local handles are exempt from AllowedDomains (which sandboxes external
+			// federation), while BlockedHandles and BlockedDomains above still apply to local targets.
+			if !e.isLocalDomain(ph.HostPort) && !e.isLocalDomain(ph.Host) && !DomainAllowed(gov, ph.Host) {
 				return deny("target_domain_not_in_sandbox_allowlist")
 			}
 		}
@@ -1199,7 +1201,12 @@ func (e *Engine) EvaluateFollow(ctx context.Context, reqID string, p *auth.Princ
 			if HandleBlocked(actor.Governance, parsedTarget.Canonical()) {
 				return deny("target_handle_blocked")
 			}
-			if !DomainAllowed(actor.Governance, parsedTarget.Host) {
+			for _, bd := range actor.Governance.BlockedDomains {
+				if DomainMatches(bd, parsedTarget.Host) {
+					return deny("target_domain_blocked_or_outside_sandbox")
+				}
+			}
+			if !e.isLocalDomain(parsedTarget.HostPort) && !e.isLocalDomain(parsedTarget.Host) && !DomainAllowed(actor.Governance, parsedTarget.Host) {
 				return deny("target_domain_blocked_or_outside_sandbox")
 			}
 		}

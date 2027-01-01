@@ -1082,6 +1082,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	mentionHrefs := make(map[string]string, len(mentions))
 	allowedMentions := make([]string, 0, len(mentions))
 	resolvedDMTargets := 0
+	blockedDMTargets := 0
 	var blockedDMReason string
 
 	senderAsRemote := &store.RemoteActor{
@@ -1113,8 +1114,10 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 			mentionHrefs[canon] = s.Cfg.ProfileURL(uHandle)
 			allowedMentions = append(allowedMentions, m)
 			if recip, err := s.Store.GetActorByHandle(ctx, uHandle); err == nil && recip != nil && recip.ID != actor.ID && recip.Status == "active" {
-				resolvedDMTargets++
-				if !HandleBlockedOrSandboxed(recip, senderAsRemote) {
+				if s.localDeliveryBlocked(recip, senderAsRemote) {
+					blockedDMTargets++
+				} else {
+					resolvedDMTargets++
 					addLocal(recip, true)
 				}
 			}
@@ -1163,7 +1166,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 			continue
 		}
 		allowedMentions = append(allowedMentions, m)
-		if ra.ProfileURL != "" {
+		if ra.ProfileURL != "" && sameHost(ra.ProfileURL, ra.URI) == nil {
 			mentionHrefs[canon] = ra.ProfileURL
 		} else if ra.URI != "" {
 			mentionHrefs[canon] = ra.URI
@@ -1177,6 +1180,9 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	if vis == "direct" && resolvedDMTargets == 0 {
 		if blockedDMReason != "" {
 			return nil, fmt.Errorf("%w: %s", governance.ErrForbidden, blockedDMReason)
+		}
+		if blockedDMTargets > 0 {
+			return nil, fmt.Errorf("%w: direct message recipient blocked sender", governance.ErrForbidden)
 		}
 		return nil, errors.New("direct message resolved zero valid recipients")
 	}
@@ -1197,7 +1203,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	// For public/unlisted/followers replies to a local actor's note, deliver a DirectlyAddressed local copy
 	// to the parent author even when they were not explicitly @mentioned.
 	if vis != "direct" && parentLocalAuthor != nil && parentLocalAuthor.ID != actor.ID && parentLocalAuthor.Status == "active" {
-		if !HandleBlockedOrSandboxed(parentLocalAuthor, senderAsRemote) {
+		if !s.localDeliveryBlocked(parentLocalAuthor, senderAsRemote) {
 			addLocal(parentLocalAuthor, true)
 		}
 	}
@@ -1218,8 +1224,10 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		}
 	}
 
-	// For followers-only notes, also deliver local copies to accepted local followers.
-	if vis == "followers" {
+	// For public, unlisted, and followers-only notes, also deliver local copies to accepted local followers
+	// (with DirectlyAddressed=false unless replied-to or mentioned, so passive copies never trigger webhooks
+	// while remaining visible to ?include_followed=true queries consistently with remote followed accounts).
+	if vis == "public" || vis == "unlisted" || vis == "followers" {
 		if followerIDs, err := s.Store.ListLocalFollowerIDs(ctx, actor.ID); err == nil {
 			for _, fid := range followerIDs {
 				if fid == actor.ID {
@@ -1233,7 +1241,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 					continue
 				}
 				if recip, err := s.Store.GetActorByID(ctx, fid); err == nil && recip != nil && recip.Status == "active" {
-					if !HandleBlockedOrSandboxed(recip, senderAsRemote) {
+					if !s.localDeliveryBlocked(recip, senderAsRemote) {
 						addLocal(recip, repliedTo)
 					}
 				}
@@ -1403,7 +1411,7 @@ func (s *Service) emitLocalNoteWebhook(ctx context.Context, sender *store.Actor,
 		"sender_is_bot":            sender.Kind == "agent",
 		"trust_tier":               "local",
 		"signature_verified":       true,
-		"untrusted_remote_content": false,
+		"untrusted_remote_content": true,
 		"directly_addressed":       directlyAddressed,
 		"visibility":               outbound.Visibility,
 		"in_reply_to":              outbound.InReplyToURI,
@@ -1630,9 +1638,11 @@ func (s *Service) QueueDeleteActor(ctx context.Context, actor *store.Actor) {
 }
 
 // QueueUpdateActor broadcasts a signed Update(Actor) activity to all accepted followers
-// when an active actor's profile, avatar, or sponsor disclosure changes (SPEC §5).
+// when an active or paused actor's profile, avatar, or sponsor disclosure changes (SPEC §5).
+// For paused actors, the coalesced delivery job is queued without waking delivery; delivery.Worker
+// defers it while paused and flushes it once the actor resumes.
 func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
-	if actor == nil || actor.Status != "active" {
+	if actor == nil || (actor.Status != "active" && actor.Status != "paused") {
 		return
 	}
 	inboxes, err := s.Store.ListFollowerInboxes(ctx, actor.ID)
@@ -1685,7 +1695,7 @@ func (s *Service) QueueUpdateActor(ctx context.Context, actor *store.Actor) {
 		slog.ErrorContext(ctx, "enqueue Update(Actor) deliveries failed", "actor", actor.Handle, "error", err.Error())
 		return
 	}
-	if delay == 0 {
+	if delay == 0 && actor.Status == "active" {
 		s.wakeDelivery()
 	}
 }
@@ -3566,6 +3576,33 @@ func HandleBlockedOrSandboxed(local *store.Actor, remote *store.RemoteActor) boo
 	}
 	if handleDom != "" && !strings.EqualFold(handleDom, remote.Domain) && !governance.DomainAllowed(local.Governance, handleDom) {
 		return true
+	}
+	return false
+}
+
+// localDeliveryBlocked reports whether a local recipient's governance explicitly blocks a same-instance
+// local sender via BlockedHandles or BlockedDomains. Same-instance local senders are exempt from
+// AllowedDomains so external federation sandboxing does not break intra-instance messaging.
+func (s *Service) localDeliveryBlocked(local *store.Actor, sender *store.RemoteActor) bool {
+	if local == nil || sender == nil {
+		return false
+	}
+	if governance.HandleBlocked(local.Governance, sender.Handle) {
+		return true
+	}
+	u, handleDom := splitHandle(sender.Handle)
+	if u != "" && sender.Domain != "" && !strings.EqualFold(handleDom, sender.Domain) {
+		if governance.HandleBlocked(local.Governance, "@"+u+"@"+sender.Domain) {
+			return true
+		}
+	}
+	for _, bd := range local.Governance.BlockedDomains {
+		if sender.Domain != "" && governance.DomainMatches(bd, sender.Domain) {
+			return true
+		}
+		if handleDom != "" && !strings.EqualFold(handleDom, sender.Domain) && governance.DomainMatches(bd, handleDom) {
+			return true
+		}
 	}
 	return false
 }
