@@ -37,17 +37,28 @@ func TestReplyToInboundDMFromNonFollowerAllowed(t *testing.T) {
 		t.Fatalf("expected cold_dm_to_stranger 403, got %d %s", resp.StatusCode, string(body))
 	}
 
-	// Record an inbound DM from that non-follower stranger.
+	// Record an inbound DM from that non-follower stranger (along with the cached remote actor
+	// that real inbound federation persists during signature verification).
+	if err := inst.store.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI:         "https://remote.example/users/stranger",
+		Handle:      "@stranger@remote.example",
+		Domain:      "remote.example",
+		DisplayName: "Stranger",
+		InboxURI:    "https://remote.example/users/stranger/inbox",
+	}); err != nil {
+		t.Fatalf("seed remote actor: %v", err)
+	}
 	inboundURI := "https://remote.example/users/stranger/statuses/99"
 	if err := inst.store.CreateNote(ctx, &store.Note{
-		ID:               "in-99",
-		URI:              inboundURI,
-		ActorURI:         "https://remote.example/users/stranger",
-		RecipientActorID: actor.ID,
-		Direction:        "inbound",
-		Visibility:       "direct",
-		ContentText:      "@helper_bot hello!",
-		CreatedAt:        time.Now().UTC(),
+		ID:                "in-99",
+		URI:               inboundURI,
+		ActorURI:          "https://remote.example/users/stranger",
+		RecipientActorID:  actor.ID,
+		Direction:         "inbound",
+		Visibility:        "direct",
+		DirectlyAddressed: true,
+		ContentText:       "@helper_bot hello!",
+		CreatedAt:         time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seed inbound note: %v", err)
 	}
