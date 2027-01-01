@@ -84,3 +84,52 @@ func TestNewSafeClientStripsSignatureAndAuthOnRedirect(t *testing.T) {
 		t.Fatalf("expected Signature/Signature-Input/Authorization stripped on redirect, got sig=%q sigInput=%q auth=%q", gotSig, gotSigInput, gotAuth)
 	}
 }
+
+func TestRound3_H1_ZonedIPv6AndTranslationPrefixes(t *testing.T) {
+	blocked := []string{
+		// Zoned IPv6 bypass attempts (%eth0 / %lo0)
+		"64:ff9b::169.254.169.254%eth0",
+		"64:ff9b:1::10.0.0.1%eth0",
+		"fc00::1%lo0",
+		"fdaa:0:1234::1%eth0",
+		"fe80::1%lo0",
+		"::1%lo0",
+		"::ffff:127.0.0.1%eth0",
+		"2001:db8::1%eth0",
+		// Deprecated IPv4-compatible IPv6 (::/96)
+		"::127.0.0.1",
+		"::169.254.169.254",
+		"::10.0.0.1%eth0",
+		// Teredo & IETF protocol assignments (2001::/23)
+		"2001::1",
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2%eth0",
+		"2001:1::1",
+		// ORCHIDv2 (2001:20::/28)
+		"2001:20::1",
+		"2001:2f:ffff::1%lo0",
+	}
+	for _, raw := range blocked {
+		addr := netip.MustParseAddr(raw)
+		if err := ValidateIP(addr, nil); err == nil {
+			t.Errorf("expected %s to be blocked by ValidateIP", raw)
+		}
+	}
+
+	// Zoned Fly 6PN address IS allowed when fdaa::/16 is explicitly allowlisted.
+	fly6PN := []netip.Prefix{netip.MustParsePrefix("fdaa::/16")}
+	if err := ValidateIP(netip.MustParseAddr("fdaa:0:1234::1%eth0"), fly6PN); err != nil {
+		t.Errorf("expected zoned fdaa::/16 allowed when explicitly allowlisted: %v", err)
+	}
+	// Zoned NAT64 metadata remains blocked even when fdaa::/16 is allowlisted.
+	if err := ValidateIP(netip.MustParseAddr("64:ff9b::169.254.169.254%eth0"), fly6PN); err == nil {
+		t.Errorf("expected zoned NAT64 metadata IP blocked when only fdaa::/16 is allowlisted")
+	}
+
+	// Normal global unicast IPv6 addresses outside 2001::/23 and 2001:20::/28 remain allowed.
+	for _, pub := range []string{"2606:4700:4700::1111", "2001:4860:4860::8888"} {
+		if err := ValidateIP(netip.MustParseAddr(pub), nil); err != nil {
+			t.Errorf("expected public IPv6 %s allowed, got: %v", pub, err)
+		}
+	}
+}

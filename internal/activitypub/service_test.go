@@ -269,6 +269,18 @@ func TestActivityPubRealWorldInteropQuirks(t *testing.T) {
 
 	// 1. contentMap-only Article + object-wrapped inReplyTo + single-object Link-wrapped attachment
 	//    + visibility inherited from outer Create.to (http://...#Public).
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:              "root-1",
+		URI:             "http://local.test/users/elena/notes/root-1",
+		ActorURI:        "http://local.test/users/elena",
+		LocalActorID:    prov.Actor.ID,
+		Direction:       "outbound",
+		Visibility:      "public",
+		ConversationURI: "http://local.test/users/elena/notes/root-1",
+		ContentText:     "root post",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	articleAct := map[string]any{
 		"id":    "https://remote.example/activities/art-1",
 		"type":  "Create",
@@ -1655,7 +1667,8 @@ func TestCrossTenantParentNotePrivacyAndLocalParentReplyAddressing(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Charlie (neither author nor recipient) replies to dmURI: must NOT inherit secret-conv-42 or BotHopCount=1.
+	// Charlie (neither author nor recipient) replies to dmURI: must NOT inherit secret-conv-42 or BotHopCount=1,
+	// and must have local invisible InReplyToURI cleared so Charlie cannot splice into Alice's private DM thread.
 	resCharlie, err := svc.PublishNote(ctx, "req-m1-charlie", admin, charlie, PublishNoteInput{
 		Visibility:   "public",
 		InReplyToURI: dmURI,
@@ -1664,8 +1677,11 @@ func TestCrossTenantParentNotePrivacyAndLocalParentReplyAddressing(t *testing.T)
 	if err != nil {
 		t.Fatalf("PublishNote charlie: %v", err)
 	}
-	if resCharlie.Note.ConversationURI != dmURI {
-		t.Fatalf("expected Charlie not to inherit private conversation_uri, got %q", resCharlie.Note.ConversationURI)
+	if resCharlie.Note.InReplyToURI != "" {
+		t.Fatalf("expected Charlie's invisible local InReplyToURI cleared, got %q", resCharlie.Note.InReplyToURI)
+	}
+	if resCharlie.Note.ConversationURI != resCharlie.Note.URI {
+		t.Fatalf("expected Charlie not to inherit private conversation_uri or dmURI, got %q (want %q)", resCharlie.Note.ConversationURI, resCharlie.Note.URI)
 	}
 	if resCharlie.Note.BotHopCount != 1 {
 		t.Fatalf("expected Charlie BotHopCount=1 (not 2 from invisible parent), got %d", resCharlie.Note.BotHopCount)
@@ -2113,7 +2129,7 @@ func TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Alice sends a direct note (BotHopCount=2, SenderIsBot=true, ConversationURI="urn:secret-dm-thread").
+	// 1. Alice sends a direct note (BotHopCount=2, SenderIsBot=true, ConversationURI="urn:secret-dm-thread") to remoteBot.
 	dmParentURI := cfg.NoteURI(alice.Actor.Handle, "dm-parent-1")
 	if err := st.CreateNote(ctx, &store.Note{
 		ID:              "dm-parent-1",
@@ -2125,6 +2141,7 @@ func TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation(t *testing.T) {
 		ConversationURI: "urn:secret-dm-thread",
 		ContentHTML:     "<p>secret dm</p>",
 		ContentText:     "secret dm",
+		Mentions:        []string{remoteBot.Handle},
 		BotHopCount:     2,
 		SenderIsBot:     true,
 		CreatedAt:       time.Now().UTC(),
@@ -2734,5 +2751,360 @@ func TestRound2_L2_IdempotentDeleteAfterPurge(t *testing.T) {
 	// Remote actor is already purged (not in remote_actors table).
 	if err := svc.processInboxItem(ctx, item); err != nil {
 		t.Fatalf("expected idempotent nil on Delete after PurgeRemoteActor, got %v", err)
+	}
+}
+
+func TestRound3_H2_UnauthorizedInReplyToAndCrossVisibilitySplicing(t *testing.T) {
+	ctx := context.Background()
+	st, cfg, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r3-a", DisplayName: "Sponsor A", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r3-b", DisplayName: "Sponsor B", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "alice_r3", Kind: "agent", SponsorID: "sp-r3-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	charlieProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "charlie_r3", Kind: "agent", SponsorID: "sp-r3-b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+
+	bobRemote := &store.RemoteActor{
+		URI:      "https://bob.example/users/bob",
+		Handle:   "@bob@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/bob/inbox",
+		IsBot:    true,
+	}
+	coRecipRemote := &store.RemoteActor{
+		URI:      "https://carol.example/users/carol",
+		Handle:   "@carol@carol.example",
+		Domain:   "carol.example",
+		InboxURI: "https://carol.example/users/carol/inbox",
+		IsBot:    true,
+	}
+	strangerRemote := &store.RemoteActor{
+		URI:      "https://evil.example/users/mallory",
+		Handle:   "@mallory@evil.example",
+		Domain:   "evil.example",
+		InboxURI: "https://evil.example/users/mallory/inbox",
+		IsBot:    true,
+	}
+	for _, ra := range []*store.RemoteActor{bobRemote, coRecipRemote, strangerRemote} {
+		if err := st.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed Alice's outbound DM to Bob.
+	localDMURI := cfg.NoteURI(aliceProv.Actor.Handle, "alice-dm-1")
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:              "alice-dm-1",
+		URI:             localDMURI,
+		ActorURI:        cfg.ActorURI(aliceProv.Actor.Handle),
+		LocalActorID:    aliceProv.Actor.ID,
+		Direction:       "outbound",
+		Visibility:      "direct",
+		ConversationURI: "urn:alice-bob-secret-dm",
+		ContentText:     "@bob@bob.example top secret",
+		Mentions:        []string{bobRemote.Handle},
+		BotHopCount:     2,
+		SenderIsBot:     true,
+		CreatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Stranger sends an inbound DM to Alice claiming inReplyTo = Alice's private DM with Bob.
+	// Must NOT inherit ConversationURI or BotHopCount, must clear stored InReplyToURI, and must NOT splice into thread.
+	strangerDMURI := "https://evil.example/notes/probe-dm-1"
+	actStrangerDM := map[string]any{
+		"id":    "https://evil.example/acts/probe-dm-1",
+		"type":  "Create",
+		"actor": strangerRemote.URI,
+		"object": map[string]any{
+			"id":           strangerDMURI,
+			"type":         "Note",
+			"attributedTo": strangerRemote.URI,
+			"inReplyTo":    localDMURI,
+			"to":           []any{cfg.ActorURI(aliceProv.Actor.Handle)},
+			"content":      "<p>stranger trying to splice into DM</p>",
+		},
+	}
+	if err := svc.handleInboundCreate(ctx, strangerRemote, actStrangerDM, "alice_r3", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotStrangerDM, err := st.GetNoteByURIForRecipient(ctx, strangerDMURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotStrangerDM.InReplyToURI != "" {
+		t.Fatalf("expected unauthorized stranger DM InReplyToURI cleared, got %q", gotStrangerDM.InReplyToURI)
+	}
+	if gotStrangerDM.ConversationURI != strangerDMURI {
+		t.Fatalf("expected stranger DM ConversationURI=%q (not secret thread), got %q", strangerDMURI, gotStrangerDM.ConversationURI)
+	}
+	if gotStrangerDM.BotHopCount != 1 {
+		t.Fatalf("expected stranger DM BotHopCount=1 (not walking unauthorized parent), got %d", gotStrangerDM.BotHopCount)
+	}
+
+	// 2. Even authorized participant Bob sending a PUBLIC reply to localDMURI (or external stored DM)
+	// must NOT inherit DM ConversationURI and must have stored InReplyToURI cleared so public reply cannot splice into DM thread.
+	extDMURI := "https://bob.example/notes/ext-dm-root"
+	rawExtDM := fmt.Sprintf(`{"type":"Create","actor":%q,"object":{"id":%q,"type":"Note","to":[%q],"cc":[%q]}}`,
+		bobRemote.URI, extDMURI, cfg.ActorURI(aliceProv.Actor.Handle), coRecipRemote.URI)
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:               "ext-dm-root-row",
+		URI:              extDMURI,
+		ActorURI:         bobRemote.URI,
+		RecipientActorID: aliceProv.Actor.ID,
+		Direction:        "inbound",
+		Visibility:       "direct",
+		ConversationURI:  extDMURI,
+		DirectlyAddressed: true,
+		ContentText:      "group secret dm",
+		Mentions:         []string{cfg.FullHandle(aliceProv.Actor.Handle)},
+		BotHopCount:      2,
+		SenderIsBot:      true,
+		RawActivityJSON:  rawExtDM,
+		CreatedAt:        time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bobPubLeakURI := "https://bob.example/notes/pub-reply-to-dm"
+	actBobPub := map[string]any{
+		"id":    "https://bob.example/acts/pub-reply-to-dm",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"object": map[string]any{
+			"id":           bobPubLeakURI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"inReplyTo":    extDMURI,
+			"to":           []any{PublicCollection, cfg.ActorURI(aliceProv.Actor.Handle)},
+			"content":      "<p>accidental public reply to DM</p>",
+		},
+	}
+	if err := svc.handleInboundCreate(ctx, bobRemote, actBobPub, "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotBobPub, err := st.GetNoteByURIForRecipient(ctx, bobPubLeakURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBobPub.InReplyToURI != "" || gotBobPub.ConversationURI == extDMURI {
+		t.Fatalf("expected public reply to stored external DM to clear InReplyToURI and isolate ConversationURI, got inReplyTo=%q conv=%q",
+			gotBobPub.InReplyToURI, gotBobPub.ConversationURI)
+	}
+
+	// 3. Co-recipient Carol (addressed in RawActivityJSON cc of extDMURI, not in Mentions) sends a DIRECT reply -> authorized!
+	carolDMURI := "https://carol.example/notes/group-dm-reply"
+	actCarolDM := map[string]any{
+		"id":    "https://carol.example/acts/group-dm-reply",
+		"type":  "Create",
+		"actor": coRecipRemote.URI,
+		"object": map[string]any{
+			"id":           carolDMURI,
+			"type":         "Note",
+			"attributedTo": coRecipRemote.URI,
+			"inReplyTo":    extDMURI,
+			"to":           []any{cfg.ActorURI(aliceProv.Actor.Handle), bobRemote.URI},
+			"content":      "<p>group DM reply from Carol</p>",
+		},
+	}
+	if err := svc.handleInboundCreate(ctx, coRecipRemote, actCarolDM, "alice_r3", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	gotCarolDM, err := st.GetNoteByURIForRecipient(ctx, carolDMURI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCarolDM.InReplyToURI != extDMURI || gotCarolDM.ConversationURI != extDMURI || gotCarolDM.BotHopCount != 3 {
+		t.Fatalf("expected RawActivityJSON co-recipient Carol authorized for DM thread, got inReplyTo=%q conv=%q hops=%d",
+			gotCarolDM.InReplyToURI, gotCarolDM.ConversationURI, gotCarolDM.BotHopCount)
+	}
+
+	// 4. Local PublishNote:
+	//    (a) Cross-visibility public reply by Alice herself to her own direct DM -> InReplyToURI cleared, ConversationURI isolated.
+	resAlicePub, err := svc.PublishNote(ctx, "req-r3-alice-pub", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:   "public",
+		InReplyToURI: localDMURI,
+		ContentText:  "public note mistakenly referencing DM",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote alice cross-vis: %v", err)
+	}
+	if resAlicePub.Note.InReplyToURI != "" || resAlicePub.Note.ConversationURI != resAlicePub.Note.URI {
+		t.Fatalf("expected Alice cross-visibility public reply to DM to clear InReplyToURI and reset ConversationURI, got inReplyTo=%q conv=%q",
+			resAlicePub.Note.InReplyToURI, resAlicePub.Note.ConversationURI)
+	}
+
+	//    (b) Cross-tenant Charlie (Sponsor B) publishing public note referencing Alice's localDMURI -> cleared & not spliced.
+	resCharlie, err := svc.PublishNote(ctx, "req-r3-charlie-splice", admin, charlieProv.Actor, PublishNoteInput{
+		Visibility:   "public",
+		InReplyToURI: localDMURI,
+		ContentText:  "cross-tenant public splice attempt",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote charlie cross-tenant: %v", err)
+	}
+	if resCharlie.Note.InReplyToURI != "" || resCharlie.Note.ConversationURI != resCharlie.Note.URI {
+		t.Fatalf("expected cross-tenant local InReplyToURI cleared, got inReplyTo=%q conv=%q",
+			resCharlie.Note.InReplyToURI, resCharlie.Note.ConversationURI)
+	}
+
+	// Verify Alice's private threads contain ONLY genuine DM notes (zero spliced notes!).
+	localThread, err := st.ListThreadNotesForActor(ctx, aliceProv.Actor.ID, localDMURI, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(localThread) != 1 || localThread[0].URI != localDMURI {
+		t.Fatalf("expected localDMURI thread to contain only [localDMURI] without spliced notes, got %d notes: %+v", len(localThread), localThread)
+	}
+	extThread, err := st.ListThreadNotesForActor(ctx, aliceProv.Actor.ID, extDMURI, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(extThread) != 2 {
+		t.Fatalf("expected extDMURI thread to contain only [extDMURI, carolDMURI] (excluding Bob's public reply), got %d notes", len(extThread))
+	}
+}
+
+func TestRound3_M1_CrossHostMoveAndDeterministicUpdateDoNotOpenSenderBreaker(t *testing.T) {
+	ctx := context.Background()
+	st, _, _, svc := newTestService(t, "local.test", "local.test")
+
+	// Cross-host target server that perpetually returns 503 Service Unavailable.
+	deadTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream down", http.StatusServiceUnavailable)
+	}))
+	defer deadTargetSrv.Close()
+
+	// Sender server whose deterministic Update/Move targets return 404, 403, text/html, or invalid JSON.
+	var senderSrv *httptest.Server
+	senderSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/users/u403":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/users/uhtml":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>not json</html>"))
+		case "/users/ubadjson":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_, _ = w.Write([]byte("{broken-json"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer senderSrv.Close()
+	senderHost := strings.TrimPrefix(senderSrv.URL, "http://")
+
+	// 1. Enqueue 6 cross-host Move activities from healthy.example -> deadTargetSrv (503).
+	healthyRemote := &store.RemoteActor{
+		URI:      "https://healthy.example/users/alice",
+		Handle:   "@alice@healthy.example",
+		Domain:   "healthy.example",
+		InboxURI: "https://healthy.example/users/alice/inbox",
+	}
+	if err := st.UpsertRemoteActor(ctx, healthyRemote); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		moveJSON := fmt.Sprintf(`{"id":"https://healthy.example/moves/%d","type":"Move","actor":%q,"object":%q,"target":%q}`,
+			i, healthyRemote.URI, healthyRemote.URI, fmt.Sprintf("%s/users/migrated-%d", deadTargetSrv.URL, i))
+		maxAtt := 8
+		if i == 5 {
+			maxAtt = 1 // verify last item dead-letters cleanly on MaxAttempts instead of retrying forever
+		}
+		if err := st.EnqueueInboxItem(ctx, &store.InboxItem{
+			ID:             fmt.Sprintf("r3-m1-move-%d", i),
+			RemoteActorURI: healthyRemote.URI,
+			ActivityJSON:   moveJSON,
+			MaxAttempts:    maxAtt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := svc.ProcessInboxBatch(ctx); err != nil {
+		t.Fatalf("ProcessInboxBatch cross-host Move: %v", err)
+	}
+	if until, open := svc.inboxPool.Breaker.OpenUntil("healthy.example"); open {
+		t.Fatalf("expected inboxPool.Breaker for healthy.example to remain CLOSED after 6 cross-host Move failures, but open until %v", until)
+	}
+	sum, err := st.GetQueueSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Inbox.Pending != 5 || sum.Inbox.DeadLetter != 1 {
+		t.Fatalf("expected 5 pending retries (attempt incremented) + 1 dead_letter (MaxAttempts=1), got %+v", sum.Inbox)
+	}
+
+	// 2. Enqueue 6 deterministic Update(Actor) & Move failures on senderSrv (403, 404, text/html, invalid JSON) -> must NOT trip breaker!
+	paths := []string{"/users/u403", "/users/uhtml", "/users/ubadjson", "/users/u404", "/users/u403", "/users/uhtml"}
+	for i, p := range paths {
+		actorURI := senderSrv.URL + p
+		_ = st.UpsertRemoteActor(ctx, &store.RemoteActor{
+			URI: actorURI, Handle: fmt.Sprintf("@u%d@%s", i, senderHost), Domain: senderHost, InboxURI: actorURI + "/inbox",
+		})
+		updJSON := fmt.Sprintf(`{"id":"%s#upd-%d","type":"Update","actor":%q,"object":{"id":%q,"type":"Person"}}`,
+			actorURI, i, actorURI, actorURI)
+		if err := st.EnqueueInboxItem(ctx, &store.InboxItem{
+			ID:             fmt.Sprintf("r3-m1-upd-%d", i),
+			RemoteActorURI: actorURI,
+			ActivityJSON:   updJSON,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.ProcessInboxBatch(ctx); err != nil {
+		t.Fatalf("ProcessInboxBatch deterministic Update: %v", err)
+	}
+	if until, open := svc.inboxPool.Breaker.OpenUntil(senderHost); open {
+		t.Fatalf("expected inboxPool.Breaker for %s to remain CLOSED after deterministic Update errors, open until %v", senderHost, until)
+	}
+	sum2, err := st.GetQueueSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum2.Inbox.Completed != 6 {
+		t.Fatalf("expected all 6 deterministic Update failures completed without retry, got %+v", sum2.Inbox)
+	}
+}
+
+func TestRound3_L2_SameHostDefaultPortNormalization(t *testing.T) {
+	mustMatch := [][2]string{
+		{"https://remote.example:443/users/alice", "https://remote.example/users/alice#main-key"},
+		{"https://REMOTE.EXAMPLE/users/alice", "https://remote.example:443/inbox"},
+		{"http://remote.example:80/users/alice", "http://remote.example/users/alice"},
+		{"https://[2001:db8::1]:443/users/alice", "https://[2001:db8::1]/users/alice"},
+		{"https://remote.example:8443/users/alice", "https://REMOTE.EXAMPLE:8443/users/bob"},
+	}
+	for _, pair := range mustMatch {
+		if err := sameHost(pair[0], pair[1]); err != nil {
+			t.Errorf("expected sameHost(%q, %q) == nil, got %v", pair[0], pair[1], err)
+		}
+	}
+
+	mustMismatch := [][2]string{
+		{"https://remote.example:8443/users/alice", "https://remote.example/users/alice"},
+		{"https://remote.example:80/users/alice", "https://remote.example/users/alice"},
+		{"http://remote.example:443/users/alice", "http://remote.example/users/alice"},
+		{"https://other.example:443/users/alice", "https://remote.example/users/alice"},
+	}
+	for _, pair := range mustMismatch {
+		if err := sameHost(pair[0], pair[1]); err == nil {
+			t.Errorf("expected sameHost(%q, %q) to fail, got nil", pair[0], pair[1])
+		}
 	}
 }

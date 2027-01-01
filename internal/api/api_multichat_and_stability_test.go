@@ -700,3 +700,80 @@ func TestAPI_FollowErrorMappingForbiddenOnBlockedOrSandboxedTarget(t *testing.T)
 		t.Fatalf("expected handle_blocked_or_sandboxed error body, got %s", body)
 	}
 }
+
+func TestAPI_Round3_L1_FollowMissingLocal404AndSelfFollow400(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-r3-l1",
+		DisplayName: "Sponsor R3 L1",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := store.DefaultAgentGovernance()
+	pol.AllowSelfFollow = true
+
+	provision := func(handle string) string {
+		t.Helper()
+		pr, pb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, map[string]any{
+			"handle":       handle,
+			"kind":         "agent",
+			"display_name": handle,
+			"sponsor_id":   "sp-r3-l1",
+			"governance":   pol,
+			"mint_token":   true,
+		})
+		if pr.StatusCode != http.StatusCreated {
+			t.Fatalf("provision %s failed: %d %s", handle, pr.StatusCode, pb)
+		}
+		var out struct {
+			AccessToken string `json:"access_token"`
+		}
+		if err := json.Unmarshal(pb, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.AccessToken
+	}
+
+	aliceTok := provision("alice_r3_l1")
+	_ = provision("paused_r3_l1")
+	if pr, pb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/paused_r3_l1/pause", inst.admin, nil); pr.StatusCode != http.StatusOK {
+		t.Fatalf("pause failed: %d %s", pr.StatusCode, pb)
+	}
+
+	// 1. Follow missing local actor -> 404 Not Found (not 502 Bad Gateway).
+	r, body := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/alice_r3_l1/follow", aliceTok, map[string]any{
+		"target_handle": inst.cfg.FullHandle("missing_ghost"),
+	})
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 Not Found following missing local actor, got %d: %s", r.StatusCode, body)
+	}
+
+	// 2. Follow inactive/paused local actor -> 404 Not Found.
+	r, body = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/alice_r3_l1/follow", aliceTok, map[string]any{
+		"target_handle": inst.cfg.FullHandle("paused_r3_l1"),
+	})
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 Not Found following paused local actor, got %d: %s", r.StatusCode, body)
+	}
+
+	// 3. Unfollow missing local actor -> 404 Not Found.
+	r, body = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/alice_r3_l1/unfollow", aliceTok, map[string]any{
+		"target_handle": inst.cfg.FullHandle("missing_ghost"),
+	})
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 Not Found unfollowing missing local actor, got %d: %s", r.StatusCode, body)
+	}
+
+	// 4. Self-follow -> 400 Bad Request (not 502 Bad Gateway).
+	r, body = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/alice_r3_l1/follow", aliceTok, map[string]any{
+		"target_handle": inst.cfg.FullHandle("alice_r3_l1"),
+	})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request on self-follow, got %d: %s", r.StatusCode, body)
+	}
+}

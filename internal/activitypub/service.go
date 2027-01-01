@@ -51,6 +51,9 @@ const (
 	maxFailedKeysEntries = 10000
 )
 
+// ErrInvalidFollowTarget indicates an invalid follow/unfollow target (e.g. self-follow).
+var ErrInvalidFollowTarget = errors.New("invalid follow target")
+
 var (
 	// mentionRE captures @user@domain[:port] in prose without swallowing trailing sentence punctuation (e.g. ".").
 	mentionRE      = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./@-])(@[a-zA-Z0-9_](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]{1,5})?)`)
@@ -100,6 +103,36 @@ type httpStatusError struct {
 
 func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("fetch %s returned HTTP %d", e.URL, e.StatusCode)
+}
+
+// crossHostRetryError marks a transient failure while fetching a third-party URL (whose host
+// differs from the inbound sender's host). Wrapped in jobs.Deferred so jobs.Pool does not blame
+// the sender's circuit breaker, while doneInboxJob still increments attempt up to MaxAttempts.
+type crossHostRetryError struct {
+	err error
+}
+
+func (e crossHostRetryError) Error() string { return e.err.Error() }
+func (e crossHostRetryError) Unwrap() error { return e.err }
+
+func isCrossHostRetry(err error) bool {
+	var ch crossHostRetryError
+	return errors.As(err, &ch)
+}
+
+func isCrossHostTargetError(targetURI, sourceURI string, err error) bool {
+	if sameHost(targetURI, sourceURI) != nil {
+		return true
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) && se.URL != "" && sameHost(se.URL, sourceURI) != nil {
+		return true
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.URL != "" && sameHost(ue.URL, sourceURI) != nil {
+		return true
+	}
+	return false
 }
 
 func isGoneStatus(err error) bool {
@@ -301,6 +334,12 @@ func (s *Service) doneInboxJob(ctx context.Context, it *store.InboxItem, err err
 	if err == nil {
 		if cErr := s.Store.CompleteInboxItem(dbCtx, it.ID); cErr != nil {
 			slog.ErrorContext(dbCtx, "complete inbox item failed", "item_id", it.ID, "error", cErr.Error())
+		}
+		return
+	}
+	if jobs.IsDeferred(err) && !isCrossHostRetry(err) {
+		if dErr := s.Store.DeferInboxItem(dbCtx, it.ID, time.Now().UTC().Add(30*time.Second)); dErr != nil {
+			slog.ErrorContext(dbCtx, "defer inbox item failed", "item_id", it.ID, "error", dErr.Error())
 		}
 		return
 	}
@@ -646,6 +685,160 @@ func (s *Service) visibleParentNoteForActor(ctx context.Context, actorID, inRepl
 	return nil
 }
 
+// remoteAuthorizedForParent reports whether remote is allowed to thread an inbound reply of
+// visibility inboundVis onto parent, preventing unauthorized senders or public posts from
+// inheriting private conversation URIs, walking private bot-hop chains, or splicing into DMs.
+func (s *Service) remoteAuthorizedForParent(ctx context.Context, remote *store.RemoteActor, parent *store.Note, inboundVis string) bool {
+	if parent == nil || remote == nil {
+		return false
+	}
+	switch parent.Visibility {
+	case "direct":
+		if inboundVis != "direct" {
+			return false
+		}
+		if remote.URI != "" && (strings.EqualFold(remote.URI, parent.ActorURI) || stripFragment(remote.URI) == stripFragment(parent.ActorURI)) {
+			return true
+		}
+		if s.remoteMatchesParentMentions(ctx, remote, parent.Mentions) {
+			return true
+		}
+		return remoteInRawActivityAddressing(remote.URI, parent.RawActivityJSON)
+	case "followers":
+		parentLocalActorID := parent.LocalActorID
+		if parentLocalActorID == "" && parent.ActorURI != "" {
+			if la := s.resolveLocalActorFromURIOrHandle(ctx, parent.ActorURI, ""); la != nil {
+				parentLocalActorID = la.ID
+			}
+		}
+		if parentLocalActorID != "" {
+			if remote.URI != "" && (strings.EqualFold(remote.URI, parent.ActorURI) || stripFragment(remote.URI) == stripFragment(parent.ActorURI)) {
+				return true
+			}
+			if s.remoteMatchesParentMentions(ctx, remote, parent.Mentions) {
+				return true
+			}
+			ok, _ := s.Store.HasFollow(ctx, parentLocalActorID, remote.URI, "inbound")
+			return ok
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func (s *Service) remoteMatchesParentMentions(ctx context.Context, remote *store.RemoteActor, mentions []string) bool {
+	if remote == nil || len(mentions) == 0 {
+		return false
+	}
+	remoteScheme := "https"
+	var remoteURIHost string
+	if remote.URI != "" {
+		if u, err := url.Parse(remote.URI); err == nil {
+			if u.Scheme != "" {
+				remoteScheme = u.Scheme
+			}
+			if u.Host != "" {
+				remoteURIHost = normalizeHostPort(u.Scheme, u.Host)
+			}
+		}
+	}
+	var candHandles []governance.ParsedHandle
+	addCand := func(raw string) {
+		if ph, err := governance.ParseFediverseHandle(raw); err == nil {
+			candHandles = append(candHandles, ph)
+		}
+	}
+	if remote.Handle != "" {
+		addCand(remote.Handle)
+		if rUser, _ := splitHandle(remote.Handle); rUser != "" {
+			if remote.Domain != "" {
+				addCand("@" + rUser + "@" + remote.Domain)
+			}
+			if remoteURIHost != "" {
+				addCand("@" + rUser + "@" + remoteURIHost)
+			}
+		}
+	} else if remote.URI != "" {
+		if fbUser, fbDom := parseActorURIFallbackHandle(remote.URI, remote, remote.Domain); fbUser != "" && fbDom != "" {
+			addCand("@" + fbUser + "@" + fbDom)
+		}
+	}
+
+	for _, raw := range mentions {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			continue
+		}
+		if remote.URI != "" && (strings.EqualFold(m, remote.URI) || (strings.HasPrefix(strings.ToLower(m), "http") && stripFragment(m) == stripFragment(remote.URI))) {
+			return true
+		}
+		ph, err := governance.ParseFediverseHandle(m)
+		if err != nil {
+			continue
+		}
+		normMentionHost := normalizeHostPort(remoteScheme, ph.HostPort)
+		for _, cand := range candHandles {
+			if strings.EqualFold(ph.User, cand.User) &&
+				(ph.HostPort == cand.HostPort || strings.EqualFold(normMentionHost, normalizeHostPort(remoteScheme, cand.HostPort))) {
+				return true
+			}
+		}
+		if s.Store != nil && remote.URI != "" {
+			if ra, err := s.Store.GetRemoteActorByHandle(ctx, ph.Canonical()); err == nil && ra != nil && strings.EqualFold(ra.URI, remote.URI) {
+				return true
+			}
+			if normMentionHost != ph.HostPort {
+				if ra, err := s.Store.GetRemoteActorByHandle(ctx, "@"+ph.User+"@"+normMentionHost); err == nil && ra != nil && strings.EqualFold(ra.URI, remote.URI) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func remoteInRawActivityAddressing(remoteURI, rawJSON string) bool {
+	if remoteURI == "" || strings.TrimSpace(rawJSON) == "" {
+		return false
+	}
+	var act map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &act); err != nil {
+		return false
+	}
+	normRemote := stripFragment(remoteURI)
+	matches := func(candidate string) bool {
+		return strings.EqualFold(candidate, remoteURI) || stripFragment(candidate) == normRemote
+	}
+	checkMap := func(m map[string]any) bool {
+		if m == nil {
+			return false
+		}
+		for _, field := range []any{m["to"], m["cc"], m["bto"], m["bcc"]} {
+			for _, uri := range collectIRIs(field) {
+				if matches(uri) {
+					return true
+				}
+			}
+		}
+		for _, tm := range collectObjectMaps(m["tag"]) {
+			if slices.Contains(objectTypes(tm["type"]), "Mention") {
+				if href := extractFirstIRI(tm["href"]); href != "" && matches(href) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if checkMap(act) {
+		return true
+	}
+	if obj, ok := unwrapFirstObject(act["object"]).(map[string]any); ok && checkMap(obj) {
+		return true
+	}
+	return false
+}
+
 // botChainLength returns the length of the consecutive automated-author chain ending at parentURI
 // (0 if the parent is unknown, invisible to actorID, or human-authored). Stored notes carry their own chain length.
 func (s *Service) botChainLength(ctx context.Context, actorID, parentURI string) int {
@@ -707,9 +900,15 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	var conversationURI string
 	if in.InReplyToURI != "" {
 		parentNote = s.visibleParentNoteForActor(ctx, actor.ID, in.InReplyToURI)
+		if parentNote != nil && parentNote.Visibility == "direct" && vis != "direct" {
+			parentNote = nil
+			in.InReplyToURI = ""
+		} else if parentNote == nil && !s.isExternalHTTPURI(in.InReplyToURI) {
+			in.InReplyToURI = ""
+		}
 		if parentNote != nil && parentNote.ConversationURI != "" {
 			conversationURI = parentNote.ConversationURI
-		} else {
+		} else if in.InReplyToURI != "" {
 			conversationURI = in.InReplyToURI
 		}
 	}
@@ -717,7 +916,10 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	// Bot-hop count is computed by the server from the reply chain, never taken from the caller.
 	hopCount := 0
 	if actor.Kind == "agent" {
-		hopCount = 1 + s.botChainLength(ctx, actor.ID, in.InReplyToURI)
+		hopCount = 1
+		if parentNote != nil && parentNote.SenderIsBot {
+			hopCount += parentNote.BotHopCount
+		}
 	}
 
 	decision, err := s.Governance.EvaluateOutboundNote(ctx, reqID, p, actor, governance.OutboundCheckRequest{
@@ -1130,15 +1332,15 @@ func (s *Service) emitLocalNoteWebhook(ctx context.Context, sender *store.Actor,
 func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHandle string) (*store.RemoteActor, error) {
 	uHandle, domain := splitHandle(targetHandle)
 	if uHandle == "" || domain == "" {
-		return nil, fmt.Errorf("invalid target handle %q", targetHandle)
+		return nil, fmt.Errorf("%w: invalid target handle %q", ErrInvalidFollowTarget, targetHandle)
 	}
 	if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
 		target, err := s.Store.GetActorByHandle(ctx, uHandle)
 		if err != nil || target == nil || target.Status != "active" {
-			return nil, fmt.Errorf("local actor @%s not found", uHandle)
+			return nil, fmt.Errorf("%w: local actor @%s not found", store.ErrNotFound, uHandle)
 		}
 		if target.ID == actor.ID {
-			return nil, errors.New("cannot follow yourself")
+			return nil, fmt.Errorf("%w: cannot follow yourself", ErrInvalidFollowTarget)
 		}
 		targetURI := s.Cfg.ActorURI(target.Handle)
 		actorURI := s.Cfg.ActorURI(actor.Handle)
@@ -1230,12 +1432,12 @@ func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHand
 func (s *Service) SendUnfollow(ctx context.Context, actor *store.Actor, targetHandle string) (*store.RemoteActor, error) {
 	uHandle, domain := splitHandle(targetHandle)
 	if uHandle == "" || domain == "" {
-		return nil, fmt.Errorf("invalid target handle %q", targetHandle)
+		return nil, fmt.Errorf("%w: invalid target handle %q", ErrInvalidFollowTarget, targetHandle)
 	}
 	if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
 		target, err := s.Store.GetActorByHandle(ctx, uHandle)
-		if err != nil || target == nil {
-			return nil, fmt.Errorf("local actor @%s not found", uHandle)
+		if err != nil || target == nil || target.Status != "active" {
+			return nil, fmt.Errorf("%w: local actor @%s not found", store.ErrNotFound, uHandle)
 		}
 		targetURI := s.Cfg.ActorURI(target.Handle)
 		actorURI := s.Cfg.ActorURI(actor.Handle)
@@ -2052,16 +2254,20 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			}
 		}
 	}
+	var storedParentForReply *store.Note
 	if inReplyTo != "" {
-		if p, err := s.Store.GetNoteByURI(ctx, inReplyTo); err == nil && p != nil && p.LocalActorID != "" {
-			allowAutoAdd := p.Visibility == "public" || p.Visibility == "unlisted"
-			if !allowAutoAdd && p.Visibility == "followers" {
-				allowAutoAdd, _ = s.Store.HasFollow(ctx, p.LocalActorID, remote.URI, "inbound")
-			}
-			if allowAutoAdd {
-				if _, exists := recipients[p.LocalActorID]; !exists {
-					if parentActor, err := s.Store.GetActorByID(ctx, p.LocalActorID); err == nil && parentActor != nil && parentActor.Status == "active" {
-						recipients[parentActor.ID] = parentActor
+		if p, err := s.Store.GetNoteByURI(ctx, inReplyTo); err == nil && p != nil {
+			storedParentForReply = p
+			if p.LocalActorID != "" {
+				allowAutoAdd := p.Visibility == "public" || p.Visibility == "unlisted"
+				if !allowAutoAdd && p.Visibility == "followers" {
+					allowAutoAdd, _ = s.Store.HasFollow(ctx, p.LocalActorID, remote.URI, "inbound")
+				}
+				if allowAutoAdd {
+					if _, exists := recipients[p.LocalActorID]; !exists {
+						if parentActor, err := s.Store.GetActorByID(ctx, p.LocalActorID); err == nil && parentActor != nil && parentActor.Status == "active" {
+							recipients[parentActor.ID] = parentActor
+						}
 					}
 				}
 			}
@@ -2107,9 +2313,23 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			}
 		}
 		recipParent := s.visibleParentNoteForActor(ctx, recip.ID, inReplyTo)
+		anyStoredDirect := (storedParentForReply != nil && storedParentForReply.Visibility == "direct") ||
+			(recipParent != nil && recipParent.Visibility == "direct")
+		if recipParent != nil && !s.remoteAuthorizedForParent(ctx, remote, recipParent, vis) {
+			recipParent = nil
+		}
 		recipHopCount := 0
 		if remote.IsBot {
-			recipHopCount = 1 + s.botChainLength(ctx, recip.ID, inReplyTo)
+			recipHopCount = 1
+			if recipParent != nil && recipParent.SenderIsBot {
+				recipHopCount += recipParent.BotHopCount
+			}
+		}
+		storedInReplyTo := inReplyTo
+		if inReplyTo != "" && recipParent == nil {
+			if !s.isExternalHTTPURI(inReplyTo) || anyStoredDirect {
+				storedInReplyTo = ""
+			}
 		}
 		var recipConvURI string
 		switch {
@@ -2117,8 +2337,8 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			recipConvURI = recipParent.ConversationURI
 		case rawConv != "" && conversationMatchesAuthority(rawConv, remote):
 			recipConvURI = rawConv
-		case s.isExternalHTTPURI(inReplyTo):
-			recipConvURI = inReplyTo
+		case s.isExternalHTTPURI(storedInReplyTo):
+			recipConvURI = storedInReplyTo
 		default:
 			recipConvURI = noteURI
 		}
@@ -2130,7 +2350,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			RecipientActorID:  recip.ID,
 			Direction:         "inbound",
 			Visibility:        vis,
-			InReplyToURI:      inReplyTo,
+			InReplyToURI:      storedInReplyTo,
 			ConversationURI:   recipConvURI,
 			DirectlyAddressed: directlyAddressed,
 			ContentHTML:       cleanHTML,
@@ -2170,7 +2390,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 				"untrusted_remote_content": true,
 				"directly_addressed":       directlyAddressed,
 				"visibility":               vis,
-				"in_reply_to":              inReplyTo,
+				"in_reply_to":              storedInReplyTo,
 				"bot_hop_count":            recipHopCount,
 				"summary_cw":               summaryCW,
 				"content_text":             plainText,
@@ -2219,10 +2439,16 @@ func (s *Service) handleInboundUpdate(ctx context.Context, remote *store.RemoteA
 			}
 			// Refresh the cached remote actor directly from its authoritative origin.
 			_, err := s.FetchRemoteActor(ctx, remote.URI, true)
-			if isGoneStatus(err) {
-				return nil
+			if err != nil {
+				if !isTransientResolveError(err) {
+					return nil
+				}
+				if isCrossHostTargetError(remote.URI, remote.URI, err) {
+					return jobs.Deferred(crossHostRetryError{err: err})
+				}
+				return err
 			}
-			return err
+			return nil
 		}
 	}
 	return nil
@@ -2278,8 +2504,11 @@ func (s *Service) handleInboundMove(ctx context.Context, remote *store.RemoteAct
 	// Per ActivityPub Move semantics, fetch target actor once and verify it lists remote.URI in alsoKnownAs.
 	doc, finalURL, err := s.fetchJSON(ctx, targetURI)
 	if err != nil {
-		if isGoneStatus(err) {
+		if !isTransientResolveError(err) {
 			return nil
+		}
+		if isCrossHostTargetError(targetURI, remote.URI, err) {
+			return jobs.Deferred(crossHostRetryError{err: err})
 		}
 		return err
 	}
@@ -3815,11 +4044,12 @@ func conversationMatchesAuthority(convURI string, remote *store.RemoteActor) boo
 	return false
 }
 
-// sameHost returns an error unless both URIs parse and share the same host (including port).
+// sameHost returns an error unless both URIs parse and share the same host (normalizing default HTTP/HTTPS ports).
 func sameHost(a, b string) error {
 	ua, errA := url.Parse(a)
 	ub, errB := url.Parse(b)
-	if errA != nil || errB != nil || ua.Host == "" || !strings.EqualFold(ua.Host, ub.Host) {
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" ||
+		!strings.EqualFold(normalizeHostPort(ua.Scheme, ua.Host), normalizeHostPort(ub.Scheme, ub.Host)) {
 		return fmt.Errorf("host mismatch between %q and %q", a, b)
 	}
 	return nil
@@ -3831,6 +4061,9 @@ func normalizeHostPort(scheme, host string) string {
 		return strings.ToLower(host)
 	}
 	if (strings.EqualFold(scheme, "https") && p == "443") || (strings.EqualFold(scheme, "http") && p == "80") {
+		if strings.Contains(h, ":") {
+			return "[" + strings.ToLower(h) + "]"
+		}
 		return strings.ToLower(h)
 	}
 	return strings.ToLower(net.JoinHostPort(h, p))

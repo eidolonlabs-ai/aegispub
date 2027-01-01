@@ -2572,6 +2572,8 @@ func (s *Server) handleFollowAPI(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status := http.StatusBadGateway
 		switch {
+		case errors.Is(err, activitypub.ErrInvalidFollowTarget):
+			status = http.StatusBadRequest
 		case errors.Is(err, governance.ErrForbidden):
 			status = http.StatusForbidden
 		case errors.Is(err, store.ErrNotFound):
@@ -2612,6 +2614,8 @@ func (s *Server) handleUnfollowAPI(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status := http.StatusBadGateway
 		switch {
+		case errors.Is(err, activitypub.ErrInvalidFollowTarget):
+			status = http.StatusBadRequest
 		case errors.Is(err, governance.ErrForbidden):
 			status = http.StatusForbidden
 		case errors.Is(err, store.ErrNotFound):

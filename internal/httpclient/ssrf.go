@@ -29,11 +29,14 @@ var (
 		"240.0.0.0/4",
 		"::/128",
 		"::1/128",
+		"::/96",           // Deprecated IPv4-compatible IPv6 (RFC 4291)
 		"64:ff9b::/96",    // NAT64 well-known prefix (RFC 6052)
 		"64:ff9b:1::/48",  // NAT64 local-use prefix (RFC 8215)
 		"::ffff:0:0:0/96", // IPv4-translated addresses (RFC 2765)
 		"100::/64",        // Discard-only (RFC 6666)
+		"2001::/23",       // Teredo (2001::/32) & IETF protocol assignments (RFC 6890)
 		"2001:2::/48",     // Benchmarking (RFC 5180)
+		"2001:20::/28",    // ORCHIDv2 (RFC 7343)
 		"2001:db8::/32",   // Documentation (RFC 3849)
 		"2002::/16",       // 6to4 (RFC 3056)
 		"fc00::/7",
@@ -152,7 +155,7 @@ func NewSafeClient(opts Options) *http.Client {
 
 // ValidateIP returns an error if addr is in a blocked private/internal range and not explicitly allowed.
 func ValidateIP(addr netip.Addr, allowed []netip.Prefix) error {
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	for _, allow := range allowed {
 		if allow.Contains(addr) {
 			return nil
