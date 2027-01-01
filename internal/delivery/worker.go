@@ -70,6 +70,7 @@ func NewWorker(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, tel *
 		},
 		Host:   func(j *store.DeliveryJob) string { return hostOf(j.TargetInbox) },
 		Handle: w.handleJob,
+		Done:   w.done,
 		Deferred: func(ctx context.Context, j *store.DeliveryJob, until time.Time) {
 			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
@@ -254,14 +255,12 @@ func (w *Worker) handleJob(ctx context.Context, job *store.DeliveryJob) error {
 
 	err := w.deliverOne(ctx, job)
 	if errors.Is(err, errDeferDelivery) {
-		w.done(ctx, job, err)
 		return jobs.Deferred(err)
 	}
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
-	w.done(ctx, job, err)
 	return err
 }
 

@@ -195,15 +195,16 @@ func TestPoolSweepIdleConcurrencyAndSubThresholdBreakerSweep(t *testing.T) {
 }
 
 func TestPoolPanicRecovery(t *testing.T) {
-	items := []int{1, 2}
+	items := []int{1, 2, 3, 4}
 	var mu sync.Mutex
 	var doneMu sync.Mutex
 	results := map[int]error{}
 
+	b := NewBreaker(2, time.Minute, time.Hour)
 	p := &Pool[int]{
-		Concurrency: 2,
-		PerHost:     2,
-		Breaker:     NewBreaker(5, time.Minute, time.Hour),
+		Concurrency: 1,
+		PerHost:     1,
+		Breaker:     b,
 		Claim: func(ctx context.Context, n int) ([]int, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -219,7 +220,7 @@ func TestPoolPanicRecovery(t *testing.T) {
 		},
 		Host: func(int) string { return "panic.example" },
 		Handle: func(ctx context.Context, i int) error {
-			if i == 1 {
+			if i <= 3 {
 				panic("unexpected handler crash")
 			}
 			return nil
@@ -234,11 +235,19 @@ func TestPoolPanicRecovery(t *testing.T) {
 	if _, err := p.Drain(context.Background()); err != nil {
 		t.Fatalf("Drain failed: %v", err)
 	}
-	if results[1] == nil || !strings.Contains(results[1].Error(), "unexpected handler crash") {
-		t.Fatalf("expected item 1 to fail with panic error, got %v", results[1])
+	for _, id := range []int{1, 2, 3} {
+		if results[id] == nil || !strings.Contains(results[id].Error(), "unexpected handler crash") {
+			t.Fatalf("expected item %d to fail with panic error, got %v", id, results[id])
+		}
+		if !IsPermanent(results[id]) {
+			t.Fatalf("expected panic error for item %d to be wrapped as Permanent, got %T (%v)", id, results[id], results[id])
+		}
 	}
-	if results[2] != nil {
-		t.Fatalf("expected item 2 to succeed after item 1 panicked, got %v", results[2])
+	if _, open := b.OpenUntil("panic.example"); open {
+		t.Fatal("handler panics must not open the remote host circuit breaker")
+	}
+	if results[4] != nil {
+		t.Fatalf("expected item 4 to succeed after items 1..3 panicked, got %v", results[4])
 	}
 }
 

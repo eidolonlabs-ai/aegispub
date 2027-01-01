@@ -67,6 +67,7 @@ func NewDispatcher(st *store.Store, cfg *config.Config, sealer *crypto.Sealer, t
 			return ""
 		},
 		Handle: d.handleJob,
+		Done:   d.done,
 		Deferred: func(ctx context.Context, w *store.WebhookDelivery, until time.Time) {
 			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
@@ -213,7 +214,6 @@ func (d *Dispatcher) handleJob(ctx context.Context, job *store.WebhookDelivery) 
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
-	d.done(ctx, job, err)
 	return err
 }
 

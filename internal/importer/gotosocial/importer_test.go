@@ -420,3 +420,157 @@ func TestImportLocalSanitizationReimportAndNonMentionReply(t *testing.T) {
 		t.Fatalf("expected idempotent third import, got %+v", rep3)
 	}
 }
+
+func TestImportConversationsAndDirectAddressing(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
+		t.Fatal(err)
+	}
+
+	elenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	adminKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	remoteKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := gtsDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "", "",
+		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "G2", "admin", nil, "https://agents.example.com/users/admin", "Admin", "", "",
+		4, false, gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "R1", "alex", "remote.example", "https://remote.example/users/alex", "Alex", "", "",
+		4, false, nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/alex#main-key",
+		"https://remote.example/users/alex/inbox", "https://remote.example/inbox", nil, nil, nil)
+
+	t0 := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Microsecond)
+	const (
+		pubRootURI = "https://agents.example.com/users/elena/statuses/PUB1"
+		threadRoot = "https://remote.example/users/alex/statuses/T1"
+		threadR1   = "https://agents.example.com/users/elena/statuses/T2"
+		threadR2   = "https://remote.example/users/alex/statuses/T3"
+		dmURI      = "https://agents.example.com/users/admin/statuses/DM1"
+		dmReplyURI = "https://agents.example.com/users/elena/statuses/DM2"
+	)
+
+	// Public root note with no mentions and no inReplyTo -> DirectlyAddressed=false, ConversationURI=self.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('PUB1', 'G1', $1, 'https://agents.example.com/users/elena', '', '', '<p>Broadcast</p>', 'Broadcast', '', 2, $2)`, pubRootURI, t0)
+
+	// 3-turn federated mention/reply thread: T1 (remote -> @elena) -> T2 (elena -> @alex) -> T3 (remote -> @elena).
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('T1', 'R1', $1, 'https://remote.example/users/alex', '', '', '<p>@elena hello thread</p>', '', '', 2, $2)`, threadRoot, t0.Add(time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('MT1', $1, 'T1', 'R1', 'G1')`, t0.Add(time.Minute))
+
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('T2', 'G1', $1, 'https://agents.example.com/users/elena', $2, 'R1', '', '<p>@alex hi back</p>', '@alex@remote.example hi back', '', 2, $3)`, threadR1, threadRoot, t0.Add(2*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('MT2', $1, 'T2', 'G1', 'R1')`, t0.Add(2*time.Minute))
+
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('T3', 'R1', $1, 'https://remote.example/users/alex', $2, 'G1', '', '<p>@elena third turn</p>', '', '', 2, $3)`, threadR2, threadR1, t0.Add(3*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('MT3', $1, 'T3', 'R1', 'G1')`, t0.Add(3*time.Minute))
+
+	// Local-to-local DM (visibility=6 -> direct): DM1 (admin -> @elena) -> DM2 (elena -> @admin).
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('DM1', 'G2', $1, 'https://agents.example.com/users/admin', '', '', '<p>@elena private ping</p>', '@elena@agents.example.com private ping', '', 6, $2)`, dmURI, t0.Add(4*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('MDM1', $1, 'DM1', 'G2', 'G1')`, t0.Add(4*time.Minute))
+
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('DM2', 'G1', $1, 'https://agents.example.com/users/elena', $2, 'G2', '', '<p>@admin private pong</p>', '@admin@agents.example.com private pong', '', 6, $3)`, dmReplyURI, dmURI, t0.Add(5*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('MDM2', $1, 'DM2', 'G1', 'G2')`, t0.Add(5*time.Minute))
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	if _, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-import"); err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+
+	elena, err := dst.GetActorByHandle(ctx, "elena")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ConversationURI and DirectlyAddressed on individual notes.
+	pubNote, err := dst.GetNoteByURI(ctx, pubRootURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pubNote.ConversationURI != pubRootURI || pubNote.DirectlyAddressed {
+		t.Fatalf("public root note should have ConversationURI=%q DirectlyAddressed=false, got conv=%q direct=%v", pubRootURI, pubNote.ConversationURI, pubNote.DirectlyAddressed)
+	}
+
+	for _, uri := range []string{threadRoot, threadR1, threadR2} {
+		n, err := dst.GetNoteByURI(ctx, uri)
+		if err != nil {
+			t.Fatalf("GetNoteByURI(%s): %v", uri, err)
+		}
+		if n.ConversationURI != threadRoot || !n.DirectlyAddressed {
+			t.Fatalf("thread note %s expected ConversationURI=%q DirectlyAddressed=true, got conv=%q direct=%v", uri, threadRoot, n.ConversationURI, n.DirectlyAddressed)
+		}
+	}
+
+	for _, uri := range []string{dmURI, dmReplyURI} {
+		n, err := dst.GetNoteByURI(ctx, uri)
+		if err != nil {
+			t.Fatalf("GetNoteByURI(%s): %v", uri, err)
+		}
+		if n.ConversationURI != dmURI || !n.DirectlyAddressed {
+			t.Fatalf("DM note %s expected ConversationURI=%q DirectlyAddressed=true, got conv=%q direct=%v", uri, dmURI, n.ConversationURI, n.DirectlyAddressed)
+		}
+	}
+
+	// Verify DirectlyAddressedOnly inbox query returns all imported mentions, replies, and DMs to elena.
+	inbox, err := dst.ListInboxNotesWithOptions(ctx, store.InboxQuery{
+		RecipientActorID:      elena.ID,
+		DirectlyAddressedOnly: true,
+		Limit:                 20,
+	})
+	if err != nil {
+		t.Fatalf("ListInboxNotesWithOptions: %v", err)
+	}
+	if len(inbox) != 3 {
+		t.Fatalf("expected 3 directly addressed inbox notes (T1, T3, DM1), got %d: %+v", len(inbox), inbox)
+	}
+	seenInbox := map[string]string{}
+	for _, n := range inbox {
+		if !n.DirectlyAddressed {
+			t.Fatalf("inbox note %s had DirectlyAddressed=false", n.URI)
+		}
+		seenInbox[n.URI] = n.ConversationURI
+	}
+	if seenInbox[threadRoot] != threadRoot || seenInbox[threadR2] != threadRoot || seenInbox[dmURI] != dmURI {
+		t.Fatalf("unexpected directly addressed inbox conversation URIs: %+v", seenInbox)
+	}
+
+	// Verify ListConversations groups the federated thread and the local DM with unified ConversationURIs.
+	convs, err := dst.ListConversations(ctx, elena.ID, 20, time.Time{})
+	if err != nil {
+		t.Fatalf("ListConversations: %v", err)
+	}
+	if len(convs) != 2 {
+		t.Fatalf("expected 2 conversations (DM + federated thread), got %d: %+v", len(convs), convs)
+	}
+	if convs[0].ConversationURI != dmURI || convs[0].MessageCount != 2 || convs[0].LastNoteURI != dmReplyURI {
+		t.Fatalf("expected most recent conversation to be DM (%s, 2 msgs, last=%s), got %+v", dmURI, dmReplyURI, convs[0])
+	}
+	if convs[1].ConversationURI != threadRoot || convs[1].MessageCount != 3 || convs[1].LastNoteURI != threadR2 {
+		t.Fatalf("expected second conversation to be federated thread (%s, 3 msgs, last=%s), got %+v", threadRoot, threadR2, convs[1])
+	}
+}

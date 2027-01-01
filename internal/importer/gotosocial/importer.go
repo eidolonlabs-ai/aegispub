@@ -664,6 +664,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	gtsStatusToNote := map[string]struct{ noteID, actorID string }{}
 	uriToLocalActorID := map[string]string{}
 	uriToBotHops := map[string]int{}
+	uriToConversationURI := map[string]string{}
 	sRows, err := src.QueryContext(ctx, `
 		SELECT s.id, s.account_id, s.uri, COALESCE(s.account_uri, ''), COALESCE(s.in_reply_to_uri, ''),
 		       COALESCE(s.in_reply_to_account_id, ''),
@@ -688,8 +689,19 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		if uri == "" {
 			continue
 		}
+		inReplyTo = strings.TrimSpace(inReplyTo)
 		vis := mapGTSVisibility(visInt)
 		mentions := statusMentions[gtsStatusID]
+
+		convURI := uri
+		if inReplyTo != "" {
+			if parentConv, ok := uriToConversationURI[inReplyTo]; ok && parentConv != "" {
+				convURI = parentConv
+			} else {
+				convURI = inReplyTo
+			}
+		}
+		uriToConversationURI[uri] = convURI
 
 		if strings.TrimSpace(domain) == "" {
 			localID, ok := gtsIDToLocalID[gtsAcctID]
@@ -731,6 +743,8 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				Direction:         "outbound",
 				Visibility:        vis,
 				InReplyToURI:      inReplyTo,
+				ConversationURI:   convURI,
+				DirectlyAddressed: vis == "direct" || len(mentions) > 0 || inReplyTo != "",
 				ContentHTML:       cleanHTML,
 				ContentText:       plain,
 				SummaryCW:         cw,
@@ -760,6 +774,8 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 						Direction:         "local",
 						Visibility:        vis,
 						InReplyToURI:      inReplyTo,
+						ConversationURI:   convURI,
+						DirectlyAddressed: true,
 						ContentHTML:       cleanHTML,
 						ContentText:       plain,
 						SummaryCW:         cw,
@@ -842,6 +858,8 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				Direction:         "inbound",
 				Visibility:        vis,
 				InReplyToURI:      inReplyTo,
+				ConversationURI:   convURI,
+				DirectlyAddressed: true,
 				ContentHTML:       cleanHTML,
 				ContentText:       plain,
 				SummaryCW:         cw,

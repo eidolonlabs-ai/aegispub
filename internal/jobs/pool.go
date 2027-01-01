@@ -147,7 +147,7 @@ func (p *Pool[T]) runHandle(ctx context.Context, item T, host string) (err error
 				"panic", r,
 				"stack", string(debug.Stack()),
 			)
-			err = fmt.Errorf("job handler panic: %v", r)
+			err = Permanent(fmt.Errorf("job handler panic: %v", r))
 		}
 	}()
 	return p.Handle(ctx, item)

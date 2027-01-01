@@ -2,8 +2,10 @@ package webhooks_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -234,5 +236,100 @@ func TestWebhookPermanent4xxAndRetryable408And429(t *testing.T) {
 	}
 	if sum.Webhook.DeadLetter != 8 || sum.Webhook.Pending != 3 || sum.Webhook.Completed != 1 {
 		t.Fatalf("expected 8 dead_letter (400/401/6x404), 3 pending (408/429/500), 1 completed (200); got %+v", sum.Webhook)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWebhookPanicDeadLettersJobWithoutTrippingBreaker(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var okHits atomic.Int32
+	cfg := &config.Config{AllowPrivateFederation: true}
+	disp := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	disp.Client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/panic" {
+				panic("simulated webhook transport panic")
+			}
+			okHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	// Emit 6 panicking webhooks to the same host (exceeds default breaker threshold of 5).
+	for i := 0; i < 6; i++ {
+		actor := &store.Actor{
+			ID:         "act-panic",
+			Handle:     "panicbot",
+			Kind:       "agent",
+			SponsorID:  "sp-1",
+			Status:     "active",
+			WebhookURL: "http://panic-webhook.example/panic",
+		}
+		if err := disp.Emit(ctx, actor, nil, "note.received", map[string]any{"idx": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := disp.ProcessBatch(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := st.GetQueueSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Webhook.DeadLetter != 6 || sum.Webhook.Processing != 0 || sum.Webhook.Pending != 0 {
+		t.Fatalf("expected all 6 panicked webhooks to dead-letter without leaking in_flight, got %+v", sum.Webhook)
+	}
+	if len(sum.DeadLetters) != 6 {
+		t.Fatalf("expected 6 dead-letter entries, got %d", len(sum.DeadLetters))
+	}
+	for _, dl := range sum.DeadLetters {
+		if dl.Attempt != 1 || !strings.Contains(dl.LastError, "simulated webhook transport panic") {
+			t.Fatalf("unexpected dead-letter entry: %+v", dl)
+		}
+	}
+
+	// A healthy webhook to the same host must still succeed immediately (breaker must stay closed).
+	okActor := &store.Actor{
+		ID:         "act-ok",
+		Handle:     "okbot",
+		Kind:       "agent",
+		SponsorID:  "sp-1",
+		Status:     "active",
+		WebhookURL: "http://panic-webhook.example/ok",
+	}
+	if err := disp.Emit(ctx, okActor, nil, "note.received", map[string]any{"ok": true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disp.ProcessBatch(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := okHits.Load(); got != 1 {
+		t.Fatalf("expected healthy webhook on same host to succeed after panics, got %d hits", got)
+	}
+	sum, err = st.GetQueueSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Webhook.Completed != 1 || sum.Webhook.DeadLetter != 6 || sum.Webhook.Processing != 0 {
+		t.Fatalf("expected 1 completed and 6 dead_letter webhooks, got %+v", sum.Webhook)
 	}
 }
