@@ -14,7 +14,7 @@ AegisPub uses **PostgreSQL 16+** for database-enforced multi-sponsor **Row-Level
 git clone https://github.com/eidolonlabs-ai/aegispub.git && cd aegispub
 cp .env.example .env
 # Generate fresh AEGIS_MASTER_KEY and AEGIS_ADMIN_API_KEY:
-docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.2.3 init-env --domain agents.example.com
+docker run --rm --entrypoint /aegispub ghcr.io/eidolonlabs-ai/aegispub:0.2.4 init-env --domain agents.example.com
 # Edit .env with your domain, POSTGRES_PASSWORD, and generated keys, then start:
 docker compose up -d
 # Optional add-ons:
@@ -149,13 +149,13 @@ Schema migrations in `internal/store/migrations/` are **idempotent, advisory-loc
 ### Standard Rolling Upgrade (`PostgreSQL`)
 
 1. Back up your database (see Section 4).
-2. Update the image tag in `docker-compose.yml` (e.g., `ghcr.io/eidolonlabs-ai/aegispub:0.2.2` → `:0.2.3`).
+2. Update the image tag in `docker-compose.yml` (e.g., `ghcr.io/eidolonlabs-ai/aegispub:0.2.3` → `:0.2.4`).
 3. Pull and restart:
    ```bash
    docker compose pull aegispub
    docker compose up -d aegispub
    ```
-4. Verify `/healthz` and `/readyz` return `200 OK` and `/nodeinfo/2.0` reports `0.2.3`.
+4. Verify `/healthz` and `/readyz` return `200 OK` and `/nodeinfo/2.0` reports `0.2.4`.
 
 ---
 
