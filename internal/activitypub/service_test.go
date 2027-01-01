@@ -982,7 +982,7 @@ func TestPublishNoteDirectValidationAndRemoteFailure(t *testing.T) {
 		t.Fatal("expected error for direct message with unresolved local recipient")
 	}
 
-	// 3. Direct message when remote WebFinger fails must return an error instead of silently succeeding.
+	// 3. Direct message when remote WebFinger fails and actor is not cached must return an error instead of silently succeeding.
 	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
@@ -992,7 +992,36 @@ func TestPublishNoteDirectValidationAndRemoteFailure(t *testing.T) {
 		Visibility:  "direct",
 		ContentText: "@bob@" + failHost + " hello",
 	}); err == nil {
-		t.Fatal("expected error when remote DM WebFinger resolution fails")
+		t.Fatal("expected error when remote DM WebFinger resolution fails and actor is uncached")
+	}
+
+	// 4. Direct message when live WebFinger fails MUST fall back to a cached remote actor with InboxURI.
+	cachedRemote := &store.RemoteActor{
+		URI:        failSrv.URL + "/users/bob",
+		ProfileURL: failSrv.URL + "/@bob",
+		Handle:     "@bob@" + failHost,
+		Domain:     failHost,
+		InboxURI:   failSrv.URL + "/users/bob/inbox",
+	}
+	if err := st.UpsertRemoteActor(ctx, cachedRemote); err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.PublishNote(ctx, "req-dm-4", admin, prov.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@bob@" + failHost + " hello via cache",
+	})
+	if err != nil {
+		t.Fatalf("expected cached remote actor fallback to succeed when live WebFinger fails: %v", err)
+	}
+	if res.Status != "published" || res.Note == nil {
+		t.Fatalf("expected published note, got %+v", res)
+	}
+	jobs, err := st.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].TargetInbox != cachedRemote.InboxURI {
+		t.Fatalf("expected 1 delivery job to %q, got %+v", cachedRemote.InboxURI, jobs)
 	}
 }
 

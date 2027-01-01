@@ -740,6 +740,12 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		}
 		ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain)
 		if err != nil || ra == nil {
+			if cached, cErr := s.Store.GetRemoteActorByHandle(ctx, canon); cErr == nil && cached != nil && cached.InboxURI != "" {
+				ra = cached
+				err = nil
+			}
+		}
+		if err != nil || ra == nil {
 			if vis == "direct" {
 				if err == nil {
 					err = errors.New("remote actor not found")
