@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,8 +52,49 @@ type Server struct {
 	Telemetry  *telemetry.Telemetry
 
 	reportLimiter      *ratelimit.Keyed
+	publicLimiter      *ratelimit.Keyed
 	profileEditOnce    sync.Once
 	profileEditLimiter *ratelimit.Keyed
+}
+
+var (
+	// Keep in sync with internal/activitypub/service.go mentionRE / inlineURLRE.
+	draftMentionRE   = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./@-])(@[a-zA-Z0-9_](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9_])?@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]{1,5})?)`)
+	draftInlineURLRE = regexp.MustCompile(`https?://[^\s"'<>]+`)
+)
+
+// explicitOnlyDraftMentions returns canonical handles from draftMentions that did NOT appear
+// inline in origContent. When a sponsor edits draft text, mentions originally embedded in the
+// body are re-derived from the edited body (so deleting "@victim@host" from the text drops them),
+// while recipients supplied solely via the explicit mentions array (e.g. direct messages) are preserved.
+func explicitOnlyDraftMentions(origContent string, draftMentions []string) []string {
+	if len(draftMentions) == 0 {
+		return nil
+	}
+	cleaned := draftInlineURLRE.ReplaceAllString(origContent, " ")
+	inOrig := make(map[string]bool)
+	for _, sm := range draftMentionRE.FindAllStringSubmatch(cleaned, -1) {
+		if len(sm) < 2 {
+			continue
+		}
+		if ph, err := governance.ParseFediverseHandle(sm[1]); err == nil {
+			inOrig[ph.Canonical()] = true
+		}
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, m := range draftMentions {
+		ph, err := governance.ParseFediverseHandle(m)
+		if err != nil {
+			continue
+		}
+		canon := ph.Canonical()
+		if !inOrig[canon] && !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	return out
 }
 
 func (s *Server) allowProfileEdit(actorID string) bool {
@@ -69,6 +111,24 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.reportLimiter == nil {
 		s.reportLimiter = ratelimit.NewPerHour(5, 5)
+	}
+	if s.publicLimiter == nil && s.Cfg != nil {
+		s.publicLimiter = ratelimit.NewPerMinute(s.Cfg.PublicRatePerMin, max(s.Cfg.PublicRatePerMin/3, 1))
+	}
+	if s.MCP != nil && s.MCP.AllowExtraTokens == nil {
+		lim := s.publicLimiter
+		s.MCP.AllowExtraTokens = func(r *http.Request, extra int) bool {
+			if lim == nil || extra <= 0 {
+				return true
+			}
+			ip := s.clientIP(r)
+			for range extra {
+				if !lim.Allow(ip) {
+					return false
+				}
+			}
+			return true
+		}
 	}
 	mux := http.NewServeMux()
 
@@ -226,7 +286,11 @@ func (s *Server) authenticateRequest(r *http.Request) (*auth.Principal, error) {
 // Verified credentials are cached in the request context so REST and MCP handlers do not verify tokens twice.
 // Inboxes have their own per-remote-host limiter (activitypub.Service), and health probes are exempt.
 func (s *Server) withPublicRateLimit(next http.Handler) http.Handler {
-	lim := ratelimit.NewPerMinute(s.Cfg.PublicRatePerMin, max(s.Cfg.PublicRatePerMin/3, 1))
+	lim := s.publicLimiter
+	if lim == nil && s.Cfg != nil {
+		lim = ratelimit.NewPerMinute(s.Cfg.PublicRatePerMin, max(s.Cfg.PublicRatePerMin/3, 1))
+		s.publicLimiter = lim
+	}
 	badJWTLim := ratelimit.NewPerMinute(max(s.Cfg.PublicRatePerMin, 30), 10)
 	if s.Cfg.PublicRatePerMin <= 0 {
 		badJWTLim = nil
@@ -2761,12 +2825,13 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 				)
 			}
 		}
+		origContent := draft.ContentText
 		content := draft.ContentText
 		mentions := draft.Mentions
 		if edited := strings.TrimSpace(req.EditedContent); edited != "" {
 			content = edited
 			draft.ContentText = content
-			mentions = nil
+			mentions = explicitOnlyDraftMentions(origContent, draft.Mentions)
 		}
 		var actor *store.Actor
 		err = runScoped(func(ctx context.Context) error {

@@ -16,8 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eidolonlabs-ai/aegispub/internal/activitypub"
+	"github.com/eidolonlabs-ai/aegispub/internal/api"
+	"github.com/eidolonlabs-ai/aegispub/internal/auth"
+	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/governance"
+	"github.com/eidolonlabs-ai/aegispub/internal/mcp"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
+	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
+	"github.com/eidolonlabs-ai/aegispub/internal/web"
+	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
 )
 
 func TestAPI_PullInboxValidationCursorIncludeFollowedAndConversations(t *testing.T) {
@@ -775,5 +784,242 @@ func TestAPI_Round3_L1_FollowMissingLocal404AndSelfFollow400(t *testing.T) {
 	})
 	if r.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request on self-follow, got %d: %s", r.StatusCode, body)
+	}
+}
+
+func TestAPI_DraftEditPreservesExplicitOnlyDMMentionsAndDropsRemovedBodyMentions(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-draft-dm-edit",
+		DisplayName: "Sponsor Draft DM Edit",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	provision := func(handle string, pol *store.GovernancePolicy) (*store.Actor, string) {
+		t.Helper()
+		payload := map[string]any{
+			"handle":       handle,
+			"kind":         "agent",
+			"display_name": handle,
+			"sponsor_id":   "sp-draft-dm-edit",
+			"mint_token":   true,
+		}
+		if pol != nil {
+			payload["governance"] = pol
+		}
+		r, b := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, payload)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("provision %s failed: %d %s", handle, r.StatusCode, b)
+		}
+		var out struct {
+			Actor       store.Actor `json:"actor"`
+			AccessToken string      `json:"access_token"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		return &out.Actor, out.AccessToken
+	}
+
+	supPol := store.DefaultAgentGovernance()
+	supPol.AutonomyMode = "supervised"
+	supPol.AllowColdDMs = true
+	_, supTok := provision("sup_dm_sender", &supPol)
+	bobActor, bobTok := provision("bob_dm_target", nil)
+	victimActor, victimTok := provision("victim_removed", nil)
+
+	bobHandle := inst.cfg.FullHandle(bobActor.Handle)
+	victimHandle := inst.cfg.FullHandle(victimActor.Handle)
+
+	// Case 1: DM draft with explicit-only mention (NOT in content) -> sponsor edits content ->
+	// explicit-only mention is preserved, approval succeeds (200), and bob receives the DM.
+	r, b := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_dm_sender/notes", supTok, map[string]any{
+		"content":    "secret plan",
+		"visibility": "direct",
+		"mentions":   []string{bobHandle},
+	})
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for supervised DM draft, got %d: %s", r.StatusCode, b)
+	}
+	var dmDraft struct {
+		Draft store.DraftNote `json:"draft"`
+	}
+	if err := json.Unmarshal(b, &dmDraft); err != nil {
+		t.Fatal(err)
+	}
+
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+dmDraft.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision":       "approve",
+		"edited_content": "secret plan, typo fixed",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 approving edited explicit-mention DM draft, got %d: %s", r.StatusCode, b)
+	}
+	var dmDec struct {
+		Note store.Note `json:"note"`
+	}
+	if err := json.Unmarshal(b, &dmDec); err != nil {
+		t.Fatal(err)
+	}
+	if dmDec.Note.ContentText != "secret plan, typo fixed" {
+		t.Fatalf("expected edited content, got %q", dmDec.Note.ContentText)
+	}
+	if len(dmDec.Note.Mentions) != 1 || dmDec.Note.Mentions[0] != bobHandle {
+		t.Fatalf("expected preserved explicit DM mention [%s], got %v", bobHandle, dmDec.Note.Mentions)
+	}
+	// Verify bob actually received the DM in his inbox.
+	r, b = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/bob_dm_target/inbox", bobTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("bob inbox failed: %d %s", r.StatusCode, b)
+	}
+	if !strings.Contains(string(b), "secret plan, typo fixed") {
+		t.Fatalf("expected bob's inbox to contain edited DM, got %s", b)
+	}
+
+	// Case 2: Draft with body mention (also duplicated in mentions) -> sponsor removes it in edited_content ->
+	// body mention is dropped and NOT resurrected; victim does not receive it.
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_dm_sender/notes", supTok, map[string]any{
+		"content":    "hi " + victimHandle,
+		"visibility": "public",
+		"mentions":   []string{victimHandle},
+	})
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for public draft, got %d: %s", r.StatusCode, b)
+	}
+	var pubDraft struct {
+		Draft store.DraftNote `json:"draft"`
+	}
+	if err := json.Unmarshal(b, &pubDraft); err != nil {
+		t.Fatal(err)
+	}
+
+	r, b = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+pubDraft.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision":       "approve",
+		"edited_content": "hi everyone",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 approving edited public draft, got %d: %s", r.StatusCode, b)
+	}
+	var pubDec struct {
+		Note store.Note `json:"note"`
+	}
+	if err := json.Unmarshal(b, &pubDec); err != nil {
+		t.Fatal(err)
+	}
+	if len(pubDec.Note.Mentions) != 0 {
+		t.Fatalf("expected removed body mention to be dropped, got %v", pubDec.Note.Mentions)
+	}
+	r, b = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/victim_removed/inbox", victimTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("victim inbox failed: %d %s", r.StatusCode, b)
+	}
+	if strings.Contains(string(b), "hi everyone") {
+		t.Fatalf("removed mention victim should not have received edited note, got %s", b)
+	}
+}
+
+func TestAPI_MCPAnonymousBatchRateLimitAccounting(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	key := make([]byte, 32)
+	sealer, err := crypto.NewSealer(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:                 "http",
+		HostDomain:             "127.0.0.1",
+		AccountDomain:          "127.0.0.1",
+		AdminAPIKey:            "mcp-batch-admin-key",
+		InstanceName:           "MCP Batch Rate Test",
+		RegistrationMode:       "closed",
+		PublicRatePerMin:       60, // burst = max(60/3, 1) = 20 tokens
+		AllowPrivateFederation: true,
+	}
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	wh := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	ap := activitypub.NewService(st, cfg, sealer, gov, wh, nil)
+	webR := web.NewRenderer(st, cfg)
+	mcpSrv := mcp.NewServer(st, cfg, authn, gov, ap, nil)
+	srv := httptest.NewServer((&api.Server{
+		Store: st, Cfg: cfg, Sealer: sealer, Auth: authn, Governance: gov, AP: ap, Webhooks: wh, Web: webR, MCP: mcpSrv,
+	}).Handler())
+	defer srv.Close()
+
+	buildBatch := func(n int) []byte {
+		items := make([]map[string]any, n)
+		for i := range items {
+			items[i] = map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "ping"}
+		}
+		b, _ := json.Marshal(items)
+		return b
+	}
+
+	// 1. Anonymous 32-item batch exceeds burst=20 -> 429 Too Many Requests with Retry-After: 60 and JSON-RPC -32029.
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(buildBatch(32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for 32-item anonymous MCP batch with burst=20, got %d: %s", resp.StatusCode, body)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "60" {
+		t.Fatalf("expected Retry-After: 60, got %q", ra)
+	}
+	var rpcErr struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &rpcErr); err != nil {
+		t.Fatalf("expected JSON-RPC error body, got %s: %v", body, err)
+	}
+	if rpcErr.Error == nil || rpcErr.Error.Code != -32029 || rpcErr.Error.Message != "rate limit exceeded" {
+		t.Fatalf("unexpected JSON-RPC error: %s", body)
+	}
+
+	// 2. Authenticated 32-item batch is NOT subject to public rate limit -> 200 OK with 32 responses.
+	authReq, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(buildBatch(32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authReq.Header.Set("Content-Type", "application/json")
+	authReq.Header.Set("Authorization", "Bearer "+cfg.AdminAPIKey)
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authBody, _ := io.ReadAll(authResp.Body)
+	authResp.Body.Close()
+
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated 32-item MCP batch, got %d: %s", authResp.StatusCode, authBody)
+	}
+	var resps []map[string]any
+	if err := json.Unmarshal(authBody, &resps); err != nil {
+		t.Fatalf("invalid authenticated batch response: %v", err)
+	}
+	if len(resps) != 32 {
+		t.Fatalf("expected 32 responses for authenticated batch, got %d", len(resps))
 	}
 }

@@ -682,7 +682,7 @@ func TestMCPMultiChatReadThreadConversationsInboxAndNotifications(t *testing.T) 
 		CreatedAt: baseTime.Add(6 * time.Second),
 	})
 	// Local directly-addressed note sharing the EXACT same timestamp as foll-1 (to test since_id tie-breaker)
-	// and verifying untrusted_remote_content=false for local notes.
+	// and verifying untrusted_remote_content=true even for local notes from another actor.
 	mustNote(&store.Note{
 		ID: "local-1", URI: localNoteURI, ActorURI: cfg.ActorURI("other"),
 		RecipientActorID: aria.Actor.ID, Direction: "local", Visibility: "public",
@@ -803,14 +803,8 @@ func TestMCPMultiChatReadThreadConversationsInboxAndNotifications(t *testing.T) 
 		if !strings.Contains(createdAt, ".123456Z") {
 			t.Fatalf("expected RFC3339Nano created_at, got %q", createdAt)
 		}
-		if item["id"] == "local-1" {
-			if untrusted, ok := item["untrusted_remote_content"].(bool); !ok || untrusted {
-				t.Fatalf("expected untrusted_remote_content=false for local note, got %+v", item["untrusted_remote_content"])
-			}
-		} else {
-			if untrusted, ok := item["untrusted_remote_content"].(bool); !ok || !untrusted {
-				t.Fatalf("expected untrusted_remote_content=true for inbound note %v, got %+v", item["id"], item["untrusted_remote_content"])
-			}
+		if untrusted, ok := item["untrusted_remote_content"].(bool); !ok || !untrusted {
+			t.Fatalf("expected untrusted_remote_content=true for inbox note %v (direction=%v), got %+v", item["id"], item["direction"], item["untrusted_remote_content"])
 		}
 	}
 
@@ -1375,5 +1369,266 @@ func TestMCPBatchCapAndOTelChildSpans(t *testing.T) {
 		if v, ok := a2["mcp.is_error"]; !ok || !v.AsBool() {
 			t.Fatalf("child[2] expected mcp.is_error=true, got %+v", a2)
 		}
+	}
+}
+
+func TestMCP_UntrustedContentAndBatchAllowExtraTokens(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	key := make([]byte, 32)
+	sealer, err := crypto.NewSealer(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "http",
+		HostDomain:    "local.test",
+		AccountDomain: "local.test",
+		AdminAPIKey:   "admin-key",
+		InstanceName:  "Untrusted & Batch Test",
+	}
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	wh := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	ap := activitypub.NewService(st, cfg, sealer, gov, wh, nil)
+	srv := mcp.NewServer(st, cfg, authn, gov, ap, nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{
+		ID: "sp-untrusted", DisplayName: "Sponsor Untrusted", Status: "active", MaxAgents: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aria, err := gov.ProvisionActor(ctx, "req-aria-u", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle: "aria_u", Kind: "agent", DisplayName: "Aria U", SponsorID: "sp-untrusted", MintToken: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := gov.ProvisionActor(ctx, "req-other-u", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle: "other_u", Kind: "agent", DisplayName: "Other U", SponsorID: "sp-untrusted", MintToken: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	ownRootURI := cfg.BaseURL() + "/users/aria_u/notes/own-root"
+	otherLocalURI := cfg.BaseURL() + "/users/other_u/notes/other-reply"
+	remoteReplyURI := "https://remote.example/notes/remote-reply"
+
+	for _, n := range []*store.Note{
+		{
+			ID: "u-own", URI: ownRootURI, ActorURI: cfg.ActorURI("aria_u"),
+			LocalActorID: aria.Actor.ID, Direction: "outbound", Visibility: "public",
+			ConversationURI: ownRootURI, ContentText: "aria's own root post",
+			CreatedAt: baseTime,
+		},
+		{
+			ID: "u-other-local", URI: otherLocalURI, ActorURI: cfg.ActorURI("other_u"),
+			LocalActorID: other.Actor.ID, RecipientActorID: aria.Actor.ID,
+			Direction: "local", Visibility: "public",
+			InReplyToURI: ownRootURI, ConversationURI: ownRootURI, DirectlyAddressed: true,
+			ContentText: "@aria_u@local.test local actor reply", Mentions: []string{cfg.FullHandle("aria_u")},
+			CreatedAt: baseTime.Add(time.Second),
+		},
+		{
+			ID: "u-remote", URI: remoteReplyURI, ActorURI: "https://remote.example/users/eve",
+			RecipientActorID: aria.Actor.ID, Direction: "inbound", Visibility: "public",
+			InReplyToURI: ownRootURI, ConversationURI: ownRootURI, DirectlyAddressed: true,
+			ContentText: "@aria_u@local.test remote reply", Mentions: []string{cfg.FullHandle("aria_u")},
+			CreatedAt: baseTime.Add(2 * time.Second),
+		},
+	} {
+		if err := st.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callTool := func(token, name string, args map[string]any) (string, bool) {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		}
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(b))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tools/call %s status=%d body=%s", name, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		if len(out.Result.Content) == 0 {
+			return "", out.Result.IsError
+		}
+		return out.Result.Content[0].Text, out.Result.IsError
+	}
+
+	// 1. read_my_inbox marks another local actor's note (direction == "local") as untrusted_remote_content=true.
+	inbTxt, isErr := callTool(aria.AccessToken, "read_my_inbox", map[string]any{"limit": 10})
+	if isErr {
+		t.Fatalf("read_my_inbox failed: %s", inbTxt)
+	}
+	var inbResp struct {
+		Inbox []map[string]any `json:"inbox"`
+	}
+	if err := json.Unmarshal([]byte(inbTxt), &inbResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(inbResp.Inbox) != 2 {
+		t.Fatalf("expected 2 inbox notes, got %d: %s", len(inbResp.Inbox), inbTxt)
+	}
+	for _, item := range inbResp.Inbox {
+		if untrusted, ok := item["untrusted_remote_content"].(bool); !ok || !untrusted {
+			t.Fatalf("expected untrusted_remote_content=true for inbox item %v, got %+v", item["id"], item["untrusted_remote_content"])
+		}
+	}
+
+	// 2. read_thread as aria: own authored note is untrusted_remote_content=false;
+	// other local actor's note and remote inbound note are untrusted_remote_content=true.
+	thTxt, isErr := callTool(aria.AccessToken, "read_thread", map[string]any{"note_uri": ownRootURI})
+	if isErr {
+		t.Fatalf("read_thread failed: %s", thTxt)
+	}
+	var thResp struct {
+		Notes []map[string]any `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(thTxt), &thResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(thResp.Notes) != 3 {
+		t.Fatalf("expected 3 thread notes, got %d: %s", len(thResp.Notes), thTxt)
+	}
+	byURI := make(map[string]map[string]any, len(thResp.Notes))
+	for _, n := range thResp.Notes {
+		uri, _ := n["uri"].(string)
+		byURI[uri] = n
+	}
+	if v, ok := byURI[ownRootURI]["untrusted_remote_content"].(bool); !ok || v {
+		t.Fatalf("expected untrusted_remote_content=false for aria's own authored note in read_thread, got %+v", byURI[ownRootURI]["untrusted_remote_content"])
+	}
+	if v, ok := byURI[otherLocalURI]["untrusted_remote_content"].(bool); !ok || !v {
+		t.Fatalf("expected untrusted_remote_content=true for other local actor's note in read_thread, got %+v", byURI[otherLocalURI]["untrusted_remote_content"])
+	}
+	if v, ok := byURI[remoteReplyURI]["untrusted_remote_content"].(bool); !ok || !v {
+		t.Fatalf("expected untrusted_remote_content=true for remote note in read_thread, got %+v", byURI[remoteReplyURI]["untrusted_remote_content"])
+	}
+
+	// 3. Anonymous read_thread marks ALL notes as untrusted_remote_content=true.
+	anonTxt, isErr := callTool("", "read_thread", map[string]any{"note_uri": ownRootURI})
+	if isErr {
+		t.Fatalf("anonymous read_thread failed: %s", anonTxt)
+	}
+	var anonResp struct {
+		Notes []map[string]any `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(anonTxt), &anonResp); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range anonResp.Notes {
+		if v, ok := n["untrusted_remote_content"].(bool); !ok || !v {
+			t.Fatalf("expected untrusted_remote_content=true for anonymous read_thread note %v, got %+v", n["uri"], n["untrusted_remote_content"])
+		}
+	}
+
+	// 4. AllowExtraTokens on mcp.Server:
+	//    - Anonymous batch of 5 calls AllowExtraTokens(r, 4); when denied, returns 429 + Retry-After: 60 + -32029.
+	//    - Single-item anonymous batch does NOT call AllowExtraTokens.
+	//    - Authenticated batch of 5 does NOT call AllowExtraTokens.
+	var gotExtras []int
+	allowNext := false
+	srv.AllowExtraTokens = func(_ *http.Request, extra int) bool {
+		gotExtras = append(gotExtras, extra)
+		return allowNext
+	}
+
+	makeBatch := func(n int) []byte {
+		items := make([]map[string]any, n)
+		for i := range items {
+			items[i] = map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "ping"}
+		}
+		b, _ := json.Marshal(items)
+		return b
+	}
+
+	// Denied anonymous 5-item batch -> 429.
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(makeBatch(5)))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when AllowExtraTokens returns false, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ra := rec.Header().Get("Retry-After"); ra != "60" {
+		t.Fatalf("expected Retry-After: 60, got %q", ra)
+	}
+	if len(gotExtras) != 1 || gotExtras[0] != 4 {
+		t.Fatalf("expected AllowExtraTokens called once with extra=4, got %v", gotExtras)
+	}
+	var errResp struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("invalid error JSON: %v", err)
+	}
+	if errResp.Error == nil || errResp.Error.Code != -32029 || errResp.Error.Message != "rate limit exceeded" {
+		t.Fatalf("unexpected error payload: %s", rec.Body.String())
+	}
+
+	// Single-item anonymous batch -> does not call AllowExtraTokens -> 200.
+	req1 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(makeBatch(1)))
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 1-item batch, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if len(gotExtras) != 1 {
+		t.Fatalf("expected AllowExtraTokens not called for 1-item batch, got %v", gotExtras)
+	}
+
+	// Authenticated 5-item batch -> does not call AllowExtraTokens -> 200.
+	reqAuth := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(makeBatch(5)))
+	reqAuth.Header.Set("Authorization", "Bearer "+aria.AccessToken)
+	recAuth := httptest.NewRecorder()
+	srv.ServeHTTP(recAuth, reqAuth)
+	if recAuth.Code != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated 5-item batch, got %d: %s", recAuth.Code, recAuth.Body.String())
+	}
+	if len(gotExtras) != 1 {
+		t.Fatalf("expected AllowExtraTokens not called for authenticated batch, got %v", gotExtras)
+	}
+
+	// Allowed anonymous 5-item batch -> calls AllowExtraTokens(r, 4) -> 200.
+	allowNext = true
+	reqOK := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(makeBatch(5)))
+	recOK := httptest.NewRecorder()
+	srv.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 when AllowExtraTokens returns true, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	if len(gotExtras) != 2 || gotExtras[1] != 4 {
+		t.Fatalf("expected AllowExtraTokens called second time with extra=4, got %v", gotExtras)
 	}
 }

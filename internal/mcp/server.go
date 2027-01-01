@@ -37,6 +37,11 @@ type Server struct {
 	Governance *governance.Engine
 	AP         *activitypub.Service
 	Telemetry  *telemetry.Telemetry
+
+	// AllowExtraTokens optionally consumes extra public rate-limit tokens for
+	// anonymous JSON-RPC batches (len(batch)-1 additional tokens beyond the
+	// HTTP middleware's 1 token) before executing any batch items.
+	AllowExtraTokens func(r *http.Request, extra int) bool
 }
 
 func NewServer(st *store.Store, cfg *config.Config, authn *auth.Authenticator, gov *governance.Engine, ap *activitypub.Service, tel *telemetry.Telemetry) *Server {
@@ -172,6 +177,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(batch) > maxRPCBatchSize {
 			writeRPC(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600, Message: "batch size exceeds maximum"}})
 			return
+		}
+		if len(batch) > 1 && (principal == nil || principal.Mode == auth.ModeAnonymous) && s.AllowExtraTokens != nil {
+			if !s.AllowExtraTokens(r, len(batch)-1) {
+				w.Header().Set("Retry-After", "60")
+				writeRPC(w, http.StatusTooManyRequests, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32029, Message: "rate limit exceeded"}})
+				return
+			}
 		}
 		if parentSpan := trace.SpanFromContext(ctx); parentSpan != nil && parentSpan.IsRecording() {
 			parentSpan.SetAttributes(
@@ -815,7 +827,7 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 			return nil, err
 		}
 		s.enrichNotesIdentity(ctx, notes)
-		return map[string]any{"handle": s.Cfg.FullHandle(a.Handle), "notes": formatMCPNotes(notes)}, nil
+		return map[string]any{"handle": s.Cfg.FullHandle(a.Handle), "notes": formatMCPNotes(notes, p)}, nil
 
 	case "read_thread":
 		uri := strings.TrimSpace(strArg(args, "note_uri"))
@@ -843,7 +855,7 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 		notes, truncated := windowThreadAroundTarget(notes, uri, limit)
 		s.enrichNotesIdentity(ctx, notes)
 		return map[string]any{
-			"notes":         formatMCPNotes(notes),
+			"notes":         formatMCPNotes(notes, p),
 			"truncated":     truncated,
 			"total_notes":   totalNotes,
 			"omitted_count": totalNotes - len(notes),
@@ -979,7 +991,7 @@ func (s *Server) callTool(ctx context.Context, reqID string, p *auth.Principal, 
 				"sender_is_bot":            n.SenderIsBot,
 				"trust_tier":               n.TrustTier,
 				"signature_verified":       n.SignatureVerified,
-				"untrusted_remote_content": n.Direction != "local",
+				"untrusted_remote_content": true,
 				"created_at":               n.CreatedAt.UTC().Format(time.RFC3339Nano),
 			}
 			if ident.handle != "" {
@@ -1221,20 +1233,22 @@ func windowThreadAroundTarget(notes []*store.Note, targetURI string, limit int) 
 
 // formatMCPNotes projects store.Note records into a compact, public MCP note representation,
 // omitting internal database UUIDs (id, local_actor_id, recipient_actor_id) and duplicate content_html.
-func formatMCPNotes(notes []*store.Note) []map[string]any {
+func formatMCPNotes(notes []*store.Note, p *auth.Principal) []map[string]any {
 	out := make([]map[string]any, 0, len(notes))
 	for _, n := range notes {
+		ownNote := p != nil && p.ActorID != "" && n.LocalActorID == p.ActorID
 		item := map[string]any{
-			"uri":                n.URI,
-			"actor_uri":          n.ActorURI,
-			"direction":          n.Direction,
-			"visibility":         n.Visibility,
-			"content_text":       n.ContentText,
-			"bot_hop_count":      n.BotHopCount,
-			"sender_is_bot":      n.SenderIsBot,
-			"trust_tier":         n.TrustTier,
-			"signature_verified": n.SignatureVerified,
-			"created_at":         n.CreatedAt.UTC().Format(time.RFC3339),
+			"uri":                      n.URI,
+			"actor_uri":                n.ActorURI,
+			"direction":                n.Direction,
+			"visibility":               n.Visibility,
+			"content_text":             n.ContentText,
+			"bot_hop_count":            n.BotHopCount,
+			"sender_is_bot":            n.SenderIsBot,
+			"trust_tier":               n.TrustTier,
+			"signature_verified":       n.SignatureVerified,
+			"untrusted_remote_content": !ownNote,
+			"created_at":               n.CreatedAt.UTC().Format(time.RFC3339),
 		}
 		if n.ActorHandle != "" {
 			item["actor_handle"] = n.ActorHandle
