@@ -154,7 +154,8 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	}
 	if rep.LocalActorsImported != 2 || rep.AgentsImported != 1 || rep.HumansImported != 1 ||
 		rep.RetiredImported != 1 || rep.RemoteActorsImported != 2 || rep.FollowsImported != 3 ||
-		rep.FollowRequestsImported != 1 || rep.DomainBlocksImported != 1 || rep.AccountBlocksImported != 1 ||
+		rep.FollowRequestsImported != 1 || rep.DomainBlocksImported != 1 || rep.AccountBlocksImported != 2 ||
+		rep.DomainBlocksFailed != 0 || rep.AccountBlocksFailed != 0 || len(rep.BlockImportErrors) != 0 ||
 		rep.NotesImported != 5 || rep.LocalDeliveriesImported != 1 || rep.InboundNotesImported != 2 || len(rep.Skipped) != 1 {
 		t.Fatalf("unexpected import report: %+v", rep)
 	}
@@ -281,18 +282,28 @@ func TestImportFromGoToSocialFixture(t *testing.T) {
 	if !foundLocalS7 {
 		t.Fatalf("expected local delivery copy of S7 in elena's inbox, got %+v", inbox)
 	}
-	// Verify domain_blocks, blocks, and pending follow_requests were imported.
+	// Verify domain_blocks, per-account blocks, and pending follow_requests were imported.
 	dp, err := dst.GetDomainPolicy(ctx, "spam.example")
 	if err != nil || dp == nil || dp.Action != "block" || dp.Reason != "Known spam domain" {
 		t.Fatalf("expected domain block on spam.example, got %+v err=%v", dp, err)
 	}
 	blocked, err := dst.IsRemoteActorBlocked(ctx, "https://remote.example/users/HelperBot", "helperbot@remote.example")
-	if err != nil || !blocked {
-		t.Fatalf("expected HelperBot to be blocked, got blocked=%v err=%v", blocked, err)
+	if err != nil || blocked {
+		t.Fatalf("per-account GoToSocial blocks must NOT land in global blocked_actors, got blocked=%v err=%v", blocked, err)
+	}
+	elenaReloaded, err := dst.GetActorByHandle(ctx, "elena")
+	if err != nil {
+		t.Fatalf("GetActorByHandle(elena): %v", err)
+	}
+	if len(elenaReloaded.Governance.BlockedHandles) != 1 || elenaReloaded.Governance.BlockedHandles[0] != "@helperbot@remote.example" {
+		t.Fatalf("expected elena BlockedHandles=[@helperbot@remote.example], got %v", elenaReloaded.Governance.BlockedHandles)
 	}
 	adminActor, err := dst.GetActorByHandle(ctx, "admin")
 	if err != nil {
 		t.Fatalf("GetActorByHandle(admin): %v", err)
+	}
+	if len(adminActor.Governance.BlockedHandles) != 1 || adminActor.Governance.BlockedHandles[0] != "@helperbot@remote.example" {
+		t.Fatalf("expected admin BlockedHandles=[@helperbot@remote.example], got %v", adminActor.Governance.BlockedHandles)
 	}
 	adminFollows, err := dst.ListFollows(ctx, adminActor.ID, "inbound", "pending")
 	if err != nil || len(adminFollows) != 1 || adminFollows[0].RemoteActorURI != "https://remote.example/users/Alex" {
@@ -769,5 +780,361 @@ func TestImportPreservesMediaAttachmentOrder(t *testing.T) {
 		if note.Attachments[i].AltText != want {
 			t.Fatalf("attachment[%d].AltText = %q, want %q (all=%+v)", i, note.Attachments[i].AltText, want, note.Attachments)
 		}
+	}
+}
+
+func TestImportReimportPreservesApprovedFollows(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
+		t.Fatal(err)
+	}
+
+	adminKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	remoteKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := gtsDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+	exec(ins, "G1", "admin", nil, "https://agents.example.com/users/admin", "Admin", "", "",
+		4, true, gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "R1", "alex", "remote.example", "https://remote.example/users/alex", "Alex", "", "",
+		4, false, nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/alex#main-key",
+		"https://remote.example/users/alex/inbox", "https://remote.example/inbox", nil, nil, nil)
+	exec(ins, "R2", "bella", "remote.example", "https://remote.example/users/bella", "Bella", "", "",
+		4, false, nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/bella#main-key",
+		"https://remote.example/users/bella/inbox", "https://remote.example/inbox", nil, nil, nil)
+
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	exec(`INSERT INTO follow_requests (id, uri, account_id, target_account_id, created_at, updated_at)
+		VALUES ('FR_IN', 'https://remote.example/fr/in', 'R1', 'G1', $1, $1),
+		       ('FR_OUT', 'https://agents.example.com/fr/out', 'G1', 'R2', $1, $1)`, t0)
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	// Initial import creates both follow requests as pending.
+	rep1, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-fr")
+	if err != nil {
+		t.Fatalf("first ImportFromDB: %v", err)
+	}
+	if rep1.FollowRequestsImported != 2 {
+		t.Fatalf("expected 2 pending follow requests imported, got %+v", rep1)
+	}
+
+	admin, err := dst.GetActorByHandle(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Approve both follows in AegisPub after initial import.
+	inFollow, err := dst.GetFollow(ctx, admin.ID, "https://remote.example/users/alex", "inbound")
+	if err != nil || inFollow.State != "pending" {
+		t.Fatalf("expected pending inbound follow, got %+v err=%v", inFollow, err)
+	}
+	inFollow.State = "accepted"
+	if err := dst.UpsertFollow(ctx, inFollow); err != nil {
+		t.Fatal(err)
+	}
+	outFollow, err := dst.GetFollow(ctx, admin.ID, "https://remote.example/users/bella", "outbound")
+	if err != nil || outFollow.State != "pending" {
+		t.Fatalf("expected pending outbound follow, got %+v err=%v", outFollow, err)
+	}
+	outFollow.State = "accepted"
+	if err := dst.UpsertFollow(ctx, outFollow); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-import from the same GoToSocial DB: accepted follows must NOT be downgraded to pending.
+	rep2, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-fr")
+	if err != nil {
+		t.Fatalf("second ImportFromDB: %v", err)
+	}
+	if rep2.FollowRequestsImported != 0 {
+		t.Fatalf("expected 0 follow requests overwritten on re-import, got %+v", rep2)
+	}
+
+	inAfter, err := dst.GetFollow(ctx, admin.ID, "https://remote.example/users/alex", "inbound")
+	if err != nil || inAfter.State != "accepted" {
+		t.Fatalf("inbound accepted follow was downgraded on re-import: %+v err=%v", inAfter, err)
+	}
+	outAfter, err := dst.GetFollow(ctx, admin.ID, "https://remote.example/users/bella", "outbound")
+	if err != nil || outAfter.State != "accepted" {
+		t.Fatalf("outbound accepted follow was downgraded on re-import: %+v err=%v", outAfter, err)
+	}
+}
+
+func TestImportHandleCollisionKeyVerification(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
+		t.Fatal(err)
+	}
+
+	existingElenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	collidingElenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	sameAdminKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	remoteKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	if err := dst.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sponsor-existing",
+		ExternalRef: "existing",
+		DisplayName: "Existing Sponsor",
+		Status:      "active",
+		MaxAgents:   100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-create elena (with existingElenaKey) and admin (with sameAdminKey) in AegisPub.
+	elenaPrivPEM, elenaPubPEM, err := convertPrivateKey(gtsKeyJSON(t, existingElenaKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	elenaSealed, err := sealer.Seal([]byte(elenaPrivPEM), "existing-elena-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.CreateActor(ctx, &store.Actor{
+		ID:                "existing-elena-id",
+		Handle:            "elena",
+		Kind:              "agent",
+		SponsorID:         "sponsor-existing",
+		SponsorVisibility: "private",
+		DisplayName:       "Original Elena",
+		RSAPrivateKeyEnc:  elenaSealed,
+		RSAPublicKeyPEM:   elenaPubPEM,
+		PublicKeyURI:      cfg.PublicKeyURI("elena"),
+		Status:            "active",
+		Governance:        store.DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	adminPrivPEM, adminPubPEM, err := convertPrivateKey(gtsKeyJSON(t, sameAdminKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSealed, err := sealer.Seal([]byte(adminPrivPEM), "existing-admin-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.CreateActor(ctx, &store.Actor{
+		ID:                "existing-admin-id",
+		Handle:            "admin",
+		Kind:              "human",
+		SponsorVisibility: "private",
+		DisplayName:       "Original Admin",
+		RSAPrivateKeyEnc:  adminSealed,
+		RSAPublicKeyPEM:   adminPubPEM,
+		PublicKeyURI:      cfg.PublicKeyURI("admin"),
+		Status:            "active",
+		Governance:        store.DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := gtsDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+	// Colliding elena has a DIFFERENT RSA key; admin has the SAME RSA key.
+	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Imposter Elena", "", "",
+		5, false, gtsKeyJSON(t, collidingElenaKey), gtsKeyJSON(t, &collidingElenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "G2", "admin", nil, "https://agents.example.com/users/admin", "Admin", "", "",
+		4, false, gtsKeyJSON(t, sameAdminKey), gtsKeyJSON(t, &sameAdminKey.PublicKey), "https://agents.example.com/users/admin/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "G3", "freshbot", nil, "https://agents.example.com/users/freshbot", "Fresh Bot", "", "",
+		5, false, gtsKeyJSON(t, collidingElenaKey), gtsKeyJSON(t, &collidingElenaKey.PublicKey), "https://agents.example.com/users/freshbot/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "R1", "alex", "remote.example", "https://remote.example/users/alex", "Alex", "", "",
+		4, false, nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/alex#main-key",
+		"https://remote.example/users/alex/inbox", "https://remote.example/inbox", nil, nil, nil)
+
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	// Colliding elena has a follow, a block, a public status, and a DM to admin -> ALL must be skipped.
+	exec(`INSERT INTO follows (id, uri, account_id, target_account_id, created_at, updated_at) VALUES ('F_COL', 'https://remote.example/follows/col', 'R1', 'G1', $1, $1)`, t0)
+	exec(`INSERT INTO blocks (id, uri, account_id, target_account_id, created_at) VALUES ('B_COL', 'https://agents.example.com/blocks/col', 'G1', 'R1', $1)`, t0)
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S_COL_1', 'G1', 'https://agents.example.com/users/elena/statuses/S_COL_1', 'https://agents.example.com/users/elena', '', '', '<p>Imposter post</p>', 'Imposter post', '', 2, $1)`, t0)
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S_COL_DM', 'G1', 'https://agents.example.com/users/elena/statuses/S_COL_DM', 'https://agents.example.com/users/elena', '', '', '<p>@admin imposter DM</p>', '@admin imposter DM', '', 6, $1)`, t0.Add(time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M_COL_DM', $1, 'S_COL_DM', 'G1', 'G2')`, t0.Add(time.Minute))
+
+	// Same-key admin sends a DM to freshbot -> must still be imported and delivered!
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S_ADMIN_DM', 'G2', 'https://agents.example.com/users/admin/statuses/S_ADMIN_DM', 'https://agents.example.com/users/admin', '', '', '<p>@freshbot hello</p>', '@freshbot hello', '', 6, $1)`, t0.Add(2*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('M_ADMIN_DM', $1, 'S_ADMIN_DM', 'G2', 'G3')`, t0.Add(2*time.Minute))
+
+	rep, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-existing")
+	if err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+
+	foundCollision := false
+	for _, s := range rep.Skipped {
+		if s == "elena (handle collision: existing actor has different key)" {
+			foundCollision = true
+		}
+	}
+	if !foundCollision {
+		t.Fatalf("expected handle collision skip entry for elena, got Skipped=%v", rep.Skipped)
+	}
+	if rep.LocalActorsImported != 1 || rep.NotesImported != 1 || rep.LocalDeliveriesImported != 1 || rep.FollowsImported != 0 || rep.AccountBlocksImported != 0 {
+		t.Fatalf("unexpected report on handle collision: %+v", rep)
+	}
+
+	// Colliding elena's posts, follow, and block must NOT exist in dst.
+	if _, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S_COL_1"); err == nil {
+		t.Fatal("colliding elena status S_COL_1 must not be imported")
+	}
+	if _, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/elena/statuses/S_COL_DM"); err == nil {
+		t.Fatal("colliding elena DM S_COL_DM must not be imported")
+	}
+	elenaFollows, err := dst.ListFollows(ctx, "existing-elena-id", "inbound", "accepted")
+	if err != nil || len(elenaFollows) != 0 {
+		t.Fatalf("colliding elena follow must not attach to existing elena, got %+v err=%v", elenaFollows, err)
+	}
+	elenaAfter, err := dst.GetActorByID(ctx, "existing-elena-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(elenaAfter.Governance.BlockedHandles) != 0 {
+		t.Fatalf("colliding elena block must not attach to existing elena, got %v", elenaAfter.Governance.BlockedHandles)
+	}
+
+	// Same-key admin's DM to freshbot must be imported and delivered locally.
+	if _, err := dst.GetNoteByURI(ctx, "https://agents.example.com/users/admin/statuses/S_ADMIN_DM"); err != nil {
+		t.Fatalf("same-key admin DM should be imported: %v", err)
+	}
+	freshbot, err := dst.GetActorByHandle(ctx, "freshbot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := dst.ListInboxNotes(ctx, freshbot.ID, time.Time{}, 20)
+	if err != nil || len(inbox) != 1 || inbox[0].URI != "https://agents.example.com/users/admin/statuses/S_ADMIN_DM" {
+		t.Fatalf("expected local delivery of same-key admin DM in freshbot inbox, got %+v err=%v", inbox, err)
+	}
+}
+
+func TestImportPerAccountBlocksIsolationAndDeduplication(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
+		t.Fatal(err)
+	}
+
+	elenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	adminKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	remoteKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := gtsDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "", "",
+		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "G2", "admin", nil, "https://agents.example.com/users/admin", "Admin", "", "",
+		4, false, gtsKeyJSON(t, adminKey), gtsKeyJSON(t, &adminKey.PublicKey), "https://agents.example.com/users/admin/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "R1", "Troll", "Remote.Example", "https://remote.example/users/Troll", "Troll", "", "",
+		4, false, nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/Troll#main-key",
+		"https://remote.example/users/Troll/inbox", "https://remote.example/inbox", nil, nil, nil)
+
+	t0 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Microsecond)
+	// Only elena blocks R1 (with a duplicate block row in source); admin does NOT block R1.
+	exec(`INSERT INTO blocks (id, uri, account_id, target_account_id, created_at)
+		VALUES ('B1', 'https://agents.example.com/blocks/1', 'G1', 'R1', $1),
+		       ('B2', 'https://agents.example.com/blocks/2', 'G1', 'R1', $1)`, t0)
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	rep1, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-blocks")
+	if err != nil {
+		t.Fatalf("first ImportFromDB: %v", err)
+	}
+	if rep1.AccountBlocksImported != 1 || rep1.AccountBlocksFailed != 0 || len(rep1.BlockImportErrors) != 0 {
+		t.Fatalf("unexpected first block import report: %+v", rep1)
+	}
+
+	elena, err := dst.GetActorByHandle(ctx, "elena")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(elena.Governance.BlockedHandles) != 1 || elena.Governance.BlockedHandles[0] != "@troll@remote.example" {
+		t.Fatalf("expected elena BlockedHandles=[@troll@remote.example], got %v", elena.Governance.BlockedHandles)
+	}
+	admin, err := dst.GetActorByHandle(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(admin.Governance.BlockedHandles) != 0 {
+		t.Fatalf("expected admin BlockedHandles empty (isolated from elena's blocks), got %v", admin.Governance.BlockedHandles)
+	}
+	if globalBlocked, err := dst.IsRemoteActorBlocked(ctx, "https://remote.example/users/Troll", "troll@remote.example"); err != nil || globalBlocked {
+		t.Fatalf("expected per-account block not in global blocked_actors, got blocked=%v err=%v", globalBlocked, err)
+	}
+
+	// Re-import must be idempotent and not duplicate BlockedHandles.
+	rep2, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-blocks")
+	if err != nil {
+		t.Fatalf("second ImportFromDB: %v", err)
+	}
+	if rep2.AccountBlocksImported != 0 || rep2.AccountBlocksFailed != 0 {
+		t.Fatalf("expected 0 new blocks on re-import, got %+v", rep2)
+	}
+	elena2, err := dst.GetActorByHandle(ctx, "elena")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(elena2.Governance.BlockedHandles) != 1 {
+		t.Fatalf("expected deduplicated BlockedHandles on re-import, got %v", elena2.Governance.BlockedHandles)
 	}
 }

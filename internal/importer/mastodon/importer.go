@@ -203,10 +203,15 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		if err := dst.CreateActor(ctx, actor); err != nil {
 			if errors.Is(err, store.ErrConflict) {
 				if existing, gErr := dst.GetActorByHandle(ctx, handle); gErr == nil && existing != nil {
-					mastoIDToLocalID[r.mastoID] = existing.ID
-					mastoIDToHandle[r.mastoID] = existing.Handle
-					mastoIDIsAgent[r.mastoID] = existing.Kind == "agent"
-					handleToLocalID[existing.Handle] = existing.ID
+					if strings.TrimSpace(existing.RSAPublicKeyPEM) != "" && strings.TrimSpace(existing.RSAPublicKeyPEM) == strings.TrimSpace(r.pubPEM) {
+						mastoIDToLocalID[r.mastoID] = existing.ID
+						mastoIDToHandle[r.mastoID] = existing.Handle
+						mastoIDIsAgent[r.mastoID] = existing.Kind == "agent"
+						handleToLocalID[existing.Handle] = existing.ID
+						continue
+					}
+					rep.Skipped = append(rep.Skipped, handle+" (handle collision: existing actor has different key)")
+					continue
 				}
 			}
 			rep.Skipped = append(rep.Skipped, handle+" (create: "+err.Error()+")")

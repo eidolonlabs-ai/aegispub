@@ -63,7 +63,10 @@ type Report struct {
 	FollowsImported         int      `json:"follows_imported"`
 	FollowRequestsImported  int      `json:"follow_requests_imported,omitempty"`
 	AccountBlocksImported   int      `json:"account_blocks_imported,omitempty"`
+	AccountBlocksFailed     int      `json:"account_blocks_failed,omitempty"`
 	DomainBlocksImported    int      `json:"domain_blocks_imported,omitempty"`
+	DomainBlocksFailed      int      `json:"domain_blocks_failed,omitempty"`
+	BlockImportErrors       []string `json:"block_import_errors,omitempty"`
 	Skipped                 []string `json:"skipped,omitempty"`
 }
 
@@ -220,10 +223,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 		if err := dst.CreateActor(ctx, actor); err != nil {
 			if errors.Is(err, store.ErrConflict) {
-				if existing, gErr := dst.GetActorByHandle(ctx, handle); gErr == nil {
-					gtsIDToLocalID[r.gtsID] = existing.ID
-					gtsIDToLocalURI[r.gtsID] = cfg.ActorURI(existing.Handle)
-					gtsIDIsAgent[r.gtsID] = existing.Kind == "agent"
+				if existing, gErr := dst.GetActorByHandle(ctx, handle); gErr == nil && existing != nil {
+					if strings.TrimSpace(existing.RSAPublicKeyPEM) != "" && strings.TrimSpace(existing.RSAPublicKeyPEM) == strings.TrimSpace(pubPEM) {
+						gtsIDToLocalID[r.gtsID] = existing.ID
+						gtsIDToLocalURI[r.gtsID] = cfg.ActorURI(existing.Handle)
+						gtsIDIsAgent[r.gtsID] = existing.Kind == "agent"
+						continue
+					}
+					rep.Skipped = append(rep.Skipped, handle+" (handle collision: existing actor has different key)")
 					continue
 				}
 			}
@@ -377,31 +384,35 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				tgtURI = gtsIDToLocalURI[tgtAcct]
 			}
 			if localID, ok := gtsIDToLocalID[tgtAcct]; ok && srcURI != "" && !inboundFollows[localID+"\x00"+srcURI] {
-				if err := dst.UpsertFollow(ctx, &store.Follow{
-					ID:             uuid.NewString(),
-					LocalActorID:   localID,
-					RemoteActorURI: srcURI,
-					Direction:      "inbound",
-					ActivityURI:    uri,
-					State:          "pending",
-					CreatedAt:      createdAt,
-					UpdatedAt:      updatedAt,
-				}); err == nil {
-					rep.FollowRequestsImported++
+				if _, err := dst.GetFollow(ctx, localID, srcURI, "inbound"); errors.Is(err, store.ErrNotFound) {
+					if err := dst.UpsertFollow(ctx, &store.Follow{
+						ID:             uuid.NewString(),
+						LocalActorID:   localID,
+						RemoteActorURI: srcURI,
+						Direction:      "inbound",
+						ActivityURI:    uri,
+						State:          "pending",
+						CreatedAt:      createdAt,
+						UpdatedAt:      updatedAt,
+					}); err == nil {
+						rep.FollowRequestsImported++
+					}
 				}
 			}
 			if localID, ok := gtsIDToLocalID[srcAcct]; ok && tgtURI != "" && !outboundFollows[localID+"\x00"+tgtURI] {
-				if err := dst.UpsertFollow(ctx, &store.Follow{
-					ID:             uuid.NewString(),
-					LocalActorID:   localID,
-					RemoteActorURI: tgtURI,
-					Direction:      "outbound",
-					ActivityURI:    uri,
-					State:          "pending",
-					CreatedAt:      createdAt,
-					UpdatedAt:      updatedAt,
-				}); err == nil {
-					rep.FollowRequestsImported++
+				if _, err := dst.GetFollow(ctx, localID, tgtURI, "outbound"); errors.Is(err, store.ErrNotFound) {
+					if err := dst.UpsertFollow(ctx, &store.Follow{
+						ID:             uuid.NewString(),
+						LocalActorID:   localID,
+						RemoteActorURI: tgtURI,
+						Direction:      "outbound",
+						ActivityURI:    uri,
+						State:          "pending",
+						CreatedAt:      createdAt,
+						UpdatedAt:      updatedAt,
+					}); err == nil {
+						rep.FollowRequestsImported++
+					}
 				}
 			}
 		}
@@ -444,7 +455,10 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				Action:    "block",
 				Reason:    reason,
 				CreatedAt: createdAt,
-			}); err == nil {
+			}); err != nil {
+				rep.DomainBlocksFailed++
+				rep.BlockImportErrors = append(rep.BlockImportErrors, fmt.Sprintf("domain %s: %v", cleanDomain, err))
+			} else {
 				seenDomains[cleanDomain] = true
 				rep.DomainBlocksImported++
 			}
@@ -457,7 +471,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 
 	if hasTable(ctx, src, "blocks") {
 		bRows, err := src.QueryContext(ctx, `
-			SELECT COALESCE(a.uri, ''), COALESCE(a.username, ''), COALESCE(a.domain, ''), b.created_at
+			SELECT b.account_id, COALESCE(a.uri, ''), COALESCE(a.username, ''), COALESCE(a.domain, '')
 			FROM blocks b
 			JOIN accounts a ON a.id = b.target_account_id
 			WHERE a.domain IS NOT NULL AND a.domain != ''
@@ -465,48 +479,78 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		if err != nil {
 			return rep, fmt.Errorf("query gotosocial blocks: %w", err)
 		}
-		seenBlockedURIs := map[string]bool{}
+		perActorBlocks := map[string][]string{}
+		perActorSeen := map[string]map[string]bool{}
+		var actorOrder []string
 		for bRows.Next() {
-			var uri, username, domain string
-			var bCreated sql.NullTime
-			if err := bRows.Scan(&uri, &username, &domain, &bCreated); err != nil {
+			var srcAcctID, uri, username, domain string
+			if err := bRows.Scan(&srcAcctID, &uri, &username, &domain); err != nil {
 				bRows.Close()
 				return rep, err
 			}
-			cleanURI := strings.TrimSpace(uri)
+			localID, ok := gtsIDToLocalID[srcAcctID]
+			if !ok {
+				continue
+			}
 			cleanUser := strings.ToLower(strings.TrimSpace(username))
 			cleanDom := strings.ToLower(strings.TrimSpace(domain))
-			handle := ""
-			if cleanUser != "" && cleanDom != "" {
-				handle = cleanUser + "@" + cleanDom
-			}
-			if cleanURI == "" && handle == "" {
+			if cleanUser == "" || cleanDom == "" {
 				continue
 			}
-			dedupKey := cleanURI
-			if dedupKey == "" {
-				dedupKey = "@" + handle
+			canon := "@" + cleanUser + "@" + cleanDom
+			if ph, pErr := governance.ParseFediverseHandle(canon); pErr == nil {
+				canon = ph.Canonical()
 			}
-			if seenBlockedURIs[dedupKey] {
+			seen := perActorSeen[localID]
+			if seen == nil {
+				seen = map[string]bool{}
+				perActorSeen[localID] = seen
+				actorOrder = append(actorOrder, localID)
+			}
+			if seen[canon] {
 				continue
 			}
-			var createdAt time.Time
-			if bCreated.Valid {
-				createdAt = bCreated.Time.UTC()
-			}
-			if err := dst.UpsertBlockedActor(ctx, &store.BlockedActor{
-				ActorURI:  cleanURI,
-				Handle:    handle,
-				Reason:    "imported_from_gotosocial",
-				CreatedAt: createdAt,
-			}); err == nil {
-				seenBlockedURIs[dedupKey] = true
-				rep.AccountBlocksImported++
-			}
+			seen[canon] = true
+			perActorBlocks[localID] = append(perActorBlocks[localID], canon)
 		}
 		bRows.Close()
 		if err := bRows.Err(); err != nil {
 			return rep, err
+		}
+		for _, localID := range actorOrder {
+			handles := perActorBlocks[localID]
+			actor, err := dst.GetActorByID(ctx, localID)
+			if err != nil {
+				rep.AccountBlocksFailed += len(handles)
+				rep.BlockImportErrors = append(rep.BlockImportErrors, fmt.Sprintf("actor %s: %v", localID, err))
+				continue
+			}
+			existing := map[string]bool{}
+			for _, h := range actor.Governance.BlockedHandles {
+				norm := strings.ToLower(strings.TrimSpace(h))
+				if ph, pErr := governance.ParseFediverseHandle(norm); pErr == nil {
+					norm = ph.Canonical()
+				}
+				if norm != "" {
+					existing[norm] = true
+				}
+			}
+			added := 0
+			for _, h := range handles {
+				if !existing[h] {
+					existing[h] = true
+					actor.Governance.BlockedHandles = append(actor.Governance.BlockedHandles, h)
+					added++
+				}
+			}
+			if added > 0 {
+				if err := dst.UpdateActor(ctx, actor); err != nil {
+					rep.AccountBlocksFailed += added
+					rep.BlockImportErrors = append(rep.BlockImportErrors, fmt.Sprintf("actor %s (%s): %v", actor.Handle, localID, err))
+				} else {
+					rep.AccountBlocksImported += added
+				}
+			}
 		}
 	}
 

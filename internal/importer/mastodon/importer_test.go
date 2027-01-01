@@ -712,3 +712,194 @@ func TestMastodonImportPreservesMediaAttachmentOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestMastodonImportHandleCollisionKeyVerification(t *testing.T) {
+	ctx := context.Background()
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 61)
+	}
+	sealer, err := crypto.NewSealer(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "https",
+		HostDomain:    "social.example.com",
+		AccountDomain: "social.example.com",
+	}
+
+	if err := dst.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sponsor-masto-col",
+		ExternalRef: "masto-col",
+		DisplayName: "Masto Collision Sponsor",
+		Status:      "active",
+		MaxAgents:   100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	existingAriaPriv, existingAriaPub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	collidingAriaPriv, collidingAriaPub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameBobPriv, sameBobPub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, remotePub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ariaSealed, err := sealer.Seal([]byte(existingAriaPriv), "existing-aria-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.CreateActor(ctx, &store.Actor{
+		ID:                "existing-aria-id",
+		Handle:            "aria",
+		Kind:              "agent",
+		SponsorID:         "sponsor-masto-col",
+		SponsorVisibility: "private",
+		DisplayName:       "Existing Aria",
+		RSAPrivateKeyEnc:  ariaSealed,
+		RSAPublicKeyPEM:   existingAriaPub,
+		PublicKeyURI:      cfg.PublicKeyURI("aria"),
+		Status:            "active",
+		Governance:        store.DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bobSealed, err := sealer.Seal([]byte(sameBobPriv), "existing-bob-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.CreateActor(ctx, &store.Actor{
+		ID:                "existing-bob-id",
+		Handle:            "bob",
+		Kind:              "human",
+		SponsorVisibility: "private",
+		DisplayName:       "Existing Bob",
+		RSAPrivateKeyEnc:  bobSealed,
+		RSAPublicKeyPEM:   sameBobPub,
+		PublicKeyURI:      cfg.PublicKeyURI("bob"),
+		Status:            "active",
+		Governance:        store.DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := `
+	CREATE TABLE accounts (
+		id BIGINT PRIMARY KEY,
+		username TEXT NOT NULL,
+		domain TEXT,
+		uri TEXT,
+		display_name TEXT,
+		note TEXT,
+		actor_type TEXT,
+		locked BOOLEAN NOT NULL DEFAULT false,
+		private_key TEXT,
+		public_key TEXT,
+		inbox_url TEXT,
+		shared_inbox_url TEXT,
+		fields TEXT,
+		also_known_as TEXT,
+		avatar_file_name TEXT,
+		suspended_at TIMESTAMP,
+		created_at TIMESTAMP
+	);
+	CREATE TABLE follows (
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		target_account_id BIGINT NOT NULL,
+		uri TEXT
+	);
+	CREATE TABLE statuses (
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		uri TEXT,
+		text TEXT,
+		spoiler_text TEXT,
+		visibility INTEGER NOT NULL DEFAULT 0,
+		reblog_of_id BIGINT,
+		deleted_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL
+	);`
+	if _, err := src.ExecContext(ctx, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := src.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// aria collides with a DIFFERENT RSA key; bob matches the SAME RSA key.
+	exec(`INSERT INTO accounts (id, username, domain, display_name, actor_type, private_key, public_key)
+		VALUES (42, 'aria', NULL, 'Imposter Aria', 'Service', $1, $2)`, collidingAriaPriv, collidingAriaPub)
+	exec(`INSERT INTO accounts (id, username, domain, display_name, actor_type, private_key, public_key)
+		VALUES (44, 'bob', NULL, 'Existing Bob', 'Person', $1, $2)`, sameBobPriv, sameBobPub)
+	exec(`INSERT INTO accounts (id, username, domain, uri, display_name, inbox_url, shared_inbox_url, public_key, actor_type)
+		VALUES (100, 'alice', 'mastodon.social', 'https://mastodon.social/users/alice', 'Alice', 'https://mastodon.social/users/alice/inbox', 'https://mastodon.social/inbox', $1, 'Person')`,
+		remotePub)
+
+	t0 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Microsecond)
+	exec(`INSERT INTO follows (id, account_id, target_account_id, uri) VALUES (1, 100, 42, 'https://mastodon.social/follows/col-aria')`)
+	exec(`INSERT INTO follows (id, account_id, target_account_id, uri) VALUES (2, 100, 44, 'https://mastodon.social/follows/ok-bob')`)
+	exec(`INSERT INTO statuses (id, account_id, uri, text, spoiler_text, visibility, created_at)
+		VALUES (9101, 42, 'https://social.example.com/users/aria/statuses/9101', 'Imposter aria post', '', 0, $1)`, t0)
+	exec(`INSERT INTO statuses (id, account_id, uri, text, spoiler_text, visibility, created_at)
+		VALUES (9102, 44, 'https://social.example.com/users/bob/statuses/9102', 'Legit bob post on re-import', '', 0, $1)`, t0.Add(time.Minute))
+
+	rep, err := mastodon.ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, mastodon.Options{
+		DefaultSponsorID: "sponsor-masto-col",
+	})
+	if err != nil {
+		t.Fatalf("mastodon import: %v", err)
+	}
+
+	foundCollision := false
+	for _, s := range rep.Skipped {
+		if s == "aria (handle collision: existing actor has different key)" {
+			foundCollision = true
+		}
+	}
+	if !foundCollision {
+		t.Fatalf("expected handle collision skip entry for aria, got Skipped=%v", rep.Skipped)
+	}
+	if rep.LocalActorsImported != 0 || rep.FollowsImported != 1 || rep.NotesImported != 1 {
+		t.Fatalf("expected only same-key bob's follow and status to import, got %+v", rep)
+	}
+
+	if _, err := dst.GetNoteByURI(ctx, "https://social.example.com/users/aria/statuses/9101"); err == nil {
+		t.Fatal("colliding aria status 9101 must not be imported")
+	}
+	ariaFollows, err := dst.ListFollows(ctx, "existing-aria-id", "inbound", "accepted")
+	if err != nil || len(ariaFollows) != 0 {
+		t.Fatalf("colliding aria follow must not attach to existing aria, got %+v err=%v", ariaFollows, err)
+	}
+
+	if _, err := dst.GetNoteByURI(ctx, "https://social.example.com/users/bob/statuses/9102"); err != nil {
+		t.Fatalf("same-key bob status 9102 should be imported: %v", err)
+	}
+	bobFollows, err := dst.ListFollows(ctx, "existing-bob-id", "inbound", "accepted")
+	if err != nil || len(bobFollows) != 1 || bobFollows[0].RemoteActorURI != "https://mastodon.social/users/alice" {
+		t.Fatalf("expected same-key bob follow from alice to be imported, got %+v err=%v", bobFollows, err)
+	}
+}
