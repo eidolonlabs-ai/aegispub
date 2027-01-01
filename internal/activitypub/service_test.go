@@ -17,6 +17,7 @@ import (
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
+	"github.com/eidolonlabs-ai/aegispub/internal/ratelimit"
 	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 	"github.com/eidolonlabs-ai/aegispub/internal/webhooks"
@@ -3440,5 +3441,459 @@ func TestRound4_L1_SendUnfollowAllowedForInactiveLocalActors(t *testing.T) {
 	// Nonexistent local handle must still return store.ErrNotFound on SendUnfollow.
 	if _, err := svc.SendUnfollow(ctx, followerProv.Actor, "@does_not_exist@local.test"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected SendUnfollow on nonexistent local handle to return ErrNotFound, got: %v", err)
+	}
+}
+
+func TestRound5_H2_InReplyToContextBypassAndOutboundSpliceBlocked(t *testing.T) {
+	ctx := context.Background()
+	st, cfg, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r5-a", DisplayName: "Sponsor R5 A", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r5-b", DisplayName: "Sponsor R5 B", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "alice_r5_h2", Kind: "agent", SponsorID: "sp-r5-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eveProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "eve_r5_h2", Kind: "agent", SponsorID: "sp-r5-b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceURI := cfg.ActorURI(aliceProv.Actor.Handle)
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+
+	bobRemote := &store.RemoteActor{
+		URI:      "https://bob.example/users/bob",
+		Handle:   "@bob@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/bob/inbox",
+	}
+	mallorySameHost := &store.RemoteActor{
+		URI:      "https://bob.example/users/mallory",
+		Handle:   "@mallory@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/mallory/inbox",
+	}
+	trudyCrossHost := &store.RemoteActor{
+		URI:      "https://evil.example/users/trudy",
+		Handle:   "@trudy@evil.example",
+		Domain:   "evil.example",
+		InboxURI: "https://evil.example/users/trudy/inbox",
+	}
+	for _, ra := range []*store.RemoteActor{bobRemote, mallorySameHost, trudyCrossHost} {
+		if err := st.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed Alice's private inbound DM from Bob with an external context URI.
+	extDMURI := "https://bob.example/notes/r5-dm-1"
+	extDMConv := "https://bob.example/contexts/secret-dm-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:                "r5-ext-dm-1",
+		URI:               extDMURI,
+		ActorURI:          bobRemote.URI,
+		RecipientActorID:  aliceProv.Actor.ID,
+		Direction:         "inbound",
+		Visibility:        "direct",
+		ConversationURI:   extDMConv,
+		DirectlyAddressed: true,
+		ContentText:       "@alice_r5_h2@local.test confidential DM",
+		Mentions:          []string{cfg.FullHandle(aliceProv.Actor.Handle)},
+		RawActivityJSON:   fmt.Sprintf(`{"type":"Create","actor":%q,"to":[%q]}`, bobRemote.URI, aliceURI),
+		CreatedAt:         time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Inbound H2 attacks setting inReplyTo = extDMConv (external HTTP context URI!), with and without context,
+	//    across same-host stranger, cross-host stranger, and Bob's own public note.
+	inboundCases := []struct {
+		name        string
+		sender      *store.RemoteActor
+		noteURI     string
+		withContext bool
+		public      bool
+	}{
+		{"same-host stranger DM with context", mallorySameHost, "https://bob.example/notes/mallory-ctx-1", true, false},
+		{"same-host stranger DM without context", mallorySameHost, "https://bob.example/notes/mallory-noctx-1", false, false},
+		{"same-host stranger public without context", mallorySameHost, "https://bob.example/notes/mallory-pub-noctx-1", false, true},
+		{"cross-host stranger DM with context", trudyCrossHost, "https://evil.example/notes/trudy-ctx-1", true, false},
+		{"cross-host stranger DM without context", trudyCrossHost, "https://evil.example/notes/trudy-noctx-1", false, false},
+		{"cross-host stranger public without context", trudyCrossHost, "https://evil.example/notes/trudy-pub-noctx-1", false, true},
+		{"bob public post with inReplyTo=context without context", bobRemote, "https://bob.example/notes/bob-pub-inreplyto-ctx", false, true},
+	}
+	for _, tc := range inboundCases {
+		to := []any{aliceURI}
+		if tc.public {
+			to = []any{PublicCollection, aliceURI}
+		}
+		obj := map[string]any{
+			"id":           tc.noteURI,
+			"type":         "Note",
+			"attributedTo": tc.sender.URI,
+			"inReplyTo":    extDMConv,
+			"to":           to,
+			"content":      "<p>attempting context splice via inReplyTo</p>",
+		}
+		if tc.withContext {
+			obj["context"] = extDMConv
+		}
+		if err := svc.handleInboundCreate(ctx, tc.sender, map[string]any{
+			"id":     tc.noteURI + "#create",
+			"type":   "Create",
+			"actor":  tc.sender.URI,
+			"object": obj,
+		}, aliceProv.Actor.Handle, "{}"); err != nil {
+			t.Fatalf("%s: handleInboundCreate: %v", tc.name, err)
+		}
+		got, err := st.GetNoteByURIForRecipient(ctx, tc.noteURI, aliceProv.Actor.ID)
+		if err != nil {
+			t.Fatalf("%s: GetNoteByURIForRecipient: %v", tc.name, err)
+		}
+		if got.ConversationURI != tc.noteURI {
+			t.Fatalf("%s: expected ConversationURI isolated to %q, got %q", tc.name, tc.noteURI, got.ConversationURI)
+		}
+		if got.InReplyToURI != "" {
+			t.Fatalf("%s: expected InReplyToURI cleared, got %q", tc.name, got.InReplyToURI)
+		}
+	}
+
+	// 2. Outbound PublishNote by local Eve targeting Alice's external DM Note URI AND external DM context URI.
+	for _, targetURI := range []string{extDMURI, extDMConv} {
+		resEve, err := svc.PublishNote(ctx, "req-r5-eve-"+targetURI, admin, eveProv.Actor, PublishNoteInput{
+			Visibility:   "public",
+			InReplyToURI: targetURI,
+			ContentText:  "eve public post attempting to splice into alice external DM",
+		})
+		if err != nil {
+			t.Fatalf("PublishNote eve (inReplyTo=%s): %v", targetURI, err)
+		}
+		if resEve.Note.InReplyToURI != "" || resEve.Note.ConversationURI != resEve.Note.URI {
+			t.Fatalf("PublishNote eve (inReplyTo=%s): expected InReplyToURI cleared and ConversationURI=%q, got inReplyTo=%q conv=%q",
+				targetURI, resEve.Note.URI, resEve.Note.InReplyToURI, resEve.Note.ConversationURI)
+		}
+	}
+
+	// Also verify Alice's own public post referencing her DM's external context URI is cleared and isolated.
+	resAlicePubCtx, err := svc.PublishNote(ctx, "req-r5-alice-pub-ctx", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:   "public",
+		InReplyToURI: extDMConv,
+		ContentText:  "alice accidental public post referencing DM context URI",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote alice public ctx: %v", err)
+	}
+	if resAlicePubCtx.Note.InReplyToURI != "" || resAlicePubCtx.Note.ConversationURI != resAlicePubCtx.Note.URI {
+		t.Fatalf("PublishNote alice public ctx: expected InReplyToURI cleared and ConversationURI=%q, got inReplyTo=%q conv=%q",
+			resAlicePubCtx.Note.URI, resAlicePubCtx.Note.InReplyToURI, resAlicePubCtx.Note.ConversationURI)
+	}
+
+	// Verify Alice's DM read_thread contains ONLY the original DM (zero spliced inbound or outbound posts).
+	thread, err := st.ListThreadNotesForActor(ctx, aliceProv.Actor.ID, extDMURI, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(thread) != 1 || thread[0].URI != extDMURI {
+		t.Fatalf("expected Alice DM thread to contain only [%s], got %d notes: %+v", extDMURI, len(thread), thread)
+	}
+}
+
+func TestRound5_M1_MultiTurnGroupDMAndCrossRecipientContextIsolation(t *testing.T) {
+	ctx := context.Background()
+	st, cfg, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-r5-m1", DisplayName: "Sponsor R5 M1", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "alice_r5_m1", Kind: "agent", SponsorID: "sp-r5-m1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eveProv, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "eve_r5_m1", Kind: "agent", SponsorID: "sp-r5-m1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceURI := cfg.ActorURI(aliceProv.Actor.Handle)
+	eveURI := cfg.ActorURI(eveProv.Actor.Handle)
+
+	bobRemote := &store.RemoteActor{
+		URI:      "https://bob.example/users/bob",
+		Handle:   "@bob@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/bob/inbox",
+	}
+	carolRemote := &store.RemoteActor{
+		URI:      "https://bob.example/users/carol",
+		Handle:   "@carol@bob.example",
+		Domain:   "bob.example",
+		InboxURI: "https://bob.example/users/carol/inbox",
+	}
+	for _, ra := range []*store.RemoteActor{bobRemote, carolRemote} {
+		if err := st.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	convC := "https://bob.example/contexts/group-dm-c"
+	dm1URI := "https://bob.example/notes/m1-dm-1"
+	dm2URI := "https://bob.example/notes/m1-dm-2"
+	dm3URI := "https://bob.example/notes/m1-dm-3"
+
+	// Turn 1: Bob sends 1:1 DM to Alice with context = convC (Carol is NOT in dm-1).
+	act1 := map[string]any{
+		"id":    dm1URI + "#create",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"to":    []any{aliceURI},
+		"object": map[string]any{
+			"id":           dm1URI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"context":      convC,
+			"to":           []any{aliceURI},
+			"content":      "<p>@alice_r5_m1@local.test initial 1:1 turn</p>",
+		},
+	}
+	raw1, _ := json.Marshal(act1)
+	if err := svc.handleInboundCreate(ctx, bobRemote, act1, aliceProv.Actor.Handle, string(raw1)); err != nil {
+		t.Fatalf("dm-1 handleInboundCreate: %v", err)
+	}
+
+	// Turn 2: Bob adds @carol@bob.example to the DM thread (dm-2).
+	act2 := map[string]any{
+		"id":    dm2URI + "#create",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"to":    []any{aliceURI, carolRemote.URI},
+		"object": map[string]any{
+			"id":           dm2URI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"inReplyTo":    dm1URI,
+			"context":      convC,
+			"to":           []any{aliceURI, carolRemote.URI},
+			"tag": []any{
+				map[string]any{"type": "Mention", "href": aliceURI, "name": cfg.FullHandle(aliceProv.Actor.Handle)},
+				map[string]any{"type": "Mention", "href": carolRemote.URI, "name": carolRemote.Handle},
+			},
+			"content": "<p>@alice_r5_m1@local.test looping in @carol@bob.example</p>",
+		},
+	}
+	raw2, _ := json.Marshal(act2)
+	if err := svc.handleInboundCreate(ctx, bobRemote, act2, aliceProv.Actor.Handle, string(raw2)); err != nil {
+		t.Fatalf("dm-2 handleInboundCreate: %v", err)
+	}
+
+	// Turn 3: Carol replies in convC WITHOUT inReplyTo (context = convC, inReplyTo = "").
+	// Must SUCCEED in keeping ConversationURI = convC because Carol was authorized in dm-2!
+	act3 := map[string]any{
+		"id":    dm3URI + "#create",
+		"type":  "Create",
+		"actor": carolRemote.URI,
+		"to":    []any{aliceURI, bobRemote.URI},
+		"object": map[string]any{
+			"id":           dm3URI,
+			"type":         "Note",
+			"attributedTo": carolRemote.URI,
+			"context":      convC,
+			"to":           []any{aliceURI, bobRemote.URI},
+			"content":      "<p>@alice_r5_m1@local.test hi from Carol on turn 3</p>",
+		},
+	}
+	raw3, _ := json.Marshal(act3)
+	if err := svc.handleInboundCreate(ctx, carolRemote, act3, aliceProv.Actor.Handle, string(raw3)); err != nil {
+		t.Fatalf("dm-3 handleInboundCreate: %v", err)
+	}
+	gotDM3, err := st.GetNoteByURIForRecipient(ctx, dm3URI, aliceProv.Actor.ID)
+	if err != nil {
+		t.Fatalf("GetNoteByURIForRecipient dm-3: %v", err)
+	}
+	if gotDM3.ConversationURI != convC {
+		t.Fatalf("expected Carol's turn-3 DM to keep ConversationURI=%q, got %q", convC, gotDM3.ConversationURI)
+	}
+
+	aliceThread, err := st.ListThreadNotesForActor(ctx, aliceProv.Actor.ID, dm1URI, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliceThread) != 3 {
+		t.Fatalf("expected Alice group DM thread to contain all 3 turns, got %d", len(aliceThread))
+	}
+
+	// Multi-recipient single inbound Create delivering to [Alice, Eve] on a brand-new context must assign
+	// sharedConv consistently to BOTH recipients (excludeNoteURI prevents recipient #1's copy from blocking #2).
+	sharedConv := "https://bob.example/contexts/fresh-multi-recip"
+	multiURI := "https://bob.example/notes/m1-multi-1"
+	actMulti := map[string]any{
+		"id":    multiURI + "#create",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"to":    []any{aliceURI, eveURI},
+		"object": map[string]any{
+			"id":           multiURI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"context":      sharedConv,
+			"to":           []any{aliceURI, eveURI},
+			"content":      "<p>hello both</p>",
+		},
+	}
+	rawMulti, _ := json.Marshal(actMulti)
+	if err := svc.handleInboundCreate(ctx, bobRemote, actMulti, "", string(rawMulti)); err != nil {
+		t.Fatalf("multi-recipient handleInboundCreate: %v", err)
+	}
+	for _, recip := range []*store.Actor{aliceProv.Actor, eveProv.Actor} {
+		copyNote, err := st.GetNoteByURIForRecipient(ctx, multiURI, recip.ID)
+		if err != nil {
+			t.Fatalf("multi-recipient copy for %s: %v", recip.Handle, err)
+		}
+		if copyNote.ConversationURI != sharedConv {
+			t.Fatalf("expected %s copy to adopt sharedConv %q, got %q", recip.Handle, sharedConv, copyNote.ConversationURI)
+		}
+	}
+
+	// Cross-recipient 1:1 DM collision: Bob reuses context = convC (from his private thread with Alice)
+	// on a new 1:1 DM to Eve. Eve's note MUST NOT adopt convC!
+	eveDMURI := "https://bob.example/notes/m1-eve-collision"
+	actEve := map[string]any{
+		"id":    eveDMURI + "#create",
+		"type":  "Create",
+		"actor": bobRemote.URI,
+		"to":    []any{eveURI},
+		"object": map[string]any{
+			"id":           eveDMURI,
+			"type":         "Note",
+			"attributedTo": bobRemote.URI,
+			"context":      convC,
+			"to":           []any{eveURI},
+			"content":      "<p>@eve_r5_m1@local.test separate 1:1 DM reusing Alice context</p>",
+		},
+	}
+	rawEve, _ := json.Marshal(actEve)
+	if err := svc.handleInboundCreate(ctx, bobRemote, actEve, eveProv.Actor.Handle, string(rawEve)); err != nil {
+		t.Fatalf("eve collision DM handleInboundCreate: %v", err)
+	}
+	gotEveDM, err := st.GetNoteByURIForRecipient(ctx, eveDMURI, eveProv.Actor.ID)
+	if err != nil {
+		t.Fatalf("GetNoteByURIForRecipient eve DM: %v", err)
+	}
+	if gotEveDM.ConversationURI != eveDMURI {
+		t.Fatalf("expected Eve's 1:1 DM not to adopt Alice's private context %q; want %q, got %q",
+			convC, eveDMURI, gotEveDM.ConversationURI)
+	}
+	eveThread, err := st.ListThreadNotesForActor(ctx, eveProv.Actor.ID, eveDMURI, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eveThread) != 1 || eveThread[0].URI != eveDMURI {
+		t.Fatalf("expected Eve's DM thread to remain readable with [eveDMURI], got %d notes", len(eveThread))
+	}
+}
+
+func TestRound5_M2_HandleInboxKeyHostCanonicalizationAndPortOnlyRejection(t *testing.T) {
+	ctx := context.Background()
+	st, _, _, svc := newTestService(t, "local.test", "local.test")
+
+	var fetches int
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			fetches++
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       http.NoBody,
+				Request:    r,
+			}, nil
+		}),
+	}
+	svc.Client = mockClient
+	svc.noRedirectClient = mockClient
+
+	postInboxWithKeyID := func(keyID string) int {
+		req := httptest.NewRequest(http.MethodPost, "https://local.test/inbox", strings.NewReader(`{"id":"https://attacker.example/act/1","type":"Create"}`))
+		req.Header.Set("Signature", fmt.Sprintf(`keyId=%q,algorithm="rsa-sha256",headers="(request-target) host date",signature="AAAA"`, keyID))
+		rec := httptest.NewRecorder()
+		svc.HandleInbox(rec, req, "")
+		return rec.Code
+	}
+
+	// 1. Port-only, dot-only, and invalid punycode keyIds must be rejected upfront with 401 and 0 fetches.
+	for _, badKeyID := range []string{
+		"https://:443/actor#k",
+		"http://:80/actor#k",
+		"https://:/actor#k",
+		"https://./actor#k",
+		"https://.:443/actor#k",
+		"https://xn--/actor#k",
+	} {
+		if code := postInboxWithKeyID(badKeyID); code != http.StatusUnauthorized {
+			t.Fatalf("badKeyID=%q: expected 401 Unauthorized, got %d", badKeyID, code)
+		}
+	}
+	if fetches != 0 {
+		t.Fatalf("expected 0 HTTP fetches for invalid keyIds, got %d", fetches)
+	}
+	if got := svc.failedKeysCount.Load(); got != 0 {
+		t.Fatalf("expected failedKeysCount=0 after invalid keyIds, got %d", got)
+	}
+
+	// 2. Mixed-case, trailing-dot, and default-port variants collapse onto the same inboxLimiter bucket AND failedKeys entry.
+	svc.inboxLimiter = ratelimit.NewPerMinute(1, 3)
+	variants := []string{
+		"https://aTtAcKeR.eXaMpLe./u#k",
+		"https://ATTACKER.EXAMPLE:443/u#k",
+		"https://Attacker.Example/u#k",
+	}
+	for i, v := range variants {
+		if code := postInboxWithKeyID(v); code != http.StatusUnauthorized {
+			t.Fatalf("variant[%d]=%q: expected 401 Unauthorized, got %d", i, v, code)
+		}
+	}
+	if fetches != 1 {
+		t.Fatalf("expected exactly 1 HTTP key fetch across all mixed-case/trailing-dot/default-port variants (0 extra fetches), got %d", fetches)
+	}
+	if _, ok := svc.loadFailedKey("https://attacker.example/u#k"); !ok {
+		t.Fatal("expected canonical key https://attacker.example/u#k cached in failedKeys")
+	}
+	// 4th request on canonical host hits the exhausted 3-burst inboxLimiter bucket -> 429 Too Many Requests.
+	if code := postInboxWithKeyID("https://attacker.example/other#k"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 4th request across host variants to be rate-limited (429), got %d", code)
+	}
+	if fetches != 1 {
+		t.Fatalf("expected rate-limited request to make 0 extra HTTP fetches, got %d", fetches)
+	}
+
+	// 3. Percent-encoded UTF-8 IDN keyId must canonicalize to punycode and match domain block policy (403 domain_blocked).
+	if err := st.UpsertDomainPolicy(ctx, &store.DomainPolicy{
+		Domain: "xn--bcher-kva.example",
+		Action: "block",
+		Reason: "IDN block test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fetchesBeforeIDN := fetches
+	for _, idnKeyID := range []string{
+		"https://b%C3%BCcher.example/actor#k",
+		"https://B%C3%9CCHER.EXAMPLE.:443/actor#k",
+		"https://sub.b%c3%bccher.example./actor#k",
+	} {
+		if code := postInboxWithKeyID(idnKeyID); code != http.StatusForbidden {
+			t.Fatalf("idnKeyID=%q: expected 403 Forbidden (domain_blocked), got %d", idnKeyID, code)
+		}
+	}
+	if fetches != fetchesBeforeIDN {
+		t.Fatalf("expected 0 HTTP fetches for domain-blocked percent-encoded IDN keyIds, got %d new fetches", fetches-fetchesBeforeIDN)
 	}
 }

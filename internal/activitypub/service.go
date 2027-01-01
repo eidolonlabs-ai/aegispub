@@ -15,6 +15,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -248,7 +249,67 @@ func (s *Service) wakeDelivery() {
 	}
 }
 
+func canonicalizeKeyIDHost(keyURL *url.URL) (string, bool) {
+	if keyURL == nil || (keyURL.Scheme != "http" && keyURL.Scheme != "https") || keyURL.Host == "" || strings.Contains(keyURL.Host, "%") {
+		return "", false
+	}
+	rawHost := strings.TrimRight(keyURL.Hostname(), ".")
+	if rawHost == "" {
+		return "", false
+	}
+	if ip, err := netip.ParseAddr(rawHost); err == nil {
+		if ip.Zone() != "" {
+			return "", false
+		}
+		return strings.ToLower(ip.String()), true
+	}
+	asciiHost, err := idna.Lookup.ToASCII(rawHost)
+	asciiHost = strings.TrimRight(strings.ToLower(asciiHost), ".")
+	if err != nil || asciiHost == "" {
+		return "", false
+	}
+	return asciiHost, true
+}
+
+func canonicalKeyID(keyURL *url.URL, canonicalHost string) string {
+	if keyURL == nil {
+		return ""
+	}
+	u := *keyURL
+	u.Scheme = strings.ToLower(u.Scheme)
+	if port := keyURL.Port(); port != "" {
+		u.Host = normalizeHostPort(u.Scheme, net.JoinHostPort(canonicalHost, port))
+	} else if strings.Contains(canonicalHost, ":") {
+		u.Host = "[" + canonicalHost + "]"
+	} else {
+		u.Host = canonicalHost
+	}
+	return u.String()
+}
+
+func normalizeFailedKeyID(keyID string) string {
+	u, err := url.Parse(keyID)
+	if err != nil {
+		return keyID
+	}
+	host, ok := canonicalizeKeyIDHost(u)
+	if !ok {
+		return keyID
+	}
+	return canonicalKeyID(u, host)
+}
+
+func (s *Service) loadFailedKey(keyID string) (failedKeyEntry, bool) {
+	v, ok := s.failedKeys.Load(normalizeFailedKeyID(keyID))
+	if !ok {
+		return failedKeyEntry{}, false
+	}
+	entry, ok := v.(failedKeyEntry)
+	return entry, ok
+}
+
 func (s *Service) storeFailedKey(keyID string, entry failedKeyEntry) {
+	keyID = normalizeFailedKeyID(keyID)
 	if _, loaded := s.failedKeys.Load(keyID); loaded {
 		s.failedKeys.Store(keyID, entry)
 		return
@@ -839,6 +900,31 @@ func remoteInRawActivityAddressing(remoteURI, rawJSON string) bool {
 	return false
 }
 
+// remoteAllowedInCandidateConversation inspects candConv for local viewer recipID (excluding
+// currentNoteURI so an in-flight multi-recipient Create assigns rawConv consistently across all
+// recipients of that delivery) and reports whether remote may thread inboundVis into candConv.
+func (s *Service) remoteAllowedInCandidateConversation(ctx context.Context, remote *store.RemoteActor, recipID, candConv, currentNoteURI, inboundVis string) bool {
+	insp, err := s.Store.InspectPrivateConversation(ctx, candConv, recipID, currentNoteURI)
+	if err != nil {
+		return false
+	}
+	if !insp.IsPrivatelyRooted {
+		return true
+	}
+	if insp.UnauthorizedToActor {
+		return false
+	}
+	if insp.HasDirectNote && inboundVis != "direct" {
+		return false
+	}
+	for _, p := range insp.ActorPrivateNotes {
+		if s.remoteAuthorizedForParent(ctx, remote, p, inboundVis) {
+			return true
+		}
+	}
+	return false
+}
+
 // botChainLength returns the length of the consecutive automated-author chain ending at parentURI
 // (0 if the parent is unknown, invisible to actorID, or human-authored). Stored notes carry their own chain length.
 func (s *Service) botChainLength(ctx context.Context, actorID, parentURI string) int {
@@ -898,13 +984,21 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	// Resolve parent note & conversation URI for thread continuity and conversation-scoped governance.
 	var parentNote *store.Note
 	var conversationURI string
+	in.InReplyToURI = strings.TrimSpace(in.InReplyToURI)
 	if in.InReplyToURI != "" {
 		parentNote = s.visibleParentNoteForActor(ctx, actor.ID, in.InReplyToURI)
 		if parentNote != nil && parentNote.Visibility == "direct" && vis != "direct" {
 			parentNote = nil
 			in.InReplyToURI = ""
-		} else if parentNote == nil && !s.isExternalHTTPURI(in.InReplyToURI) {
-			in.InReplyToURI = ""
+		} else if parentNote == nil {
+			if !s.isExternalHTTPURI(in.InReplyToURI) {
+				in.InReplyToURI = ""
+			} else if existing, err := s.Store.GetNoteByURI(ctx, in.InReplyToURI); (err != nil && !errors.Is(err, store.ErrNotFound)) || existing != nil {
+				in.InReplyToURI = ""
+			} else if insp, err := s.Store.InspectPrivateConversation(ctx, in.InReplyToURI, actor.ID, ""); err != nil ||
+				(insp.IsPrivatelyRooted && (insp.UnauthorizedToActor || len(insp.ActorPrivateNotes) == 0 || (insp.HasDirectNote && vis != "direct"))) {
+				in.InReplyToURI = ""
+			}
 		}
 		if parentNote != nil && parentNote.ConversationURI != "" {
 			conversationURI = parentNote.ConversationURI
@@ -1832,19 +1926,17 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		return
 	}
 
-	// Validate HTTP Signature keyId upfront before touching domain policy, rate limiter,
-	// failed-key cache, or outbound key resolution.
+	// Validate and canonicalize HTTP Signature keyId host upfront before touching domain policy,
+	// rate limiter, failed-key cache, or outbound key resolution.
 	keyURL, err := url.Parse(parsedSig.KeyID)
-	if err != nil || (keyURL.Scheme != "http" && keyURL.Scheme != "https") || keyURL.Host == "" || strings.Contains(keyURL.Host, "%") {
+	keyHost, okHost := canonicalizeKeyIDHost(keyURL)
+	if err != nil || !okHost {
 		s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "invalid_key_id", "invalid HTTP Signature keyId", "key_id", parsedSig.KeyID)
 		return
 	}
-	keyHost := keyURL.Hostname()
-	if keyHost != "" {
-		if dp, err := s.Store.GetDomainPolicy(ctx, keyHost); err == nil && dp.Action == "block" {
-			s.rejectInbox(ctx, w, r, http.StatusForbidden, "domain_blocked", "domain defederated", "remote_host", keyHost, "key_id", parsedSig.KeyID)
-			return
-		}
+	if dp, err := s.Store.GetDomainPolicy(ctx, keyHost); err == nil && dp.Action == "block" {
+		s.rejectInbox(ctx, w, r, http.StatusForbidden, "domain_blocked", "domain defederated", "remote_host", keyHost, "key_id", parsedSig.KeyID)
+		return
 	}
 	if !s.inboxLimiter.Allow(keyHost) {
 		w.Header().Set("Retry-After", "60")
@@ -1880,8 +1972,8 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		}
 	}
 
-	if v, ok := s.failedKeys.Load(parsedSig.KeyID); ok {
-		entry := v.(failedKeyEntry)
+	canonKeyID := canonicalKeyID(keyURL, keyHost)
+	if entry, ok := s.loadFailedKey(canonKeyID); ok {
 		if time.Now().Before(entry.until) {
 			if entry.tombstoned && actType == "Delete" {
 				w.WriteHeader(http.StatusAccepted)
@@ -1901,7 +1993,7 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		if tombstoned {
 			ttl = 24 * time.Hour
 		}
-		s.storeFailedKey(parsedSig.KeyID, failedKeyEntry{until: time.Now().Add(ttl), tombstoned: tombstoned})
+		s.storeFailedKey(canonKeyID, failedKeyEntry{until: time.Now().Add(ttl), tombstoned: tombstoned})
 		if tombstoned && actType == "Delete" {
 			w.WriteHeader(http.StatusAccepted)
 			return
@@ -2331,7 +2423,11 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		}
 		storedInReplyTo := inReplyTo
 		if inReplyTo != "" && recipParent == nil {
-			if !s.isExternalHTTPURI(inReplyTo) || anyStoredDirect {
+			if !s.isExternalHTTPURI(inReplyTo) || anyStoredDirect ||
+				(storedParentForReply != nil && storedParentForReply.Visibility != "public" && storedParentForReply.Visibility != "unlisted") {
+				storedInReplyTo = ""
+			}
+			if storedInReplyTo != "" && !s.remoteAllowedInCandidateConversation(ctx, remote, recip.ID, storedInReplyTo, noteURI, vis) {
 				storedInReplyTo = ""
 			}
 		}
@@ -2340,16 +2436,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		case recipParent != nil && recipParent.ConversationURI != "":
 			recipConvURI = recipParent.ConversationURI
 		case !unauthorizedParent && !anyStoredDirect && rawConv != "" && conversationMatchesAuthority(rawConv, remote):
-			adoptRawConv := true
-			privConvNote, err := s.Store.FindPrivateConversationNote(ctx, rawConv)
-			if err == nil && privConvNote != nil {
-				if !s.remoteAuthorizedForParent(ctx, remote, privConvNote, vis) {
-					adoptRawConv = false
-				}
-			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-				adoptRawConv = false
-			}
-			if adoptRawConv {
+			if s.remoteAllowedInCandidateConversation(ctx, remote, recip.ID, rawConv, noteURI, vis) {
 				recipConvURI = rawConv
 			} else if s.isExternalHTTPURI(storedInReplyTo) {
 				recipConvURI = storedInReplyTo
