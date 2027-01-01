@@ -15,7 +15,7 @@ import (
 )
 
 // Version is the semantic release version of AegisPub (overridable via -ldflags -X).
-var Version = "0.2.2"
+var Version = "0.2.3"
 
 // OIDCIssuerConfig configures a trusted OIDC issuer (Keycloak, Firebase, Authentik, Auth0, etc.).
 type OIDCIssuerConfig struct {
@@ -99,6 +99,11 @@ func (c *Config) BaseURL() string {
 // ActorURI returns the canonical ActivityPub actor URI for a local handle.
 func (c *Config) ActorURI(handle string) string {
 	return fmt.Sprintf("%s/users/%s", c.BaseURL(), strings.ToLower(strings.TrimSpace(handle)))
+}
+
+// ProfileURL returns the canonical human-facing profile URL for a local handle.
+func (c *Config) ProfileURL(handle string) string {
+	return fmt.Sprintf("%s/@%s", c.BaseURL(), strings.ToLower(strings.TrimSpace(handle)))
 }
 
 // PublicKeyURI returns the canonical ActivityPub public key ID for a local handle.

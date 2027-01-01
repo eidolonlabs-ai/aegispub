@@ -373,7 +373,7 @@ func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) ma
 		"preferredUsername":         actor.Handle,
 		"name":                      actor.DisplayName,
 		"summary":                   FormatPlainTextAsHTML(actor.Bio),
-		"url":                       fmt.Sprintf("%s/@%s", s.Cfg.BaseURL(), actor.Handle),
+		"url":                       s.Cfg.ProfileURL(actor.Handle),
 		"inbox":                     actorURI + "/inbox",
 		"outbox":                    actorURI + "/outbox",
 		"followers":                 actorURI + "/followers",
@@ -614,14 +614,16 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		}
 		canon := strings.ToLower("@" + uHandle + "@" + domain)
 		if strings.EqualFold(domain, s.Cfg.AccountDomain) || strings.EqualFold(domain, s.Cfg.HostDomain) {
-			mentionHrefs[canon] = s.Cfg.ActorURI(uHandle)
+			mentionHrefs[canon] = s.Cfg.ProfileURL(uHandle)
 			if recip, err := s.Store.GetActorByHandle(ctx, uHandle); err == nil && recip.ID != actor.ID && recip.Status == "active" {
 				localRecipients = append(localRecipients, recip)
 			}
 			continue
 		}
 		if ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain); err == nil && ra != nil {
-			if ra.URI != "" {
+			if ra.ProfileURL != "" {
+				mentionHrefs[canon] = ra.ProfileURL
+			} else if ra.URI != "" {
 				mentionHrefs[canon] = ra.URI
 			}
 			if dp, dErr := s.Store.GetDomainPolicy(ctx, ra.Domain); dErr == nil && dp.Action == "block" {
@@ -2288,9 +2290,11 @@ func (s *Service) parseAndStoreRemoteActor(ctx context.Context, actorURI string,
 	}
 	types := objectTypes(doc["type"])
 	isBot := slices.Contains(types, "Service") || slices.Contains(types, "Application")
+	profileURL := extractActorProfileURL(doc["url"])
 
 	ra := &store.RemoteActor{
 		URI:            id,
+		ProfileURL:     profileURL,
 		Handle:         handle,
 		Domain:         domain,
 		DisplayName:    name,
@@ -2303,6 +2307,55 @@ func (s *Service) parseAndStoreRemoteActor(ctx context.Context, actorURI string,
 	}
 	_ = s.Store.UpsertRemoteActor(ctx, ra)
 	return ra, nil
+}
+
+// extractActorProfileURL extracts an HTTP(S) profile URL from an ActivityPub Actor's `url`
+// property, which may be a plain string, a Link object, or a list of strings/Link objects.
+func extractActorProfileURL(raw any) string {
+	validHTTP := func(candidate string) string {
+		s := strings.TrimSpace(candidate)
+		if s == "" {
+			return ""
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return ""
+		}
+		return s
+	}
+	switch v := raw.(type) {
+	case string:
+		return validHTTP(v)
+	case map[string]any:
+		href, _ := v["href"].(string)
+		return validHTTP(href)
+	case []any:
+		fallback := ""
+		for _, item := range v {
+			switch it := item.(type) {
+			case string:
+				if u := validHTTP(it); u != "" && fallback == "" {
+					fallback = u
+				}
+			case map[string]any:
+				href, _ := it["href"].(string)
+				u := validHTTP(href)
+				if u == "" {
+					continue
+				}
+				mediaType, _ := it["mediaType"].(string)
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "text/html") {
+					return u
+				}
+				if fallback == "" {
+					fallback = u
+				}
+			}
+		}
+		return fallback
+	default:
+		return ""
+	}
 }
 
 func (s *Service) resolveLocalActorFromURIOrHandle(ctx context.Context, uri, fallbackHandle string) *store.Actor {

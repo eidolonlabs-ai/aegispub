@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/eidolonlabs-ai/aegispub/internal/auth"
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/governance"
@@ -206,15 +207,15 @@ func TestStripHTMLInboundMentionsAndRepairBackfill(t *testing.T) {
 
 func TestFormatNoteHTMLLinkifiesMentions(t *testing.T) {
 	hrefs := map[string]string{
-		"@samantha@social.eidolonlabs.ai": "https://social.eidolonlabs.ai/users/samantha",
-		"@elena@social.eidolonlabs.ai":    "https://social.eidolonlabs.ai/users/elena",
+		"@samantha@social.eidolonlabs.ai": "https://social.eidolonlabs.ai/@samantha",
+		"@elena@social.eidolonlabs.ai":    "https://social.eidolonlabs.ai/@elena",
 	}
 
 	got := FormatNoteHTML(
 		"@samantha@social.eidolonlabs.ai Thanks & hi to @elena@social.eidolonlabs.ai and @unknown@nowhere.test!\nSee https://example.com/@samantha@social.eidolonlabs.ai <ok>",
 		hrefs,
 	)
-	want := `<p><span class="h-card" translate="no"><a href="https://social.eidolonlabs.ai/users/samantha" class="u-url mention">@<span>samantha</span></a></span> Thanks &amp; hi to <span class="h-card" translate="no"><a href="https://social.eidolonlabs.ai/users/elena" class="u-url mention">@<span>elena</span></a></span> and @unknown@nowhere.test!<br/>See https://example.com/@samantha@social.eidolonlabs.ai &lt;ok&gt;</p>`
+	want := `<p><span class="h-card" translate="no"><a href="https://social.eidolonlabs.ai/@samantha" class="u-url mention">@<span>samantha</span></a></span> Thanks &amp; hi to <span class="h-card" translate="no"><a href="https://social.eidolonlabs.ai/@elena" class="u-url mention">@<span>elena</span></a></span> and @unknown@nowhere.test!<br/>See https://example.com/@samantha@social.eidolonlabs.ai &lt;ok&gt;</p>`
 	if got != want {
 		t.Fatalf("FormatNoteHTML mismatch:\n got: %s\nwant: %s", got, want)
 	}
@@ -466,5 +467,129 @@ func TestResolveRemoteHandleSplitDomainHostMetaFallback(t *testing.T) {
 	}
 	if refreshed.Handle != wantHandle {
 		t.Fatalf("expected split-domain handle %q preserved after refresh, got %q", wantHandle, refreshed.Handle)
+	}
+}
+
+func TestMentionLinksUseProfileURLWhileTagsUseActorID(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	_, pubPEM, _ := crypto.GenerateRSAKeypair()
+	var remoteSrv *httptest.Server
+	remoteSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/webfinger":
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": r.URL.Query().Get("resource"),
+				"links": []map[string]any{
+					{"rel": "self", "type": "application/activity+json", "href": remoteSrv.URL + "/users/ziggy"},
+				},
+			})
+		case "/users/ziggy":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                remoteSrv.URL + "/users/ziggy",
+				"url":               remoteSrv.URL + "/@ziggy",
+				"type":              "Person",
+				"preferredUsername": "ziggy",
+				"name":              "Ziggy",
+				"inbox":             remoteSrv.URL + "/users/ziggy/inbox",
+				"publicKey": map[string]any{
+					"id":           remoteSrv.URL + "/users/ziggy#main-key",
+					"owner":        remoteSrv.URL + "/users/ziggy",
+					"publicKeyPem": pubPEM,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	remoteHost := strings.TrimPrefix(remoteSrv.URL, "http://")
+
+	// Seed sponsor + two local actors (alice posts, sophia is mentioned).
+	sp := &store.Sponsor{ID: "sp-mention", DisplayName: "Sponsor", Status: "active"}
+	if err := st.CreateSponsor(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	createLocal := func(id, handle string) *store.Actor {
+		priv, pub, _ := crypto.GenerateRSAKeypair()
+		enc, err := sealer.Seal([]byte(priv), "actor-key:"+id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &store.Actor{
+			ID: id, SponsorID: sp.ID, Handle: handle, DisplayName: handle, Kind: "human",
+			Status: "active", RSAPrivateKeyEnc: enc, RSAPublicKeyPEM: pub, PublicKeyURI: cfg.PublicKeyURI(handle),
+		}
+		if err := st.CreateActor(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	alice := createLocal("act-alice", "alice")
+	_ = createLocal("act-sophia", "sophia")
+
+	res, err := svc.PublishNote(ctx, "req-mention-1", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, alice, PublishNoteInput{
+		ContentText: "@sophia@local.test and @ziggy@" + remoteHost + " hello!",
+		Visibility:  "public",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote: %v", err)
+	}
+	if res.Note == nil {
+		t.Fatalf("expected published note, got %+v", res)
+	}
+
+	// HTML links must point to human-facing profile URLs (/@handle) so Mastodon matches status.mentions[].url.
+	wantLocalHref := `href="http://local.test/@sophia" class="u-url mention"`
+	wantRemoteHref := `href="` + remoteSrv.URL + `/@ziggy" class="u-url mention"`
+	if !strings.Contains(res.Note.ContentHTML, wantLocalHref) {
+		t.Fatalf("expected local mention HTML to contain %s, got: %s", wantLocalHref, res.Note.ContentHTML)
+	}
+	if !strings.Contains(res.Note.ContentHTML, wantRemoteHref) {
+		t.Fatalf("expected remote mention HTML to contain %s, got: %s", wantRemoteHref, res.Note.ContentHTML)
+	}
+
+	// ActivityPub Mention tags must keep the canonical ActivityPub actor IDs (/users/handle).
+	noteObj := svc.BuildNoteObject(ctx, alice, res.Note)
+	tags, _ := noteObj["tag"].([]map[string]any)
+	tagByName := map[string]string{}
+	for _, tg := range tags {
+		if tg["type"] == "Mention" {
+			name, _ := tg["name"].(string)
+			href, _ := tg["href"].(string)
+			tagByName[name] = href
+		}
+	}
+	if got := tagByName["@sophia@local.test"]; got != "http://local.test/users/sophia" {
+		t.Fatalf("expected local Mention tag href to be actor ID, got %q", got)
+	}
+	if got := tagByName["@ziggy@"+remoteHost]; got != remoteSrv.URL+"/users/ziggy" {
+		t.Fatalf("expected remote Mention tag href to be actor ID, got %q", got)
+	}
+
+	// extractActorProfileURL handles Link objects, arrays with text/html preference, and rejects non-HTTP schemes.
+	if got := extractActorProfileURL(map[string]any{"type": "Link", "href": "https://example.org/@bob"}); got != "https://example.org/@bob" {
+		t.Fatalf("Link object: got %q", got)
+	}
+	if got := extractActorProfileURL([]any{
+		map[string]any{"type": "Link", "mediaType": "application/activity+json", "href": "https://example.org/users/bob"},
+		map[string]any{"type": "Link", "mediaType": "text/html", "href": "https://example.org/@bob"},
+	}); got != "https://example.org/@bob" {
+		t.Fatalf("Link array html preference: got %q", got)
+	}
+	if got := extractActorProfileURL("javascript:alert(1)"); got != "" {
+		t.Fatalf("expected non-HTTP URL rejected, got %q", got)
 	}
 }

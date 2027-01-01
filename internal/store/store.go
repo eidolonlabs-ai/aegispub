@@ -1047,9 +1047,10 @@ func (s *Store) UpsertRemoteActor(ctx context.Context, ra *RemoteActor) error {
 	if ra.FetchedAt.IsZero() {
 		ra.FetchedAt = time.Now().UTC()
 	}
-	q := s.rebind(`INSERT INTO remote_actors (uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	q := s.rebind(`INSERT INTO remote_actors (uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(uri) DO UPDATE SET
+			profile_url = CASE WHEN excluded.profile_url != '' THEN excluded.profile_url ELSE remote_actors.profile_url END,
 			handle = excluded.handle,
 			domain = excluded.domain,
 			display_name = excluded.display_name,
@@ -1060,7 +1061,7 @@ func (s *Store) UpsertRemoteActor(ctx context.Context, ra *RemoteActor) error {
 			is_bot = excluded.is_bot,
 			fetched_at = excluded.fetched_at`)
 	_, err := s.q(ctx).ExecContext(ctx, q,
-		ra.URI, ra.Handle, ra.Domain, ra.DisplayName, ra.InboxURI, ra.SharedInboxURI,
+		ra.URI, ra.ProfileURL, ra.Handle, ra.Domain, ra.DisplayName, ra.InboxURI, ra.SharedInboxURI,
 		ra.PublicKeyID, ra.PublicKeyPEM, boolToInt(ra.IsBot), ra.FetchedAt,
 	)
 	return err
@@ -1070,9 +1071,9 @@ func (s *Store) GetRemoteActorByURI(ctx context.Context, uri string) (*RemoteAct
 	var ra RemoteActor
 	var isBotInt int
 	err := s.q(ctx).QueryRowContext(ctx, s.rebind(
-		`SELECT uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		`SELECT uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
 		 FROM remote_actors WHERE uri = ?`), uri).Scan(
-		&ra.URI, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+		&ra.URI, &ra.ProfileURL, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
 		&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1089,9 +1090,9 @@ func (s *Store) GetRemoteActorByHandle(ctx context.Context, handle string) (*Rem
 	var ra RemoteActor
 	var isBotInt int
 	err := s.q(ctx).QueryRowContext(ctx, s.rebind(
-		`SELECT uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		`SELECT uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
 		 FROM remote_actors WHERE handle = ? ORDER BY fetched_at DESC LIMIT 1`), strings.ToLower(strings.TrimSpace(handle))).Scan(
-		&ra.URI, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+		&ra.URI, &ra.ProfileURL, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
 		&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1141,9 +1142,9 @@ func (s *Store) GetRemoteActorByKeyID(ctx context.Context, keyID string) (*Remot
 	var ra RemoteActor
 	var isBotInt int
 	err := s.q(ctx).QueryRowContext(ctx, s.rebind(
-		`SELECT uri, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
+		`SELECT uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
 		 FROM remote_actors WHERE public_key_id = ?`), keyID).Scan(
-		&ra.URI, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
+		&ra.URI, &ra.ProfileURL, &ra.Handle, &ra.Domain, &ra.DisplayName, &ra.InboxURI, &ra.SharedInboxURI,
 		&ra.PublicKeyID, &ra.PublicKeyPEM, &isBotInt, &ra.FetchedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -133,6 +133,7 @@ type ActorToken struct {
 // RemoteActor caches a federated actor's inbox and public key.
 type RemoteActor struct {
 	URI            string    `json:"uri"`
+	ProfileURL     string    `json:"profile_url,omitempty"`
 	Handle         string    `json:"handle"`
 	Domain         string    `json:"domain"`
 	DisplayName    string    `json:"display_name"`
