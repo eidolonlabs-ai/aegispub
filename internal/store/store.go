@@ -1692,9 +1692,10 @@ func sqlNoteURINotEqual(alias, excludeExpr string) string {
 
 // privateConvPredicatePublic returns a SQL boolean expression that is true when conversation
 // convExpr is privately rooted (so public viewers must not expand or expose it):
-//   (a) a non-public note sits at the root of convExpr, OR
-//   (b) no stored public/unlisted root exists for convExpr AND a non-public note in convExpr
-//       is not part of a side-tree branching off a stored public/unlisted note.
+//
+//	(a) a non-public note sits at the root of convExpr, OR
+//	(b) no stored public/unlisted root exists for convExpr AND a non-public note in convExpr
+//	    is not part of a side-tree branching off a stored public/unlisted note.
 func privateConvPredicatePublic(convExpr string) string {
 	return privateConvPredicatePublicExcluding(convExpr, "")
 }

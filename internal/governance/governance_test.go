@@ -142,7 +142,7 @@ func TestEvaluateOutboundNoteMultiRecipientAndGroupDMCoParticipants(t *testing.T
 	if err := st.CreateNote(ctx, &store.Note{
 		ID: "copy-a", URI: groupURI, ActorURI: aliceURI, RecipientActorID: agentA.ID,
 		Direction: "inbound", Visibility: "direct", ConversationURI: groupURI, DirectlyAddressed: true,
-		Mentions: []string{"@agent_a@example.test", "@agent_b@example.test", "@bob@remote.test"},
+		Mentions:    []string{"@agent_a@example.test", "@agent_b@example.test", "@bob@remote.test"},
 		ContentText: "hello group", CreatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
@@ -150,7 +150,7 @@ func TestEvaluateOutboundNoteMultiRecipientAndGroupDMCoParticipants(t *testing.T
 	if err := st.CreateNote(ctx, &store.Note{
 		ID: "copy-b", URI: groupURI, ActorURI: aliceURI, RecipientActorID: agentB.ID,
 		Direction: "inbound", Visibility: "direct", ConversationURI: groupURI, DirectlyAddressed: true,
-		Mentions: []string{"@agent_a@example.test", "@agent_b@example.test", "@bob@remote.test"},
+		Mentions:    []string{"@agent_a@example.test", "@agent_b@example.test", "@bob@remote.test"},
 		ContentText: "hello group", CreatedAt: now.Add(time.Millisecond),
 	}); err != nil {
 		t.Fatal(err)
@@ -383,7 +383,7 @@ func TestEvaluateOutboundNoteCoMentionRestrictionsAndSilentTimestamp(t *testing.
 		ID: "gf-out-1", URI: "https://example.test/notes/gf-out-1", ActorURI: cfg.ActorURI(agent.Handle),
 		LocalActorID: agent.ID, Direction: "outbound", Visibility: "direct",
 		InReplyToURI: groupConv, ConversationURI: groupConv,
-		Mentions: []string{"@alice@remote.test", "@bob@remote.test"},
+		Mentions:    []string{"@alice@remote.test", "@bob@remote.test"},
 		ContentText: "reply 1", CreatedAt: t0.Add(3 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
@@ -394,7 +394,7 @@ func TestEvaluateOutboundNoteCoMentionRestrictionsAndSilentTimestamp(t *testing.
 		ID: "gf-2", URI: gf2URI, ActorURI: followerURI, RecipientActorID: agent.ID,
 		Direction: "inbound", Visibility: "direct", InReplyToURI: "https://example.test/notes/gf-out-1",
 		ConversationURI: groupConv, DirectlyAddressed: true, TrustTier: "follower",
-		Mentions: []string{"@agent_h5@example.test", "@bob@remote.test"},
+		Mentions:    []string{"@agent_h5@example.test", "@bob@remote.test"},
 		ContentText: "group 2", CreatedAt: t0.Add(4 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
@@ -563,7 +563,7 @@ func TestEvaluateOutboundNoteRound2Hardening(t *testing.T) {
 		ID: "r2-g1-out", URI: "https://example.test/notes/r2-g1-out", ActorURI: cfg.ActorURI(agent.Handle),
 		LocalActorID: agent.ID, Direction: "outbound", Visibility: "direct",
 		InReplyToURI: conv1, ConversationURI: conv1,
-		Mentions: []string{"@alice@remote.test", "@bob@remote.test"},
+		Mentions:    []string{"@alice@remote.test", "@bob@remote.test"},
 		ContentText: "reply in group 1", CreatedAt: t0.Add(time.Minute),
 	}); err != nil {
 		t.Fatal(err)

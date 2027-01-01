@@ -66,11 +66,11 @@ var (
 
 // Service implements ActivityPub federation, discovery, inbox verification, and governed publishing.
 type Service struct {
-	Store      *store.Store
-	Cfg        *config.Config
-	Sealer     *crypto.Sealer
-	Governance *governance.Engine
-	Webhooks   *webhooks.Dispatcher
+	Store            *store.Store
+	Cfg              *config.Config
+	Sealer           *crypto.Sealer
+	Governance       *governance.Engine
+	Webhooks         *webhooks.Dispatcher
 	Telemetry        *telemetry.Telemetry
 	Client           *http.Client
 	noRedirectClient *http.Client

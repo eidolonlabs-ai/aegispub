@@ -2087,10 +2087,10 @@ func TestSignedRedirectsTombstoneKeyVerificationAndFailedKeysTTL(t *testing.T) {
 }
 
 // TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation verifies:
-// - H1: botChainLength is evaluated per-recipient so direct & followers-only bot loops increment BotHopCount.
-// - H2: unmentioned parentAuthorActorID is never auto-added for direct parents, only for followers parents when
-//       the remote actor is an accepted follower, and invisible/forged local inReplyTo URIs cannot hijack
-//       conversationURI or leak private conversation roots across recipients.
+//   - H1: botChainLength is evaluated per-recipient so direct & followers-only bot loops increment BotHopCount.
+//   - H2: unmentioned parentAuthorActorID is never auto-added for direct parents, only for followers parents when
+//     the remote actor is an accepted follower, and invisible/forged local inReplyTo URIs cannot hijack
+//     conversationURI or leak private conversation roots across recipients.
 func TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation(t *testing.T) {
 	ctx := context.Background()
 	st, err := storetest.Open(ctx, t)
@@ -2317,11 +2317,11 @@ func TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation(t *testing.T) {
 }
 
 // TestRound2_M7_CanonicalIDAndJSONContentType verifies:
-// - fetchJSONWithStatus rejects non-JSON Content-Types (text/plain, text/html, application/octet-stream).
-// - parseAndStoreRemoteActor rejects same-host non-canonical id != finalURL.
-// - resolveKeyOwner refetches canonical id when a path-style key doc returns "inbox" on a non-canonical URL,
-//   and rejects same-host impersonation.
-// - parseTombstoneKeyOwner only accepts finalURL == id or finalURL == id + "/main-key".
+//   - fetchJSONWithStatus rejects non-JSON Content-Types (text/plain, text/html, application/octet-stream).
+//   - parseAndStoreRemoteActor rejects same-host non-canonical id != finalURL.
+//   - resolveKeyOwner refetches canonical id when a path-style key doc returns "inbox" on a non-canonical URL,
+//     and rejects same-host impersonation.
+//   - parseTombstoneKeyOwner only accepts finalURL == id or finalURL == id + "/main-key".
 func TestRound2_M7_CanonicalIDAndJSONContentType(t *testing.T) {
 	ctx := context.Background()
 	st, err := storetest.Open(ctx, t)
@@ -2446,10 +2446,10 @@ func TestRound2_M7_CanonicalIDAndJSONContentType(t *testing.T) {
 }
 
 // TestRound2_M8_InboundMoveBlockSandboxAndDedup verifies:
-// - Domain-blocked targetURI is rejected BEFORE any outbound HTTP fetch, and old follows are deleted.
-// - Single fetch (deduplicated) for Move target; actor-blocked target aborts and deletes old follows.
-// - Per-local-actor sandbox deletes follow for sandboxed actors, migrates as pending for manual-approval
-//   or silenced-domain actors, and migrates as accepted for unrestricted actors.
+//   - Domain-blocked targetURI is rejected BEFORE any outbound HTTP fetch, and old follows are deleted.
+//   - Single fetch (deduplicated) for Move target; actor-blocked target aborts and deletes old follows.
+//   - Per-local-actor sandbox deletes follow for sandboxed actors, migrates as pending for manual-approval
+//     or silenced-domain actors, and migrates as accepted for unrestricted actors.
 func TestRound2_M8_InboundMoveBlockSandboxAndDedup(t *testing.T) {
 	ctx := context.Background()
 	st, err := storetest.Open(ctx, t)
@@ -2627,9 +2627,9 @@ func TestRound2_M8_InboundMoveBlockSandboxAndDedup(t *testing.T) {
 }
 
 // TestRound2_L1_PostWebFingerMentionSuppressionAnd403 verifies:
-// - Public note mentioning a handle whose post-WebFinger actor host is outside agent sandbox omits
-//   both HTML h-card link and BuildNoteObject Mention tag / cc.
-// - Direct message to a post-WebFinger sandboxed/blocked target returns governance.ErrForbidden.
+//   - Public note mentioning a handle whose post-WebFinger actor host is outside agent sandbox omits
+//     both HTML h-card link and BuildNoteObject Mention tag / cc.
+//   - Direct message to a post-WebFinger sandboxed/blocked target returns governance.ErrForbidden.
 func TestRound2_L1_PostWebFingerMentionSuppressionAnd403(t *testing.T) {
 	ctx := context.Background()
 	st, err := storetest.Open(ctx, t)
@@ -2864,20 +2864,20 @@ func TestRound3_H2_UnauthorizedInReplyToAndCrossVisibilitySplicing(t *testing.T)
 	rawExtDM := fmt.Sprintf(`{"type":"Create","actor":%q,"object":{"id":%q,"type":"Note","to":[%q],"cc":[%q]}}`,
 		bobRemote.URI, extDMURI, cfg.ActorURI(aliceProv.Actor.Handle), coRecipRemote.URI)
 	if err := st.CreateNote(ctx, &store.Note{
-		ID:               "ext-dm-root-row",
-		URI:              extDMURI,
-		ActorURI:         bobRemote.URI,
-		RecipientActorID: aliceProv.Actor.ID,
-		Direction:        "inbound",
-		Visibility:       "direct",
-		ConversationURI:  extDMURI,
+		ID:                "ext-dm-root-row",
+		URI:               extDMURI,
+		ActorURI:          bobRemote.URI,
+		RecipientActorID:  aliceProv.Actor.ID,
+		Direction:         "inbound",
+		Visibility:        "direct",
+		ConversationURI:   extDMURI,
 		DirectlyAddressed: true,
-		ContentText:      "group secret dm",
-		Mentions:         []string{cfg.FullHandle(aliceProv.Actor.Handle)},
-		BotHopCount:      2,
-		SenderIsBot:      true,
-		RawActivityJSON:  rawExtDM,
-		CreatedAt:        time.Now().UTC(),
+		ContentText:       "group secret dm",
+		Mentions:          []string{cfg.FullHandle(aliceProv.Actor.Handle)},
+		BotHopCount:       2,
+		SenderIsBot:       true,
+		RawActivityJSON:   rawExtDM,
+		CreatedAt:         time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}

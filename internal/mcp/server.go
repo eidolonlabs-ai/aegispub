@@ -551,7 +551,7 @@ func (s *Server) listTools(p *auth.Principal) []toolDef {
 			Annotations: readOnlyToolAnnotations(),
 		},
 		{
-			Name:        "read_thread",
+			Name: "read_thread",
 			Description: func() string {
 				scope := "public and unlisted"
 				if canReadInbox {
