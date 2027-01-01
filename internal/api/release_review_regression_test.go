@@ -707,6 +707,21 @@ func TestInboundFederation_PostSigSenderRateLimit_And_CrossHostObjectSquattingBl
 
 	var honestSrv, evilSrv *httptest.Server
 	honestSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/webfinger" {
+			host := strings.TrimPrefix(honestSrv.URL, "http://")
+			w.Header().Set("Content-Type", "application/jrd+json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": "acct:alice@" + host,
+				"links": []map[string]any{
+					{
+						"rel":  "self",
+						"type": "application/activity+json",
+						"href": honestSrv.URL + "/users/alice",
+					},
+				},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"@context":          "https://www.w3.org/ns/activitystreams",
 			"id":                honestSrv.URL + "/users/alice",
