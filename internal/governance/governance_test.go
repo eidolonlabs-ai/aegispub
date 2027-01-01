@@ -509,3 +509,177 @@ func TestEvaluateOutboundNoteAntiPesterFabricatedReplyAndAliases(t *testing.T) {
 		t.Fatalf("expected alias evasion to be denied with max_unanswered_outbound_reached, got dec=%+v err=%v", dec, err)
 	}
 }
+
+func TestEvaluateOutboundNoteRound2Hardening(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Scheme: "https", HostDomain: "example.test", AccountDomain: "example.test"}
+	eng := governance.NewEngine(st, cfg, sealer, nil)
+
+	gov := store.DefaultAgentGovernance()
+	gov.AllowColdDMs = false
+	gov.MaxUnansweredOutbound = 1
+	allowFollowers := true
+	gov.AllowFollowersPosts = &allowFollowers
+	agent := setupGovernanceAgent(t, st, eng, "agent_r2", gov)
+	p := &auth.Principal{ActorID: agent.ID, Handle: agent.Handle, SponsorID: agent.SponsorID}
+
+	t0 := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Microsecond)
+	aliceURI := "https://ap.remote.test/users/alice"
+	malloryURI := "https://remote.test/users/mallory"
+
+	if err := st.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI: aliceURI, Handle: "@alice@remote.test", Domain: "ap.remote.test",
+		InboxURI: "https://ap.remote.test/inbox",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFollow(ctx, &store.Follow{
+		ID: "f-alice-r2", LocalActorID: agent.ID, RemoteActorURI: aliceURI,
+		Direction: "inbound", State: "accepted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- H4: Cross-conversation silent co-mention anti-pester ---
+	conv1 := "https://ap.remote.test/notes/group-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-g1-in", URI: conv1, ActorURI: aliceURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: conv1, DirectlyAddressed: true,
+		TrustTier: "follower", Mentions: []string{"@agent_r2@example.test", "@bob@remote.test"},
+		ContentText: "group 1", CreatedAt: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Agent already sent 1 unanswered DM mentioning silent Bob in conv1.
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-g1-out", URI: "https://example.test/notes/r2-g1-out", ActorURI: cfg.ActorURI(agent.Handle),
+		LocalActorID: agent.ID, Direction: "outbound", Visibility: "direct",
+		InReplyToURI: conv1, ConversationURI: conv1,
+		Mentions: []string{"@alice@remote.test", "@bob@remote.test"},
+		ContentText: "reply in group 1", CreatedAt: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Alice opens a brand-new group DM conv2 mentioning silent Bob again.
+	conv2 := "https://ap.remote.test/notes/group-2"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-g2-in", URI: conv2, ActorURI: aliceURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: conv2, DirectlyAddressed: true,
+		TrustTier: "follower", Mentions: []string{"@agent_r2@example.test", "@bob@remote.test"},
+		ContentText: "group 2", CreatedAt: t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Replying to Alice + silent Bob in conv2 must fall back to global anti-pester for Bob and deny.
+	dec, err := eng.EvaluateOutboundNote(ctx, "req-h4-cross-conv", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "pinging silent bob in new thread", InReplyToURI: conv2,
+		Mentions: []string{"@alice@remote.test", "@bob@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("H4: expected cross-conversation silent co-mention to be denied, got dec=%+v err=%v", dec, err)
+	}
+	// Replying to Alice alone in conv2 is allowed because Alice spoke in conv2.
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-h4-alice-only", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "replying to alice in conv2", InReplyToURI: conv2,
+		Mentions: []string{"@alice@remote.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("H4: expected reply to Alice alone in conv2 to be allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// --- M4: followers-visibility co-mention restrictions ---
+	strangerPub := "https://remote.test/notes/mallory-pub"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-stranger-pub", URI: strangerPub, ActorURI: malloryURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "public", ConversationURI: strangerPub, DirectlyAddressed: true,
+		TrustTier: "stranger", Mentions: []string{"@agent_r2@example.test", "@carol@remote.test"},
+		ContentText: "stranger public", CreatedAt: t0.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-m4-stranger-pub", p, agent, governance.OutboundCheckRequest{
+		Visibility: "followers", ContentText: "followers reply to stranger co-mention", InReplyToURI: strangerPub,
+		Mentions: []string{"@mallory@remote.test", "@carol@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "cold_mention_to_non_follower" {
+		t.Fatalf("M4: expected cold_mention_to_non_follower from stranger public post, got dec=%+v err=%v", dec, err)
+	}
+
+	followerPub := "https://ap.remote.test/notes/alice-pub"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-follower-pub", URI: followerPub, ActorURI: aliceURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "public", ConversationURI: followerPub, DirectlyAddressed: true,
+		TrustTier: "follower", Mentions: []string{"@agent_r2@example.test", "@carol@remote.test"},
+		ContentText: "follower public", CreatedAt: t0.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-m4-follower-pub", p, agent, governance.OutboundCheckRequest{
+		Visibility: "followers", ContentText: "followers reply to public post co-mention", InReplyToURI: followerPub,
+		Mentions: []string{"@alice@remote.test", "@carol@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "cold_mention_to_non_follower" {
+		t.Fatalf("M4: expected cold_mention_to_non_follower from follower public post, got dec=%+v err=%v", dec, err)
+	}
+
+	followerOnly := "https://ap.remote.test/notes/alice-followers"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-follower-only", URI: followerOnly, ActorURI: aliceURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "followers", ConversationURI: followerOnly, DirectlyAddressed: true,
+		TrustTier: "follower", Mentions: []string{"@agent_r2@example.test", "@carol@remote.test"},
+		ContentText: "follower-only post", CreatedAt: t0.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-m4-follower-only", p, agent, governance.OutboundCheckRequest{
+		Visibility: "followers", ContentText: "followers reply to follower-only co-mention", InReplyToURI: followerOnly,
+		Mentions: []string{"@alice@remote.test", "@carol@remote.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("M4: expected followers reply to follower-only co-mention to be allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// --- M6: Symmetric split-domain aliases & lookupURI ---
+	// Reverse order: earlier unanswered outbound DM used @alice@ap.remote.test (host domain),
+	// now agent tries @alice@remote.test (WebFinger handle domain) -> must be denied.
+	convSplit := "https://ap.remote.test/notes/conv-split-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-split-in", URI: convSplit, ActorURI: aliceURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: convSplit, DirectlyAddressed: true,
+		TrustTier: "follower", ContentText: "hi split", CreatedAt: t0.Add(6 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// First reply using split host alias @alice@ap.remote.test (where targetURI == "" and lookupURI = parent.ActorURI) is allowed.
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-m6-first-host", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "reply 1 using host alias", InReplyToURI: convSplit,
+		Mentions: []string{"@alice@ap.remote.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("M6: expected first reply via host alias to be allowed, got dec=%+v err=%v", dec, err)
+	}
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "r2-split-out-1", URI: "https://example.test/notes/r2-split-out-1",
+		ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", InReplyToURI: convSplit, ConversationURI: convSplit,
+		Mentions: []string{"@alice@ap.remote.test"}, ContentText: "reply 1 using host alias", CreatedAt: t0.Add(7 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Second reply alternating to @alice@remote.test must be denied!
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-m6-reverse-alias", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "reply 2 using webfinger handle", InReplyToURI: convSplit,
+		Mentions: []string{"@alice@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("M6: expected reverse split-domain alias (@alice@ap.remote.test -> @alice@remote.test) to be denied, got dec=%+v err=%v", dec, err)
+	}
+}

@@ -77,6 +77,8 @@ func (s *Store) EnqueueInboxItem(ctx context.Context, it *InboxItem) error {
 	it.CreatedAt, it.UpdatedAt = now, now
 	if it.NextAttemptAt.IsZero() {
 		it.NextAttemptAt = now
+	} else {
+		it.NextAttemptAt = it.NextAttemptAt.UTC()
 	}
 	if it.MaxAttempts <= 0 {
 		it.MaxAttempts = 5
@@ -153,6 +155,7 @@ func SanitizeQueueError(raw string, maxRunes int) string {
 }
 
 func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next time.Time, status, lastErr string) error {
+	next = next.UTC()
 	lastErr = SanitizeQueueError(lastErr, 1000)
 	_, err := s.q(ctx).ExecContext(ctx, s.rebind(fmt.Sprintf(
 		`UPDATE %s SET attempt = ?, next_attempt_at = ?, status = ?, last_error = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
@@ -162,6 +165,7 @@ func (s *Store) failJob(ctx context.Context, table, id string, attempt int, next
 
 // deferJob returns a claimed job to pending without counting an attempt (e.g. host circuit open).
 func (s *Store) deferJob(ctx context.Context, table, id string, until time.Time) error {
+	until = until.UTC()
 	_, err := s.q(ctx).ExecContext(ctx, s.rebind(fmt.Sprintf(
 		`UPDATE %s SET status = 'pending', next_attempt_at = ?, locked_until = NULL, updated_at = ? WHERE id = ?`, table)),
 		until, time.Now().UTC(), id)
@@ -179,20 +183,28 @@ func (s *Store) DeferDeliveryJob(ctx context.Context, id string, until time.Time
 }
 
 // ReleaseDeferredDeliveries resets next_attempt_at to now for pending delivery jobs that were
-// deferred while an actor was paused or agents were globally frozen.
+// deferred while an actor was paused or agents were globally frozen. Jobs in long transport
+// exponential backoff (next_attempt_at > now+6m with non-empty last_error) are preserved.
 func (s *Store) ReleaseDeferredDeliveries(ctx context.Context, localActorID string) error {
 	now := time.Now().UTC()
+	deferWindow := now.Add(6 * time.Minute)
 	if id := strings.TrimSpace(localActorID); id != "" {
 		_, err := s.q(ctx).ExecContext(ctx, s.rebind(
 			`UPDATE delivery_jobs SET next_attempt_at = ?, updated_at = ?
-			 WHERE local_actor_id = ? AND status = 'pending' AND next_attempt_at > ?`),
-			now, now, id, now)
+			 WHERE local_actor_id = ?
+			   AND status = 'pending'
+			   AND next_attempt_at > ?
+			   AND (next_attempt_at <= ? OR last_error = '')`),
+			now, now, id, now, deferWindow)
 		return err
 	}
 	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE delivery_jobs SET next_attempt_at = ?, updated_at = ?
-		 WHERE status = 'pending' AND attempt = 0 AND last_error = '' AND next_attempt_at > ?`),
-		now, now, now)
+		 WHERE status = 'pending'
+		   AND next_attempt_at > ?
+		   AND (next_attempt_at <= ? OR last_error = '')
+		   AND local_actor_id IN (SELECT id FROM actors WHERE kind = 'agent' AND status = 'active')`),
+		now, now, now, deferWindow)
 	return err
 }
 
@@ -384,7 +396,7 @@ func (s *Store) EnqueueDeliveryJobs(ctx context.Context, jobs []*DeliveryJob) er
 			}
 			nextAt := now
 			if !j.NextAttemptAt.IsZero() {
-				nextAt = j.NextAttemptAt
+				nextAt = j.NextAttemptAt.UTC()
 			}
 			if _, err := querier.ExecContext(txCtx, q, j.ID, j.LocalActorID, j.TargetInbox, j.ActivityID, j.ActivityJSON, j.MaxAttempts, nextAt, now, now); err != nil {
 				return err

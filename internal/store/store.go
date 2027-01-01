@@ -1114,6 +1114,10 @@ func (s *Store) GetRemoteActorByHandle(ctx context.Context, handle string) (*Rem
 
 // AcceptOutboundFollowByActivity marks an outbound follow accepted, matching the original Follow activity URI.
 func (s *Store) AcceptOutboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
+	activityURI = strings.TrimSpace(activityURI)
+	if activityURI == "" {
+		return 0, nil
+	}
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE follows SET state = 'accepted', updated_at = ? WHERE activity_uri = ? AND remote_actor_uri = ? AND direction = 'outbound'`),
 		time.Now().UTC(), activityURI, remoteActorURI)
@@ -1125,6 +1129,10 @@ func (s *Store) AcceptOutboundFollowByActivity(ctx context.Context, activityURI,
 
 // DeleteOutboundFollowByActivity removes an outbound follow matching the original Follow activity URI.
 func (s *Store) DeleteOutboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
+	activityURI = strings.TrimSpace(activityURI)
+	if activityURI == "" {
+		return 0, nil
+	}
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`DELETE FROM follows WHERE activity_uri = ? AND remote_actor_uri = ? AND direction = 'outbound'`),
 		activityURI, remoteActorURI)
@@ -1136,6 +1144,10 @@ func (s *Store) DeleteOutboundFollowByActivity(ctx context.Context, activityURI,
 
 // DeleteInboundFollowByActivity removes an inbound follow, matching the original Follow activity URI.
 func (s *Store) DeleteInboundFollowByActivity(ctx context.Context, activityURI, remoteActorURI string) (int64, error) {
+	activityURI = strings.TrimSpace(activityURI)
+	if activityURI == "" {
+		return 0, nil
+	}
 	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`DELETE FROM follows WHERE activity_uri = ? AND remote_actor_uri = ? AND direction = 'inbound'`),
 		activityURI, remoteActorURI)
@@ -1591,20 +1603,20 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 		limit = 50
 	}
 	q := `WITH RECURSIVE
-		ancestors(uri, in_reply_to_uri, depth, visited) AS (
-			SELECT seed.uri, seed.in_reply_to_uri, 0, ARRAY[seed.uri]
+		ancestors(uri, in_reply_to_uri, conversation_uri, depth, visited) AS (
+			SELECT seed.uri, seed.in_reply_to_uri, seed.conversation_uri, 0, ARRAY[seed.uri]
 			FROM (
-				SELECT uri, in_reply_to_uri
+				SELECT uri, in_reply_to_uri, conversation_uri
 				FROM notes
 				WHERE uri = $1 AND visibility IN ('public', 'unlisted')
 				ORDER BY CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
 				LIMIT 1
 			) seed
 			UNION ALL
-			SELECT p.uri, p.in_reply_to_uri, a.depth + 1, a.visited || p.uri
+			SELECT p.uri, p.in_reply_to_uri, p.conversation_uri, a.depth + 1, a.visited || p.uri
 			FROM ancestors a
 			CROSS JOIN LATERAL (
-				SELECT uri, in_reply_to_uri
+				SELECT uri, in_reply_to_uri, conversation_uri
 				FROM notes
 				WHERE uri = a.in_reply_to_uri AND visibility IN ('public', 'unlisted')
 				ORDER BY CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
@@ -1615,6 +1627,14 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			  AND NOT (p.uri = ANY(a.visited))
 		),
 		conv_seeds AS (
+			SELECT DISTINCT n.uri
+			FROM notes n
+			WHERE n.visibility IN ('public', 'unlisted')
+			  AND n.conversation_uri <> ''
+			  AND n.conversation_uri IN (
+				SELECT a.conversation_uri FROM ancestors a WHERE a.conversation_uri <> ''
+			  )
+			UNION
 			SELECT DISTINCT n.uri
 			FROM notes n
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
@@ -1656,7 +1676,16 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			  AND NOT (c.uri = ANY(t.visited))
 		),
 		dedup AS (
-			SELECT DISTINCT ON (n.uri) ` + noteSelectColsQualified + `
+			SELECT DISTINCT ON (n.uri)
+				n.id, n.uri, n.actor_uri, n.local_actor_id,
+				'' AS recipient_actor_id,
+				n.direction, n.visibility,
+				n.in_reply_to_uri, n.conversation_uri,
+				FALSE AS directly_addressed,
+				n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
+				n.bot_hop_count, n.sender_is_bot,
+				CASE WHEN n.direction IN ('outbound', 'local') THEN 'local' ELSE 'stranger' END AS trust_tier,
+				n.signature_verified, n.raw_activity_json, n.created_at
 			FROM (SELECT DISTINCT uri FROM thread_uris) t
 			JOIN notes n ON n.uri = t.uri
 			WHERE n.visibility IN ('public', 'unlisted')
@@ -1707,10 +1736,10 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 		limit = 50
 	}
 	q := `WITH RECURSIVE
-		ancestors(uri, in_reply_to_uri, depth, visited) AS (
-			SELECT seed.uri, seed.in_reply_to_uri, 0, ARRAY[seed.uri]
+		ancestors(uri, in_reply_to_uri, conversation_uri, depth, visited) AS (
+			SELECT seed.uri, seed.in_reply_to_uri, seed.conversation_uri, 0, ARRAY[seed.uri]
 			FROM (
-				SELECT uri, in_reply_to_uri
+				SELECT uri, in_reply_to_uri, conversation_uri
 				FROM notes
 				WHERE uri = $2
 				  AND (visibility IN ('public', 'unlisted') OR local_actor_id = $1 OR recipient_actor_id = $1)
@@ -1724,10 +1753,10 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 				LIMIT 1
 			) seed
 			UNION ALL
-			SELECT p.uri, p.in_reply_to_uri, a.depth + 1, a.visited || p.uri
+			SELECT p.uri, p.in_reply_to_uri, p.conversation_uri, a.depth + 1, a.visited || p.uri
 			FROM ancestors a
 			CROSS JOIN LATERAL (
-				SELECT uri, in_reply_to_uri
+				SELECT uri, in_reply_to_uri, conversation_uri
 				FROM notes
 				WHERE uri = a.in_reply_to_uri
 				  AND (visibility IN ('public', 'unlisted') OR local_actor_id = $1 OR recipient_actor_id = $1)
@@ -1745,6 +1774,14 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			  AND NOT (p.uri = ANY(a.visited))
 		),
 		conv_seeds AS (
+			SELECT DISTINCT n.uri
+			FROM notes n
+			WHERE (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
+			  AND n.conversation_uri <> ''
+			  AND n.conversation_uri IN (
+				SELECT a.conversation_uri FROM ancestors a WHERE a.conversation_uri <> ''
+			  )
+			UNION
 			SELECT DISTINCT n.uri
 			FROM notes n
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
@@ -1792,7 +1829,19 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			  AND NOT (c.uri = ANY(t.visited))
 		),
 		dedup AS (
-			SELECT DISTINCT ON (n.uri) ` + noteSelectColsQualified + `
+			SELECT DISTINCT ON (n.uri)
+				n.id, n.uri, n.actor_uri, n.local_actor_id,
+				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1 THEN '' ELSE n.recipient_actor_id END AS recipient_actor_id,
+				n.direction, n.visibility,
+				n.in_reply_to_uri, n.conversation_uri,
+				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1 THEN FALSE ELSE n.directly_addressed END AS directly_addressed,
+				n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
+				n.bot_hop_count, n.sender_is_bot,
+				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1
+					THEN CASE WHEN n.direction IN ('outbound', 'local') THEN 'local' ELSE 'stranger' END
+					ELSE n.trust_tier
+				END AS trust_tier,
+				n.signature_verified, n.raw_activity_json, n.created_at
 			FROM (SELECT DISTINCT uri FROM thread_uris) t
 			JOIN notes n ON n.uri = t.uri
 			WHERE n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1
@@ -2323,6 +2372,8 @@ func (s *Store) EnqueueDeliveryJob(ctx context.Context, job *DeliveryJob) error 
 	job.UpdatedAt = now
 	if job.NextAttemptAt.IsZero() {
 		job.NextAttemptAt = now
+	} else {
+		job.NextAttemptAt = job.NextAttemptAt.UTC()
 	}
 	if job.MaxAttempts <= 0 {
 		job.MaxAttempts = 8
@@ -2350,6 +2401,8 @@ func (s *Store) EnqueueWebhookDelivery(ctx context.Context, wh *WebhookDelivery)
 	wh.UpdatedAt = now
 	if wh.NextAttemptAt.IsZero() {
 		wh.NextAttemptAt = now
+	} else {
+		wh.NextAttemptAt = wh.NextAttemptAt.UTC()
 	}
 	if wh.MaxAttempts <= 0 {
 		wh.MaxAttempts = 6

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -722,21 +723,42 @@ func TestListLocalFollowerIDsUnionBranchesAndReleaseDeferred(t *testing.T) {
 		t.Fatalf("ListLocalFollowerIDs = %v, want [f_acturi, f_slash]", got)
 	}
 
-	// L4: ReleaseDeferredDeliveries(ctx, actorID) must wake previously-retried pending jobs.
-	future := time.Now().UTC().Add(10 * time.Minute)
-	if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{
-		ID: "job-retried", LocalActorID: "target", TargetInbox: "https://remote.test/inbox",
-		ActivityID: "act-1", ActivityJSON: "{}", Attempt: 2, LastError: "503 upstream",
-		NextAttemptAt: future, Status: "pending",
+	// H3 / L4: ReleaseDeferredDeliveries wakes jobs deferred within the 6m governance window
+	// (including retried jobs) or fresh jobs with last_error = '', while preserving multi-hour
+	// transport exponential backoffs. Global unfreeze only wakes active agents.
+	seedActorWithKey(t, s, "paused_agent", "paused_agent", "paused", baseURL)
+	if err := s.CreateSponsor(ctx, &Sponsor{ID: "sp-rel", DisplayName: "Rel", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateActor(ctx, &Actor{
+		ID: "active_agent", Handle: "active_agent", Kind: "agent", SponsorID: "sp-rel",
+		DisplayName: "Active Agent", Status: "active", RSAPrivateKeyEnc: "v1:x", RSAPublicKeyPEM: "x",
+		PublicKeyURI: baseURL + "/users/active_agent#main-key", Governance: DefaultAgentGovernance(),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{
-		ID: "job-other", LocalActorID: "other_target", TargetInbox: "https://remote.test/inbox",
-		ActivityID: "act-2", ActivityJSON: "{}", Attempt: 2, LastError: "503 upstream",
-		NextAttemptAt: future, Status: "pending",
+	if err := s.CreateActor(ctx, &Actor{
+		ID: "paused_agent_2", Handle: "paused_agent_2", Kind: "agent", SponsorID: "sp-rel",
+		DisplayName: "Paused Agent 2", Status: "paused", RSAPrivateKeyEnc: "v1:x", RSAPublicKeyPEM: "x",
+		PublicKeyURI: baseURL + "/users/paused_agent_2#main-key", Governance: DefaultAgentGovernance(),
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	for _, j := range []*DeliveryJob{
+		// Within 6m governance deferral window with prior error -> wakes on per-actor release.
+		{ID: "job-retried-5m", LocalActorID: "target", TargetInbox: "https://remote.test/inbox", ActivityID: "act-1", ActivityJSON: "{}", Attempt: 2, LastError: "503 upstream", NextAttemptAt: now.Add(5 * time.Minute), Status: "pending"},
+		// Long transport backoff (> 6m) with error -> must NOT wake on per-actor release.
+		{ID: "job-backoff-30m", LocalActorID: "target", TargetInbox: "https://remote.test/inbox", ActivityID: "act-2", ActivityJSON: "{}", Attempt: 4, LastError: "429 too many requests", NextAttemptAt: now.Add(30 * time.Minute), Status: "pending"},
+		// Fresh job (last_error == '') even > 6m -> wakes on per-actor release.
+		{ID: "job-fresh-10m", LocalActorID: "target", TargetInbox: "https://remote.test/inbox", ActivityID: "act-3", ActivityJSON: "{}", Attempt: 0, LastError: "", NextAttemptAt: now.Add(10 * time.Minute), Status: "pending"},
+		// Other actor's job -> untouched by per-actor release for "target".
+		{ID: "job-other", LocalActorID: "other_target", TargetInbox: "https://remote.test/inbox", ActivityID: "act-4", ActivityJSON: "{}", Attempt: 1, LastError: "503 upstream", NextAttemptAt: now.Add(4 * time.Minute), Status: "pending"},
+	} {
+		if err := s.EnqueueDeliveryJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := s.ReleaseDeferredDeliveries(ctx, "target"); err != nil {
 		t.Fatal(err)
@@ -745,7 +767,251 @@ func TestListLocalFollowerIDsUnionBranchesAndReleaseDeferred(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(due) != 1 || due[0].ID != "job-retried" {
-		t.Fatalf("expected only job-retried to wake, got %+v", due)
+	gotIDs := map[string]bool{}
+	for _, j := range due {
+		gotIDs[j.ID] = true
+	}
+	if len(gotIDs) != 2 || !gotIDs["job-retried-5m"] || !gotIDs["job-fresh-10m"] {
+		t.Fatalf("expected only job-retried-5m and job-fresh-10m to wake, got %+v", gotIDs)
+	}
+
+	// Global ReleaseDeferredDeliveries(ctx, "") must only wake active agents within window (or last_error='').
+	for _, j := range []*DeliveryJob{
+		{ID: "glob-active-5m", LocalActorID: "active_agent", TargetInbox: "https://remote.test/inbox", ActivityID: "g-1", ActivityJSON: "{}", Attempt: 2, LastError: "502 bad gateway", NextAttemptAt: now.Add(5 * time.Minute), Status: "pending"},
+		{ID: "glob-active-backoff", LocalActorID: "active_agent", TargetInbox: "https://remote.test/inbox", ActivityID: "g-2", ActivityJSON: "{}", Attempt: 5, LastError: "429 rate limited", NextAttemptAt: now.Add(2 * time.Hour), Status: "pending"},
+		{ID: "glob-paused-agent", LocalActorID: "paused_agent_2", TargetInbox: "https://remote.test/inbox", ActivityID: "g-3", ActivityJSON: "{}", Attempt: 0, LastError: "", NextAttemptAt: now.Add(3 * time.Minute), Status: "pending"},
+	} {
+		if err := s.EnqueueDeliveryJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ReleaseDeferredDeliveries(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	dueGlob, err := s.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dueGlob) != 1 || dueGlob[0].ID != "glob-active-5m" {
+		t.Fatalf("expected only glob-active-5m to wake on global release, got %+v", dueGlob)
+	}
+}
+
+func TestQueueTimestampUTCNormalization(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "tz_actor")
+
+	jst := time.FixedZone("JST", 9*3600)
+	pst := time.FixedZone("PST", -8*3600)
+	pastJST := time.Now().In(jst).Add(-2 * time.Second)
+	futurePST := time.Now().In(pst).Add(5 * time.Minute)
+
+	// EnqueueDeliveryJob & EnqueueDeliveryJobs with non-UTC NextAttemptAt.
+	if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{
+		ID: "tz-del-past", LocalActorID: "tz_actor", TargetInbox: "https://r.test/inbox",
+		ActivityID: "a1", ActivityJSON: "{}", NextAttemptAt: pastJST,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueDeliveryJobs(ctx, []*DeliveryJob{{
+		ID: "tz-del-future", LocalActorID: "tz_actor", TargetInbox: "https://r.test/inbox",
+		ActivityID: "a2", ActivityJSON: "{}", NextAttemptAt: futurePST,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	claimedDel, err := s.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimedDel) != 1 || claimedDel[0].ID != "tz-del-past" {
+		t.Fatalf("expected only tz-del-past to be claimed, got %+v", claimedDel)
+	}
+	// DeferDeliveryJob with non-UTC future timestamp must prevent immediate reclaim.
+	if err := s.DeferDeliveryJob(ctx, "tz-del-past", futurePST); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.ClaimDueDeliveryJobs(ctx, 10, time.Minute); err != nil || len(again) != 0 {
+		t.Fatalf("expected deferred job not to be reclaimed before futurePST, got len=%d err=%v", len(again), err)
+	}
+	// FailDeliveryJob with non-UTC past timestamp must make it immediately claimable.
+	if err := s.FailDeliveryJob(ctx, "tz-del-past", 1, pastJST, "pending", "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.ClaimDueDeliveryJobs(ctx, 10, time.Minute); err != nil || len(again) != 1 || again[0].ID != "tz-del-past" {
+		t.Fatalf("expected failed job with pastJST to be immediately claimable, got %+v err=%v", again, err)
+	}
+
+	// EnqueueWebhookDelivery & EnqueueInboxItem with non-UTC NextAttemptAt.
+	if err := s.EnqueueWebhookDelivery(ctx, &WebhookDelivery{
+		ID: "tz-wh-future", ActorID: "tz_actor", EventType: "note", TargetURL: "https://r.test/wh",
+		PayloadJSON: "{}", NextAttemptAt: futurePST,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueWebhookDelivery(ctx, &WebhookDelivery{
+		ID: "tz-wh-past", ActorID: "tz_actor", EventType: "note", TargetURL: "https://r.test/wh",
+		PayloadJSON: "{}", NextAttemptAt: pastJST,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	whs, err := s.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(whs) != 1 || whs[0].ID != "tz-wh-past" {
+		t.Fatalf("expected only tz-wh-past to be claimed, got %+v err=%v", whs, err)
+	}
+
+	if err := s.EnqueueInboxItem(ctx, &InboxItem{
+		ID: "tz-in-future", RemoteActorURI: "https://r.test/users/a", TargetHandle: "tz_actor",
+		ActivityJSON: "{}", NextAttemptAt: futurePST,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueInboxItem(ctx, &InboxItem{
+		ID: "tz-in-past", RemoteActorURI: "https://r.test/users/a", TargetHandle: "tz_actor",
+		ActivityJSON: "{}", NextAttemptAt: pastJST,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ins, err := s.ClaimDueInboxItems(ctx, 10, time.Minute)
+	if err != nil || len(ins) != 1 || ins[0].ID != "tz-in-past" {
+		t.Fatalf("expected only tz-in-past to be claimed, got %+v err=%v", ins, err)
+	}
+}
+
+func TestFollowByActivityEmptyGuardAndUnpredicatedIndexes(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "act_fguard")
+
+	remoteURI := "https://remote.test/users/alice"
+	for _, f := range []*Follow{
+		{ID: "fg-out", LocalActorID: "act_fguard", RemoteActorURI: remoteURI, Direction: "outbound", ActivityURI: "", State: "pending"},
+		{ID: "fg-in", LocalActorID: "act_fguard", RemoteActorURI: remoteURI, Direction: "inbound", ActivityURI: "", State: "accepted"},
+	} {
+		if err := s.UpsertFollow(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n, err := s.AcceptOutboundFollowByActivity(ctx, "", remoteURI); err != nil || n != 0 {
+		t.Fatalf("AcceptOutboundFollowByActivity empty = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := s.DeleteOutboundFollowByActivity(ctx, "   ", remoteURI); err != nil || n != 0 {
+		t.Fatalf("DeleteOutboundFollowByActivity blank = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := s.DeleteInboundFollowByActivity(ctx, "", remoteURI); err != nil || n != 0 {
+		t.Fatalf("DeleteInboundFollowByActivity empty = (%d, %v), want (0, nil)", n, err)
+	}
+	// Verify both rows still exist intact.
+	if has, err := s.HasFollow(ctx, "act_fguard", remoteURI, "inbound"); err != nil || !has {
+		t.Fatalf("inbound follow with empty activity_uri was unexpectedly removed: has=%v err=%v", has, err)
+	}
+
+	// Verify migration 0014 dropped partial indexes and created unpredicated B-tree indexes.
+	for _, dropped := range []string{"idx_notes_conversation_uri", "idx_actors_public_key_uri", "idx_follows_activity_uri"} {
+		var cnt int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`, dropped).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected old partial index %s to be dropped, found %d", dropped, cnt)
+		}
+	}
+	for _, created := range []string{"idx_notes_conversation_uri_full", "idx_actors_public_key_uri_full", "idx_follows_activity_uri_full"} {
+		var def string
+		if err := s.db.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`, created).Scan(&def); err != nil {
+			t.Fatalf("expected unpredicated index %s to exist: %v", created, err)
+		}
+		if strings.Contains(strings.ToUpper(def), " WHERE ") {
+			t.Fatalf("expected %s to be unpredicated, got: %s", created, def)
+		}
+	}
+}
+
+func TestListThreadNotesMissingIntermediateAndTrustTierMasking(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "act_a")
+	seedActor(t, s, "act_b")
+
+	base := time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)
+	convURI := "https://remote.test/contexts/broken-chain-1"
+	note1URI := "https://remote.test/notes/1"
+	missingNote2URI := "https://remote.test/notes/2-missing"
+	note3URI := "https://remote.test/notes/3"
+	note4URI := "https://local.test/users/act_a/notes/4"
+
+	for _, n := range []*Note{
+		// Note 1: root, delivered to act_a with TrustTier="follower" and DirectlyAddressed=true.
+		{ID: "gap-1", URI: note1URI, ActorURI: "https://remote.test/users/alice", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", ConversationURI: convURI, DirectlyAddressed: true, TrustTier: "follower", ContentText: "root", CreatedAt: base},
+		// Note 2 is never federated.
+		// Note 3 replies to missing Note 2, shares ConversationURI.
+		{ID: "gap-3", URI: note3URI, ActorURI: "https://remote.test/users/bob", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", InReplyToURI: missingNote2URI, ConversationURI: convURI, DirectlyAddressed: true, TrustTier: "follower", ContentText: "reply to missing 2", CreatedAt: base.Add(2 * time.Second)},
+		// Note 4: outbound reply by act_a to Note 3 with empty ConversationURI.
+		{ID: "gap-4", URI: note4URI, ActorURI: "https://local.test/users/act_a", LocalActorID: "act_a", Direction: "outbound", Visibility: "public", InReplyToURI: note3URI, ConversationURI: "", DirectlyAddressed: true, TrustTier: "local", ContentText: "outbound reply", CreatedAt: base.Add(3 * time.Second)},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// M5 + L3: Public ListThreadNotes(note3URI) must recover Note 1 via conversation_uri AND mask recipient/addressing/trust_tier.
+	pub, err := s.ListThreadNotes(ctx, note3URI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub) != 3 || pub[0].URI != note1URI || pub[1].URI != note3URI || pub[2].URI != note4URI {
+		t.Fatalf("ListThreadNotes missing intermediate recovery failed: got %+v", pub)
+	}
+	for _, n := range pub {
+		if n.RecipientActorID != "" || n.DirectlyAddressed {
+			t.Fatalf("ListThreadNotes leaked recipient/addressing on %s: recipient=%q addressed=%v", n.URI, n.RecipientActorID, n.DirectlyAddressed)
+		}
+		wantTier := "stranger"
+		if n.Direction == "outbound" || n.Direction == "local" {
+			wantTier = "local"
+		}
+		if n.TrustTier != wantTier {
+			t.Fatalf("ListThreadNotes trust_tier on %s = %q, want %q", n.URI, n.TrustTier, wantTier)
+		}
+	}
+
+	// L3: ListThreadNotesForActor(act_b) must mask act_a's recipient_actor_id, directly_addressed, and trust_tier.
+	forB, err := s.ListThreadNotesForActor(ctx, "act_b", note3URI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(forB) != 3 || forB[0].URI != note1URI || forB[1].URI != note3URI || forB[2].URI != note4URI {
+		t.Fatalf("ListThreadNotesForActor(act_b) recovery failed: got %+v", forB)
+	}
+	for _, n := range forB {
+		if n.RecipientActorID != "" || n.DirectlyAddressed {
+			t.Fatalf("ListThreadNotesForActor(act_b) leaked act_a metadata on %s: recipient=%q addressed=%v", n.URI, n.RecipientActorID, n.DirectlyAddressed)
+		}
+		wantTier := "stranger"
+		if n.Direction == "outbound" || n.Direction == "local" {
+			wantTier = "local"
+		}
+		if n.TrustTier != wantTier {
+			t.Fatalf("ListThreadNotesForActor(act_b) trust_tier on %s = %q, want %q", n.URI, n.TrustTier, wantTier)
+		}
+	}
+
+	// ListThreadNotesForActor(act_a) must preserve act_a's own recipient/addressing/trust_tier metadata.
+	forA, err := s.ListThreadNotesForActor(ctx, "act_a", note3URI, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(forA) != 3 || forA[0].RecipientActorID != "act_a" || !forA[0].DirectlyAddressed || forA[0].TrustTier != "follower" {
+		t.Fatalf("ListThreadNotesForActor(act_a) unexpectedly masked own note: %+v", forA[0])
 	}
 }
