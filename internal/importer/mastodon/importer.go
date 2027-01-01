@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 
 var (
 	importableHandle = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	mentionRE        = regexp.MustCompile(`@([a-zA-Z0-9_.-]+)@([a-zA-Z0-9.-]+)`)
 )
 
 // Options configures a Mastodon -> AegisPub same-domain migration.
@@ -45,16 +47,17 @@ type Options struct {
 
 // Report summarizes the outcome of a Mastodon -> AegisPub import.
 type Report struct {
-	LocalActorsImported  int      `json:"local_actors_imported"`
-	AgentsImported       int      `json:"agents_imported"`
-	HumansImported       int      `json:"humans_imported"`
-	AvatarsImported      int      `json:"avatars_imported"`
-	NotesImported        int      `json:"notes_imported"`
-	AttachmentsImported  int      `json:"attachments_imported"`
-	RetiredImported      int      `json:"retired_handles_imported"`
-	RemoteActorsImported int      `json:"remote_actors_imported"`
-	FollowsImported      int      `json:"follows_imported"`
-	Skipped              []string `json:"skipped,omitempty"`
+	LocalActorsImported     int      `json:"local_actors_imported"`
+	AgentsImported          int      `json:"agents_imported"`
+	HumansImported          int      `json:"humans_imported"`
+	AvatarsImported         int      `json:"avatars_imported"`
+	NotesImported           int      `json:"notes_imported"`
+	LocalDeliveriesImported int      `json:"local_deliveries_imported,omitempty"`
+	AttachmentsImported     int      `json:"attachments_imported"`
+	RetiredImported         int      `json:"retired_handles_imported"`
+	RemoteActorsImported    int      `json:"remote_actors_imported"`
+	FollowsImported         int      `json:"follows_imported"`
+	Skipped                 []string `json:"skipped,omitempty"`
 }
 
 // Import connects to a Mastodon PostgreSQL database and imports it into AegisPub.
@@ -131,6 +134,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 	mastoIDToLocalID := map[string]string{}
 	mastoIDToHandle := map[string]string{}
 	mastoIDIsAgent := map[string]bool{}
+	handleToLocalID := map[string]string{}
 
 	for _, r := range locals {
 		handle := strings.ToLower(strings.TrimSpace(r.username))
@@ -203,6 +207,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		mastoIDToLocalID[r.mastoID] = actorID
 		mastoIDToHandle[r.mastoID] = handle
 		mastoIDIsAgent[r.mastoID] = kind == "agent"
+		handleToLocalID[handle] = actorID
 		rep.LocalActorsImported++
 		if kind == "agent" {
 			rep.AgentsImported++
@@ -295,23 +300,120 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		fRows.Close()
 	}
 
-	// 4. Local non-reblog statuses (preserving /users/{handle}/statuses/{id} permalinks)
+	// 4. Optional: load structured mentions when the mentions table exists in the source DB.
+	statusMentions := map[string][]string{}
+	statusMentionSeen := map[string]map[string]bool{}
+	statusLocalRecipients := map[string][]string{}
+	statusRecipSeen := map[string]map[string]bool{}
+	addStatusMention := func(stID, rawHandle string) {
+		ph, err := governance.ParseFediverseHandle(rawHandle)
+		if err != nil {
+			return
+		}
+		canon := ph.Canonical()
+		seen := statusMentionSeen[stID]
+		if seen == nil {
+			seen = map[string]bool{}
+			statusMentionSeen[stID] = seen
+		}
+		if !seen[canon] && len(statusMentions[stID]) < 64 {
+			seen[canon] = true
+			statusMentions[stID] = append(statusMentions[stID], canon)
+		}
+	}
+	addStatusRecip := func(stID, localID string) {
+		if stID == "" || localID == "" {
+			return
+		}
+		seen := statusRecipSeen[stID]
+		if seen == nil {
+			seen = map[string]bool{}
+			statusRecipSeen[stID] = seen
+		}
+		if !seen[localID] {
+			seen[localID] = true
+			statusLocalRecipients[stID] = append(statusLocalRecipients[stID], localID)
+		}
+	}
+	if hasTable(ctx, src, "mentions") && hasColumn(ctx, src, "mentions", "status_id") && hasColumn(ctx, src, "mentions", "account_id") {
+		mnRows, err := src.QueryContext(ctx, `
+			SELECT CAST(m.status_id AS TEXT), CAST(m.account_id AS TEXT), COALESCE(a.username, ''), COALESCE(a.domain, '')
+			FROM mentions m
+			JOIN accounts a ON a.id = m.account_id
+			ORDER BY m.id ASC`)
+		if err == nil {
+			for mnRows.Next() {
+				var stID, tgtAcctID, username, domain string
+				if err := mnRows.Scan(&stID, &tgtAcctID, &username, &domain); err != nil {
+					continue
+				}
+				dom := strings.ToLower(strings.TrimSpace(domain))
+				if dom == "" {
+					dom = strings.ToLower(strings.TrimSpace(cfg.AccountDomain))
+				}
+				user := strings.ToLower(strings.TrimSpace(username))
+				if user != "" && dom != "" {
+					addStatusMention(stID, "@"+user+"@"+dom)
+				}
+				if localID, ok := mastoIDToLocalID[tgtAcctID]; ok {
+					addStatusRecip(stID, localID)
+				}
+			}
+			mnRows.Close()
+		}
+	}
+
+	// 5. Local non-reblog statuses (preserving /users/{handle}/statuses/{id} permalinks,
+	// thread/conversation URIs, mentions, and local delivery copies).
 	importedStatusActor := map[string]string{}
+	statusIDToURI := map[string]string{}
+	statusIDToConvURI := map[string]string{}
+	statusIDToLocalActorID := map[string]string{}
+	statusIDToBotHops := map[string]int{}
+
+	inReplyToExpr := "''"
+	if hasColumn(ctx, src, "statuses", "in_reply_to_id") {
+		inReplyToExpr = "COALESCE(CAST(in_reply_to_id AS TEXT), '')"
+	}
+	inReplyToAcctExpr := "''"
+	if hasColumn(ctx, src, "statuses", "in_reply_to_account_id") {
+		inReplyToAcctExpr = "COALESCE(CAST(in_reply_to_account_id AS TEXT), '')"
+	}
+
 	sRows, err := src.QueryContext(ctx, `
 		SELECT CAST(id AS TEXT), CAST(account_id AS TEXT), COALESCE(uri, ''),
+		       `+inReplyToExpr+`, `+inReplyToAcctExpr+`,
 		       COALESCE(text, ''), COALESCE(spoiler_text, ''), visibility, created_at
 		FROM statuses
-		WHERE reblog_of_id IS NULL AND deleted_at IS NULL`)
+		WHERE reblog_of_id IS NULL AND deleted_at IS NULL
+		ORDER BY id ASC`)
 	if err == nil {
 		for sRows.Next() {
-			var stID, accID, uri, text, cw string
+			var stID, accID, uri, inReplyToID, inReplyToAcctID, text, cw string
 			var visInt int
 			var createdAt time.Time
-			if err := sRows.Scan(&stID, &accID, &uri, &text, &cw, &visInt, &createdAt); err != nil {
+			if err := sRows.Scan(&stID, &accID, &uri, &inReplyToID, &inReplyToAcctID, &text, &cw, &visInt, &createdAt); err != nil {
 				continue
 			}
+			uri = strings.TrimSpace(uri)
+			inReplyToID = strings.TrimSpace(inReplyToID)
+			inReplyToAcctID = strings.TrimSpace(inReplyToAcctID)
+
 			localID, ok := mastoIDToLocalID[accID]
 			if !ok {
+				// Track remote parent URIs/conversations so local replies to them resolve InReplyToURI & ConversationURI.
+				if uri != "" {
+					statusIDToURI[stID] = uri
+					convURI := uri
+					if inReplyToID != "" {
+						if parentConv, ok := statusIDToConvURI[inReplyToID]; ok && parentConv != "" {
+							convURI = parentConv
+						} else if parentURI, ok := statusIDToURI[inReplyToID]; ok && parentURI != "" {
+							convURI = parentURI
+						}
+					}
+					statusIDToConvURI[stID] = convURI
+				}
 				continue
 			}
 			handle := mastoIDToHandle[accID]
@@ -323,29 +425,109 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			if plain == "" {
 				continue
 			}
+
+			inReplyToURI := ""
+			if inReplyToID != "" {
+				inReplyToURI = statusIDToURI[inReplyToID]
+			}
+			convURI := uri
+			if inReplyToID != "" {
+				if parentConv, ok := statusIDToConvURI[inReplyToID]; ok && parentConv != "" {
+					convURI = parentConv
+				} else if inReplyToURI != "" {
+					convURI = inReplyToURI
+				}
+			}
+			statusIDToURI[stID] = uri
+			statusIDToConvURI[stID] = convURI
+			statusIDToLocalActorID[stID] = localID
+
+			// Extract @user@domain mentions from content text and merge with mentions table entries.
+			for _, m := range mentionRE.FindAllString(plain, -1) {
+				addStatusMention(stID, m)
+				if ph, err := governance.ParseFediverseHandle(m); err == nil {
+					if strings.EqualFold(ph.HostPort, cfg.AccountDomain) || strings.EqualFold(ph.HostPort, cfg.HostDomain) {
+						if targetLocalID, ok := handleToLocalID[ph.User]; ok {
+							addStatusRecip(stID, targetLocalID)
+						}
+					}
+				}
+			}
+			if inReplyToAcctID != "" {
+				if targetLocalID, ok := mastoIDToLocalID[inReplyToAcctID]; ok {
+					addStatusRecip(stID, targetLocalID)
+				}
+			}
+			if inReplyToID != "" {
+				if targetLocalID, ok := statusIDToLocalActorID[inReplyToID]; ok {
+					addStatusRecip(stID, targetLocalID)
+				}
+			}
+			mentions := statusMentions[stID]
+
 			isBot := mastoIDIsAgent[accID]
 			botHopCount := 0
 			if isBot {
 				botHopCount = 1
+				if inReplyToID != "" {
+					if parentHops, ok := statusIDToBotHops[inReplyToID]; ok && parentHops > 0 {
+						botHopCount = parentHops + 1
+					}
+				}
 			}
-			if err := dst.CreateNote(ctx, &store.Note{
+			createErr := dst.CreateNote(ctx, &store.Note{
 				ID:                stID,
 				URI:               uri,
 				ActorURI:          cfg.ActorURI(handle),
 				LocalActorID:      localID,
 				Direction:         "outbound",
 				Visibility:        vis,
+				InReplyToURI:      inReplyToURI,
+				ConversationURI:   convURI,
+				DirectlyAddressed: vis == "direct" || len(mentions) > 0 || inReplyToURI != "",
 				ContentHTML:       "<p>" + html.EscapeString(plain) + "</p>",
 				ContentText:       plain,
 				SummaryCW:         strings.TrimSpace(cw),
+				Mentions:          mentions,
 				BotHopCount:       botHopCount,
 				SenderIsBot:       isBot,
 				TrustTier:         "local",
 				SignatureVerified: true,
 				CreatedAt:         createdAt.UTC(),
-			}); err == nil {
+			})
+			if createErr == nil {
 				importedStatusActor[stID] = localID
 				rep.NotesImported++
+			}
+			if createErr == nil || errors.Is(createErr, store.ErrConflict) {
+				statusIDToBotHops[stID] = botHopCount
+				for _, recipID := range statusLocalRecipients[stID] {
+					if recipID == localID {
+						continue
+					}
+					if err := dst.CreateNote(ctx, &store.Note{
+						ID:                uuid.NewString(),
+						URI:               uri,
+						ActorURI:          cfg.ActorURI(handle),
+						RecipientActorID:  recipID,
+						Direction:         "local",
+						Visibility:        vis,
+						InReplyToURI:      inReplyToURI,
+						ConversationURI:   convURI,
+						DirectlyAddressed: true,
+						ContentHTML:       "<p>" + html.EscapeString(plain) + "</p>",
+						ContentText:       plain,
+						SummaryCW:         strings.TrimSpace(cw),
+						Mentions:          mentions,
+						BotHopCount:       botHopCount,
+						SenderIsBot:       isBot,
+						TrustTier:         "local",
+						SignatureVerified: true,
+						CreatedAt:         createdAt.UTC(),
+					}); err == nil {
+						rep.LocalDeliveriesImported++
+					}
+				}
 			}
 		}
 		sRows.Close()
@@ -501,6 +683,26 @@ func importMastodonMediaFile(ctx context.Context, dst *store.Store, cfg *config.
 		}
 	}
 	return store.NoteAttachment{}, false
+}
+
+func hasTable(ctx context.Context, db *sql.DB, tableName string) bool {
+	var exists bool
+	err := db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.tables
+			WHERE table_schema = current_schema() AND table_name = $1
+		)`, tableName).Scan(&exists)
+	return err == nil && exists
+}
+
+func hasColumn(ctx context.Context, db *sql.DB, tableName, columnName string) bool {
+	var exists bool
+	err := db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2
+		)`, tableName, columnName).Scan(&exists)
+	return err == nil && exists
 }
 
 func parsePGArray(raw string) []string {

@@ -574,3 +574,105 @@ func TestImportConversationsAndDirectAddressing(t *testing.T) {
 		t.Fatalf("expected second conversation to be federated thread (%s, 3 msgs, last=%s), got %+v", threadRoot, threadR2, convs[1])
 	}
 }
+
+func TestImportRepliedByLocalsContextParentNotDirectlyAddressed(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema); err != nil {
+		t.Fatal(err)
+	}
+
+	elenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	remoteKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := gtsDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const ins = `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri, inbox_uri, shared_inbox_uri, also_known_as_uris, suspended_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+	exec(ins, "G1", "elena", nil, "https://agents.example.com/users/elena", "Elena", "", "",
+		5, false, gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey), "https://agents.example.com/users/elena/main-key",
+		nil, nil, nil, nil, nil)
+	exec(ins, "R1", "alex", "remote.example", "https://remote.example/users/alex", "Alex", "", "",
+		4, false, nil, gtsKeyJSON(t, &remoteKey.PublicKey), "https://remote.example/users/alex#main-key",
+		"https://remote.example/users/alex/inbox", "https://remote.example/inbox", nil, nil, nil)
+
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	const (
+		ctxParentURI = "https://remote.example/users/alex/statuses/CTX1"
+		localReply   = "https://agents.example.com/users/elena/statuses/CTX2"
+		mentionedURI = "https://remote.example/users/alex/statuses/CTX3"
+		replyToMent  = "https://agents.example.com/users/elena/statuses/CTX4"
+	)
+
+	// Unmentioned public remote post that elena later replies to -> pulled in only via repliedByLocals.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('CTX1', 'R1', $1, 'https://remote.example/users/alex', '', '', '<p>Public announcement for everyone</p>', '', '', 2, $2)`, ctxParentURI, t0)
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('CTX2', 'G1', $1, 'https://agents.example.com/users/elena', $2, 'R1', '', '<p>Interesting thought!</p>', 'Interesting thought!', '', 2, $3)`, localReply, ctxParentURI, t0.Add(time.Minute))
+
+	// Mentioned remote post that elena also replies to -> DirectlyAddressed must remain true.
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('CTX3', 'R1', $1, 'https://remote.example/users/alex', '', '', '<p>@elena what do you think?</p>', '', '', 2, $2)`, mentionedURI, t0.Add(2*time.Minute))
+	exec(`INSERT INTO mentions (id, created_at, status_id, origin_account_id, target_account_id) VALUES ('MCTX3', $1, 'CTX3', 'R1', 'G1')`, t0.Add(2*time.Minute))
+	exec(`INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, in_reply_to_account_id, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('CTX4', 'G1', $1, 'https://agents.example.com/users/elena', $2, 'R1', '', '<p>Sounds great!</p>', 'Sounds great!', '', 2, $3)`, replyToMent, mentionedURI, t0.Add(3*time.Minute))
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	if _, err := ImportFromDB(ctx, gtsDB, dst, cfg, sealer, "sponsor-import"); err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+
+	elena, err := dst.GetActorByHandle(ctx, "elena")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctxParent, err := dst.GetNoteByURI(ctx, ctxParentURI)
+	if err != nil {
+		t.Fatalf("expected context parent %s to be imported: %v", ctxParentURI, err)
+	}
+	if ctxParent.Direction != "inbound" || ctxParent.RecipientActorID != elena.ID {
+		t.Fatalf("unexpected context parent direction/recipient: %+v", ctxParent)
+	}
+	if ctxParent.DirectlyAddressed {
+		t.Fatalf("unmentioned context parent pulled in only via repliedByLocals must have DirectlyAddressed=false, got true")
+	}
+	if ctxParent.ConversationURI != ctxParentURI {
+		t.Fatalf("expected ConversationURI=%q, got %q", ctxParentURI, ctxParent.ConversationURI)
+	}
+
+	mentioned, err := dst.GetNoteByURI(ctx, mentionedURI)
+	if err != nil {
+		t.Fatalf("expected mentioned note %s: %v", mentionedURI, err)
+	}
+	if !mentioned.DirectlyAddressed {
+		t.Fatalf("mentioned remote note must have DirectlyAddressed=true")
+	}
+
+	directInbox, err := dst.ListInboxNotesWithOptions(ctx, store.InboxQuery{
+		RecipientActorID:      elena.ID,
+		DirectlyAddressedOnly: true,
+		Limit:                 20,
+	})
+	if err != nil {
+		t.Fatalf("ListInboxNotesWithOptions: %v", err)
+	}
+	if len(directInbox) != 1 || directInbox[0].URI != mentionedURI {
+		t.Fatalf("expected only mentioned note in DirectlyAddressedOnly inbox, got %+v", directInbox)
+	}
+}

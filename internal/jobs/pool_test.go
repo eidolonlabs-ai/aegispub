@@ -297,3 +297,121 @@ func TestDeferredErrorsDoNotModifyBreaker(t *testing.T) {
 		t.Fatal("deferred errors must not reset prior breaker failure count")
 	}
 }
+
+func TestBreakerUTCTimestamps(t *testing.T) {
+	b := NewBreaker(2, time.Minute, time.Hour)
+	b.Failure("utc.example")
+	b.Failure("utc.example")
+
+	until, open := b.OpenUntil("utc.example")
+	if !open {
+		t.Fatal("expected breaker to be open after reaching threshold")
+	}
+	if until.Location() != time.UTC {
+		t.Fatalf("expected OpenUntil timestamp in UTC, got %v", until.Location())
+	}
+
+	b.mu.Lock()
+	st := b.state["utc.example"]
+	lastFailLoc := st.lastFailure.Location()
+	openUntilLoc := st.openUntil.Location()
+	b.mu.Unlock()
+	if lastFailLoc != time.UTC || openUntilLoc != time.UTC {
+		t.Fatalf("expected breaker state timestamps in UTC, got lastFailure=%v openUntil=%v", lastFailLoc, openUntilLoc)
+	}
+}
+
+func TestPoolRunAndDrainDoNotSpinOnOpenBreaker(t *testing.T) {
+	b := NewBreaker(1, time.Minute, time.Hour)
+	b.Failure("dead.example")
+	if _, open := b.OpenUntil("dead.example"); !open {
+		t.Fatal("expected dead.example breaker to be open")
+	}
+
+	var drainClaims, drainDeferred, drainHandled int32
+	drainPool := &Pool[string]{
+		Concurrency: 4,
+		PerHost:     2,
+		Breaker:     b,
+		Claim: func(ctx context.Context, n int) ([]string, error) {
+			atomic.AddInt32(&drainClaims, 1)
+			out := make([]string, n)
+			for i := range out {
+				out[i] = "dead.example"
+			}
+			return out, nil
+		},
+		Host: func(s string) string { return s },
+		Handle: func(ctx context.Context, s string) error {
+			atomic.AddInt32(&drainHandled, 1)
+			return nil
+		},
+		Deferred: func(ctx context.Context, s string, until time.Time) {
+			if until.Location() != time.UTC {
+				t.Errorf("expected UTC deferred timestamp, got %v", until.Location())
+			}
+			atomic.AddInt32(&drainDeferred, 1)
+		},
+	}
+
+	doneCh := make(chan struct{})
+	var drainCount int
+	var drainErr error
+	go func() {
+		drainCount, drainErr = drainPool.Drain(context.Background())
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Drain spun indefinitely when all claimed items hit an open breaker")
+	}
+	if drainErr != nil {
+		t.Fatalf("Drain returned unexpected error: %v", drainErr)
+	}
+	if drainCount != 4 || atomic.LoadInt32(&drainClaims) != 1 || atomic.LoadInt32(&drainDeferred) != 4 || atomic.LoadInt32(&drainHandled) != 0 {
+		t.Fatalf("unexpected Drain counts: total=%d claims=%d deferred=%d handled=%d",
+			drainCount, drainClaims, drainDeferred, drainHandled)
+	}
+
+	// Verify Pool.Run breaks out of its inner burst loop when started == 0 rather than spinning.
+	var runClaims, runDeferred, runHandled int32
+	runPool := &Pool[string]{
+		Concurrency: 4,
+		PerHost:     2,
+		Interval:    25 * time.Millisecond,
+		MaxInterval: 50 * time.Millisecond,
+		Breaker:     b,
+		Claim: func(ctx context.Context, n int) ([]string, error) {
+			atomic.AddInt32(&runClaims, 1)
+			out := make([]string, n)
+			for i := range out {
+				out[i] = "dead.example"
+			}
+			return out, nil
+		},
+		Host: func(s string) string { return s },
+		Handle: func(ctx context.Context, s string) error {
+			atomic.AddInt32(&runHandled, 1)
+			return nil
+		},
+		Deferred: func(ctx context.Context, s string, until time.Time) {
+			atomic.AddInt32(&runDeferred, 1)
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	runPool.Run(ctx)
+
+	claims := atomic.LoadInt32(&runClaims)
+	if claims == 0 || claims > 10 {
+		t.Fatalf("expected Pool.Run to poll without tight spinning on open breaker, got %d claim calls", claims)
+	}
+	if atomic.LoadInt32(&runHandled) != 0 {
+		t.Fatalf("expected 0 handled items for open breaker, got %d", runHandled)
+	}
+	if atomic.LoadInt32(&runDeferred) != claims*4 {
+		t.Fatalf("expected all claimed items deferred (%d), got %d", claims*4, runDeferred)
+	}
+}

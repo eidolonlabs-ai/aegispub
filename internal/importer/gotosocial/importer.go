@@ -803,27 +803,34 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		}
 		var recipients []string
 		recipSeen := map[string]bool{}
-		addRecip := func(id string) {
-			if id != "" && !recipSeen[id] {
+		addressedRecip := map[string]bool{}
+		addRecip := func(id string, addressed bool) {
+			if id == "" {
+				return
+			}
+			if addressed {
+				addressedRecip[id] = true
+			}
+			if !recipSeen[id] {
 				recipSeen[id] = true
 				recipients = append(recipients, id)
 			}
 		}
 		for _, id := range statusLocalRecipients[gtsStatusID] {
-			addRecip(id)
+			addRecip(id, true)
 		}
 		if inReplyToAcctID != "" {
 			if id, ok := gtsIDToLocalID[inReplyToAcctID]; ok {
-				addRecip(id)
+				addRecip(id, true)
 			}
 		}
 		if inReplyTo != "" {
 			if id, ok := uriToLocalActorID[inReplyTo]; ok {
-				addRecip(id)
+				addRecip(id, true)
 			}
 		}
 		for _, id := range repliedByLocals[uri] {
-			addRecip(id)
+			addRecip(id, false)
 		}
 		if len(recipients) == 0 {
 			continue
@@ -859,7 +866,7 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 				Visibility:        vis,
 				InReplyToURI:      inReplyTo,
 				ConversationURI:   convURI,
-				DirectlyAddressed: true,
+				DirectlyAddressed: vis == "direct" || addressedRecip[recipID],
 				ContentHTML:       cleanHTML,
 				ContentText:       plain,
 				SummaryCW:         cw,

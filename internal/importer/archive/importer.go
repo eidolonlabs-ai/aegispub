@@ -245,6 +245,8 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 		var outboxDoc map[string]any
 		if err := json.Unmarshal(rawOutbox, &outboxDoc); err == nil {
 			items := extractItems(outboxDoc)
+			origIDToConvURI := map[string]string{}
+			origIDToBotHops := map[string]int{}
 			for _, rawItem := range items {
 				if opts.MaxNotes > 0 && rep.NotesImported >= opts.MaxNotes {
 					break
@@ -272,9 +274,15 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 				}
 				noteID := uuid.NewString()
 				noteURI := cfg.NoteURI(actor.Handle, noteID)
-				if origID, _ := noteObj["id"].(string); origID != "" {
+				origID, _ := noteObj["id"].(string)
+				origID = strings.TrimSpace(origID)
+				if origID != "" {
 					// Keep deterministic local URI per imported note if not colliding; preserve original in raw JSON.
 					if existing, err := dst.GetNoteByURI(ctx, origID); err == nil && existing != nil {
+						if existing.ConversationURI != "" {
+							origIDToConvURI[origID] = existing.ConversationURI
+						}
+						origIDToBotHops[origID] = existing.BotHopCount
 						rep.NotesSkipped++
 						continue
 					}
@@ -287,7 +295,37 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 				}
 				summaryCW, _ := noteObj["summary"].(string)
 				inReplyTo, _ := noteObj["inReplyTo"].(string)
+				inReplyTo = strings.TrimSpace(inReplyTo)
 				mentions := extractMentions(contentText)
+
+				convURI, _ := noteObj["context"].(string)
+				convURI = strings.TrimSpace(convURI)
+				if convURI == "" {
+					convURI, _ = noteObj["conversation"].(string)
+					convURI = strings.TrimSpace(convURI)
+				}
+				if convURI == "" {
+					if inReplyTo != "" {
+						if parentConv, ok := origIDToConvURI[inReplyTo]; ok && parentConv != "" {
+							convURI = parentConv
+						} else {
+							convURI = inReplyTo
+						}
+					} else {
+						convURI = noteURI
+					}
+				}
+
+				botHopCount := 0
+				if actor.Kind == "agent" {
+					botHopCount = 1
+					if inReplyTo != "" {
+						if parentHops, ok := origIDToBotHops[inReplyTo]; ok && parentHops > 0 {
+							botHopCount = parentHops + 1
+						}
+					}
+				}
+
 				atts := importArchiveAttachments(ctx, dst, cfg, ar, actor.ID, noteID, noteObj["attachment"])
 				if err := dst.CreateNote(ctx, &store.Note{
 					ID:                noteID,
@@ -297,19 +335,28 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					Direction:         "outbound",
 					Visibility:        vis,
 					InReplyToURI:      inReplyTo,
+					ConversationURI:   convURI,
+					DirectlyAddressed: vis == "direct" || len(mentions) > 0 || inReplyTo != "",
 					ContentHTML:       contentHTML,
 					ContentText:       contentText,
 					SummaryCW:         strings.TrimSpace(summaryCW),
 					Mentions:          mentions,
 					Attachments:       atts,
+					BotHopCount:       botHopCount,
 					SenderIsBot:       actor.Kind == "agent",
 					TrustTier:         "local",
 					SignatureVerified: true,
-					CreatedAt:         createdAt,
+					CreatedAt:         createdAt.UTC(),
 				}); err != nil {
 					rep.NotesSkipped++
 					continue
 				}
+				if origID != "" {
+					origIDToConvURI[origID] = convURI
+					origIDToBotHops[origID] = botHopCount
+				}
+				origIDToConvURI[noteURI] = convURI
+				origIDToBotHops[noteURI] = botHopCount
 				rep.NotesImported++
 				rep.AttachmentsImported += len(atts)
 			}

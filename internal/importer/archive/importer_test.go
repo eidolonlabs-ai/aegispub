@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/eidolonlabs-ai/aegispub/internal/config"
 	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
 	"github.com/eidolonlabs-ai/aegispub/internal/importer/archive"
+	"github.com/eidolonlabs-ai/aegispub/internal/store"
 	"github.com/eidolonlabs-ai/aegispub/internal/storetest"
 )
 
@@ -151,5 +153,161 @@ func TestArchiveImportZipAndDirectory(t *testing.T) {
 	notes, err := dst.ListPublicOutboxNotes(ctx, actor.ID, 10, 0)
 	if err != nil || len(notes) != 2 {
 		t.Fatalf("expected 2 public/unlisted notes in outbox, got %d err=%v", len(notes), err)
+	}
+}
+
+func TestArchiveImportConversationsDirectAddressingAndBotHops(t *testing.T) {
+	ctx := context.Background()
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 31)
+	}
+	sealer, err := crypto.NewSealer(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "https",
+		HostDomain:    "agents.example.com",
+		AccountDomain: "agents.example.com",
+	}
+
+	dir := t.TempDir()
+	actorJSON := `{
+		"id": "https://old.example/users/thread_bot",
+		"type": "Service",
+		"preferredUsername": "thread_bot",
+		"name": "Thread Bot"
+	}`
+	outboxJSON := `{
+		"type": "OrderedCollection",
+		"orderedItems": [
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/thread_bot/statuses/1",
+					"type": "Note",
+					"content": "<p>Root broadcast</p>",
+					"published": "2026-12-01T10:00:00-05:00"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/thread_bot/statuses/2",
+					"type": "Note",
+					"inReplyTo": "https://old.example/users/thread_bot/statuses/1",
+					"content": "<p>Self reply in thread</p>",
+					"published": "2026-12-01T10:05:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/thread_bot/statuses/3",
+					"type": "Note",
+					"context": "https://old.example/contexts/ctx-42",
+					"content": "<p>Explicit context post</p>",
+					"published": "2026-12-01T10:10:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/thread_bot/statuses/4",
+					"type": "Note",
+					"conversation": "tag:old.example,2026-12-01:conv=99",
+					"content": "<p>Explicit conversation post @alice@remote.example</p>",
+					"published": "2026-12-01T10:15:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://old.example/users/alice"],
+				"object": {
+					"id": "https://old.example/users/thread_bot/statuses/5",
+					"type": "Note",
+					"content": "<p>Direct message</p>",
+					"published": "2026-12-01T10:20:00Z"
+				}
+			}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "actor.json"), []byte(actorJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outbox.json"), []byte(outboxJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := archive.Import(ctx, dst, cfg, sealer, archive.Options{
+		Path:          dir,
+		SponsorID:     "sponsor-archive-conv",
+		IncludeDirect: true,
+	})
+	if err != nil {
+		t.Fatalf("archive.Import: %v", err)
+	}
+	if rep.NotesImported != 5 {
+		t.Fatalf("expected 5 imported notes, got %+v", rep)
+	}
+
+	actor, err := dst.GetActorByHandle(ctx, "thread_bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allNotes, err := dst.ListPublicOutboxNotes(ctx, actor.ID, 10, 0)
+	if err != nil || len(allNotes) != 4 {
+		t.Fatalf("expected 4 public notes, got %d err=%v", len(allNotes), err)
+	}
+	byText := map[string]*store.Note{}
+	for _, n := range allNotes {
+		byText[n.ContentText] = n
+	}
+
+	root := byText["Root broadcast"]
+	if root == nil {
+		t.Fatal("missing root broadcast note")
+	}
+	if root.ConversationURI != root.URI || root.DirectlyAddressed || root.BotHopCount != 1 {
+		t.Fatalf("unexpected root note: conv=%q uri=%q direct=%v hops=%d", root.ConversationURI, root.URI, root.DirectlyAddressed, root.BotHopCount)
+	}
+	if root.CreatedAt.Location() != time.UTC {
+		t.Fatalf("expected root CreatedAt in UTC, got %v", root.CreatedAt.Location())
+	}
+
+	reply := byText["Self reply in thread"]
+	if reply == nil {
+		t.Fatal("missing self reply note")
+	}
+	if reply.ConversationURI != root.URI || !reply.DirectlyAddressed || reply.BotHopCount != 2 {
+		t.Fatalf("unexpected reply note: conv=%q want=%q direct=%v hops=%d", reply.ConversationURI, root.URI, reply.DirectlyAddressed, reply.BotHopCount)
+	}
+
+	ctxNote := byText["Explicit context post"]
+	if ctxNote == nil || ctxNote.ConversationURI != "https://old.example/contexts/ctx-42" || ctxNote.DirectlyAddressed || ctxNote.BotHopCount != 1 {
+		t.Fatalf("unexpected context note: %+v", ctxNote)
+	}
+
+	convNote := byText["Explicit conversation post @alice@remote.example"]
+	if convNote == nil || convNote.ConversationURI != "tag:old.example,2026-12-01:conv=99" || !convNote.DirectlyAddressed {
+		t.Fatalf("unexpected conversation+mention note: %+v", convNote)
+	}
+
+	// Verify the direct message was also imported with DirectlyAddressed=true via ListConversations.
+	convs, err := dst.ListConversations(ctx, actor.ID, 10, time.Time{})
+	if err != nil {
+		t.Fatalf("ListConversations: %v", err)
+	}
+	if len(convs) < 3 {
+		t.Fatalf("expected at least 3 conversations (reply thread, mention, DM), got %d: %+v", len(convs), convs)
 	}
 }

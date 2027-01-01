@@ -153,17 +153,17 @@ func (p *Pool[T]) runHandle(ctx context.Context, item T, host string) (err error
 	return p.Handle(ctx, item)
 }
 
-// dispatch claims up to the free capacity and starts workers. It returns the number claimed.
-func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
+// dispatch claims up to the free capacity and starts workers. It returns the number claimed and started.
+func (p *Pool[T]) dispatch(ctx context.Context) (claimed int, started int, err error) {
 	freeGlobal := cap(p.sem) - len(p.sem)
 	freeClaim := cap(p.claimSem) - len(p.claimSem)
 	toClaim := min(freeGlobal, freeClaim)
 	if toClaim <= 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	items, err := p.Claim(ctx, toClaim)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	for _, item := range items {
 		host := ""
@@ -178,6 +178,7 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 		}
 		p.claimSem <- struct{}{}
 		p.wg.Add(1)
+		started++
 		go func(item T, host string) {
 			defer func() {
 				<-p.claimSem
@@ -239,7 +240,7 @@ func (p *Pool[T]) dispatch(ctx context.Context) (int, error) {
 			}
 		}(item, host)
 	}
-	return len(items), nil
+	return len(items), started, nil
 }
 
 // Run claims and processes items until ctx is cancelled (using adaptive backoff when idle),
@@ -273,7 +274,7 @@ func (p *Pool[T]) Run(ctx context.Context) {
 			if free <= 0 {
 				break
 			}
-			n, err := p.dispatch(ctx)
+			n, started, err := p.dispatch(ctx)
 			if err != nil {
 				if ctx.Err() == nil && time.Since(lastClaimErrLog) >= 30*time.Second {
 					slog.ErrorContext(ctx, "job pool claim failed", "error", err.Error())
@@ -281,10 +282,10 @@ func (p *Pool[T]) Run(ctx context.Context) {
 				}
 				break
 			}
-			if n > 0 {
+			if started > 0 {
 				claimedAny = true
 			}
-			if n == 0 || n < free {
+			if started == 0 || n < free || ctx.Err() != nil {
 				break
 			}
 		}
@@ -310,20 +311,24 @@ func (p *Pool[T]) Drain(ctx context.Context) (int, error) {
 	p.init()
 	total := 0
 	for {
-		n, err := p.dispatch(ctx)
+		n, started, err := p.dispatch(ctx)
 		total += n
 		if err != nil {
 			p.wg.Wait()
 			return total, err
 		}
-		if n == 0 {
+		if started == 0 {
 			p.wg.Wait()
+			if n > 0 {
+				// All claimed items were immediately deferred by an open breaker; stop instead of spinning.
+				return total, nil
+			}
 			// Work finishing may have enqueued nothing new for this pool; one more look then stop.
-			if n2, err := p.dispatch(ctx); err != nil || n2 == 0 {
+			n2, started2, err := p.dispatch(ctx)
+			total += n2
+			if err != nil || n2 == 0 || started2 == 0 {
 				p.wg.Wait()
-				return total + n2, err
-			} else {
-				total += n2
+				return total, err
 			}
 		}
 	}
@@ -354,7 +359,7 @@ func (b *Breaker) OpenUntil(host string) (time.Time, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.state[host]
-	if !ok || st.openUntil.IsZero() || time.Now().After(st.openUntil) {
+	if !ok || st.openUntil.IsZero() || time.Now().UTC().After(st.openUntil) {
 		return time.Time{}, false
 	}
 	return st.openUntil, true
@@ -362,7 +367,7 @@ func (b *Breaker) OpenUntil(host string) (time.Time, bool) {
 
 // Sweep removes expired open-breaker and stale sub-threshold records so host failure tracking stays bounded.
 func (b *Breaker) Sweep() {
-	now := time.Now()
+	now := time.Now().UTC()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ttl := max(b.max, 10*time.Minute)
@@ -386,7 +391,7 @@ func (b *Breaker) Success(host string) {
 
 // Failure records a transient failure for host.
 func (b *Breaker) Failure(host string) {
-	now := time.Now()
+	now := time.Now().UTC()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.state[host]
