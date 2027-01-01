@@ -322,6 +322,8 @@ func (p *Pool[T]) Run(ctx context.Context) {
 			if zeroStartTicks <= maxRunZeroStartTicks {
 				keepFastPoll = true
 			}
+		} else {
+			zeroStartTicks = 0
 		}
 		if keepFastPoll {
 			curInterval = p.Interval

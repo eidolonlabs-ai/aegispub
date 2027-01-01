@@ -326,7 +326,13 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					convURI, _ = noteObj["conversation"].(string)
 					convURI = strings.TrimSpace(convURI)
 				}
-				if convURI == "" {
+				if convURI != "" {
+					if origID != "" && convURI == origID {
+						convURI = noteURI
+					} else if mapped, ok := origIDToNewURI[convURI]; ok && mapped != "" {
+						convURI = mapped
+					}
+				} else {
 					if inReplyTo != "" {
 						if parentConv, ok := origIDToConvURI[inReplyTo]; ok && parentConv != "" {
 							convURI = parentConv

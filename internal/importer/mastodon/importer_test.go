@@ -569,3 +569,142 @@ func TestMastodonImportNumericStatusOrderAndIdempotentReimport(t *testing.T) {
 		t.Fatalf("expected 2 local inbox deliveries for aria (1001 and backfilled 1002), got %d: %+v", len(ariaInbox), ariaInbox)
 	}
 }
+
+func TestMastodonImportPreservesMediaAttachmentOrder(t *testing.T) {
+	ctx := context.Background()
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 51)
+	}
+	sealer, err := crypto.NewSealer(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "https",
+		HostDomain:    "social.example.com",
+		AccountDomain: "social.example.com",
+	}
+
+	src, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	schema := `
+	CREATE TABLE accounts (
+		id BIGINT PRIMARY KEY,
+		username TEXT NOT NULL,
+		domain TEXT,
+		uri TEXT,
+		display_name TEXT,
+		note TEXT,
+		actor_type TEXT,
+		locked BOOLEAN NOT NULL DEFAULT false,
+		private_key TEXT,
+		public_key TEXT,
+		inbox_url TEXT,
+		shared_inbox_url TEXT,
+		fields TEXT,
+		also_known_as TEXT,
+		avatar_file_name TEXT,
+		suspended_at TIMESTAMP,
+		created_at TIMESTAMP
+	);
+	CREATE TABLE follows (
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		target_account_id BIGINT NOT NULL,
+		uri TEXT
+	);
+	CREATE TABLE statuses (
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		uri TEXT,
+		text TEXT,
+		spoiler_text TEXT,
+		visibility INTEGER NOT NULL DEFAULT 0,
+		reblog_of_id BIGINT,
+		deleted_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE media_attachments (
+		id BIGINT PRIMARY KEY,
+		status_id BIGINT,
+		file_file_name TEXT,
+		description TEXT
+	);`
+	if _, err := src.ExecContext(ctx, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	ariaPriv, ariaPub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.ExecContext(ctx, `
+		INSERT INTO accounts (id, username, domain, display_name, actor_type, private_key, public_key)
+		VALUES (42, 'aria', NULL, 'Aria Bot', 'Service', $1, $2)`, ariaPriv, ariaPub); err != nil {
+		t.Fatal(err)
+	}
+	const statusURI = "https://social.example.com/users/aria/statuses/9001"
+	if _, err := src.ExecContext(ctx, `
+		INSERT INTO statuses (id, account_id, uri, text, spoiler_text, visibility, created_at)
+		VALUES (9001, 42, $1, 'Gallery post', '', 0, $2)`, statusURI, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// Insert media attachments out of ID order (300, 100, 200) to verify ORDER BY id ASC.
+	if _, err := src.ExecContext(ctx, `
+		INSERT INTO media_attachments (id, status_id, file_file_name, description) VALUES
+		(300, 9001, 'img3.png', 'third'),
+		(100, 9001, 'img1.png', 'first'),
+		(200, 9001, 'img2.png', 'second')`); err != nil {
+		t.Fatal(err)
+	}
+
+	storageDir := t.TempDir()
+	pngBytes, _ := base64.StdEncoding.DecodeString(tinyPNG)
+	for _, m := range []struct {
+		dir, file string
+	}{
+		{"000/000/100", "img1.png"},
+		{"000/000/200", "img2.png"},
+		{"000/000/300", "img3.png"},
+	} {
+		p := filepath.Join(storageDir, "media_attachments", "files", m.dir, "original", m.file)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, pngBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep, err := mastodon.ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, mastodon.Options{
+		DefaultSponsorID: "sponsor-masto-media",
+		StorageDir:       storageDir,
+	})
+	if err != nil {
+		t.Fatalf("mastodon import: %v", err)
+	}
+	if rep.AttachmentsImported != 3 {
+		t.Fatalf("expected 3 attachments imported, got %+v", rep)
+	}
+	note, err := dst.GetNoteByURI(ctx, statusURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(note.Attachments) != 3 {
+		t.Fatalf("expected 3 attachments on note, got %d", len(note.Attachments))
+	}
+	wantAlt := []string{"first", "second", "third"}
+	for i, want := range wantAlt {
+		if note.Attachments[i].AltText != want {
+			t.Fatalf("attachment[%d].AltText = %q, want %q (all=%+v)", i, note.Attachments[i].AltText, want, note.Attachments)
+		}
+	}
+}

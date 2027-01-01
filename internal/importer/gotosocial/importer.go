@@ -894,7 +894,8 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 		mRows, err := src.QueryContext(ctx, `
 			SELECT status_id, COALESCE(file_path, ''), COALESCE(description, '')
 			FROM media_attachments
-			WHERE status_id IS NOT NULL AND status_id != '' AND COALESCE(file_path, '') != ''`)
+			WHERE status_id IS NOT NULL AND status_id != '' AND COALESCE(file_path, '') != ''
+			ORDER BY created_at ASC, id ASC`)
 		if err == nil {
 			storageRoot := filepath.Clean(opts.StorageDir)
 			byNote := map[string][]store.NoteAttachment{}

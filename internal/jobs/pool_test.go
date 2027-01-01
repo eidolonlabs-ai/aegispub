@@ -614,3 +614,132 @@ func TestPoolDrainAndRunSweepPastOpenBreakerBacklogToHealthyHosts(t *testing.T) 
 		t.Fatalf("expected %d healthy.example jobs handled in Run, got %d", healthyRunCount, runHealthyHandled)
 	}
 }
+
+func TestPoolRunResetsZeroStartTicksAfterIdle(t *testing.T) {
+	b := NewBreaker(1, time.Minute, time.Hour)
+	b.Failure("dead.example")
+	if _, open := b.OpenUntil("dead.example"); !open {
+		t.Fatal("expected dead.example breaker to be open")
+	}
+
+	const conc = 4
+	var mu sync.Mutex
+	phase := 1
+	phase1Claims := 0
+	phase1Exhausted := make(chan struct{})
+	phase2IdleSeen := make(chan struct{})
+	phase3DeadRemaining := 44 * conc // requires 6 ticks at maxRunZeroStartBatches=8
+	phase3HealthyPending := 2
+	phase3Done := make(chan struct{})
+
+	p := &Pool[string]{
+		Concurrency: conc,
+		PerHost:     2,
+		Interval:    15 * time.Millisecond,
+		MaxInterval: 400 * time.Millisecond,
+		Breaker:     b,
+		Claim: func(ctx context.Context, n int) ([]string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch phase {
+			case 1:
+				phase1Claims++
+				// Exhaust maxRunZeroStartTicks (8) ticks * maxRunZeroStartBatches (8) batches = 64 claims,
+				// plus 1 more tick to exceed maxRunZeroStartTicks.
+				if phase1Claims == (maxRunZeroStartTicks+1)*maxRunZeroStartBatches {
+					phase = 2
+					close(phase1Exhausted)
+				}
+				out := make([]string, n)
+				for i := range out {
+					out[i] = "dead.example"
+				}
+				return out, nil
+			case 2:
+				select {
+				case <-phase2IdleSeen:
+				default:
+					close(phase2IdleSeen)
+				}
+				return nil, nil
+			case 3:
+				var out []string
+				for len(out) < n && phase3DeadRemaining > 0 {
+					out = append(out, "dead.example")
+					phase3DeadRemaining--
+				}
+				for len(out) < n && phase3HealthyPending > 0 {
+					out = append(out, "healthy.example")
+					phase3HealthyPending--
+				}
+				return out, nil
+			default:
+				return nil, nil
+			}
+		},
+		Host: func(s string) string { return s },
+		Handle: func(ctx context.Context, s string) error {
+			if s == "healthy.example" {
+				mu.Lock()
+				if phase == 3 && phase3HealthyPending == 0 {
+					select {
+					case <-phase3Done:
+					default:
+						close(phase3Done)
+					}
+				}
+				mu.Unlock()
+			}
+			return nil
+		},
+		Deferred: func(ctx context.Context, s string, until time.Time) {},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		p.Run(ctx)
+		close(runDone)
+	}()
+
+	select {
+	case <-phase1Exhausted:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-runDone
+		t.Fatal("timed out waiting for phase 1 open-breaker sweep to exhaust zeroStartTicks")
+	}
+
+	select {
+	case <-phase2IdleSeen:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-runDone
+		t.Fatal("timed out waiting for phase 2 idle tick")
+	}
+
+	// Give the idle tick a moment to finish updating zeroStartTicks=0 and enter timer wait,
+	// then start phase 3 and wake the pool. With zeroStartTicks reset, 6 fast ticks at 15ms take ~75-120ms;
+	// without the reset, exponential backoff (15+30+60+120+240ms = 465ms+) would exceed the deadline.
+	time.Sleep(10 * time.Millisecond)
+	mu.Lock()
+	phase = 3
+	mu.Unlock()
+	start := time.Now()
+	p.Wake()
+
+	select {
+	case <-phase3Done:
+		elapsed := time.Since(start)
+		if elapsed > 300*time.Millisecond {
+			t.Errorf("phase 3 took %v (>300ms), suggesting zeroStartTicks was not reset after idle", elapsed)
+		}
+	case <-time.After(350 * time.Millisecond):
+		cancel()
+		<-runDone
+		t.Fatal("phase 3 did not complete within 350ms; zeroStartTicks was likely not reset after idle")
+	}
+
+	cancel()
+	<-runDone
+}

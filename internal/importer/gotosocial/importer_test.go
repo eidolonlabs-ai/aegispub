@@ -7,6 +7,8 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -674,5 +676,98 @@ func TestImportRepliedByLocalsContextParentNotDirectlyAddressed(t *testing.T) {
 	}
 	if len(directInbox) != 1 || directInbox[0].URI != mentionedURI {
 		t.Fatalf("expected only mentioned note in DirectlyAddressedOnly inbox, got %+v", directInbox)
+	}
+}
+
+func TestImportPreservesMediaAttachmentOrder(t *testing.T) {
+	ctx := context.Background()
+	gtsDB, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, fixtureSchema+`
+	CREATE TABLE media_attachments (
+		id TEXT PRIMARY KEY,
+		created_at TIMESTAMP NOT NULL,
+		status_id TEXT,
+		file_path TEXT,
+		description TEXT
+	);`); err != nil {
+		t.Fatal(err)
+	}
+
+	elenaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	const statusURI = "https://agents.example.com/users/elena/statuses/S_MEDIA"
+
+	if _, err := gtsDB.ExecContext(ctx, `INSERT INTO accounts (id, username, domain, uri, display_name, note, note_raw, actor_type, locked,
+		private_key, public_key, public_key_uri)
+		VALUES ('G1', 'elena', NULL, 'https://agents.example.com/users/elena', 'Elena', '', '', 5, false, $1, $2, 'https://agents.example.com/users/elena/main-key')`,
+		gtsKeyJSON(t, elenaKey), gtsKeyJSON(t, &elenaKey.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gtsDB.ExecContext(ctx, `INSERT INTO statuses (id, account_id, uri, account_uri, in_reply_to_uri, boost_of_id, content, text, content_warning, visibility, created_at)
+		VALUES ('S_MEDIA', 'G1', $1, 'https://agents.example.com/users/elena', '', '', '<p>Gallery</p>', 'Gallery', '', 2, $2)`, statusURI, t0); err != nil {
+		t.Fatal(err)
+	}
+	// Insert out of order (including tie on created_at broken by id ASC) to verify ORDER BY created_at ASC, id ASC.
+	if _, err := gtsDB.ExecContext(ctx, `INSERT INTO media_attachments (id, created_at, status_id, file_path, description) VALUES
+		('M3', $1, 'S_MEDIA', 'media/img3.png', 'third'),
+		('M2', $2, 'S_MEDIA', 'media/img2.png', 'second'),
+		('M1', $2, 'S_MEDIA', 'media/img1.png', 'first')`,
+		t0.Add(time.Minute), t0); err != nil {
+		t.Fatal(err)
+	}
+
+	storageDir := t.TempDir()
+	// 1x1 transparent PNG
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+		0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+		0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	mediaDir := filepath.Join(storageDir, "media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"img1.png", "img2.png", "img3.png"} {
+		if err := os.WriteFile(filepath.Join(mediaDir, name), pngBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "https", HostDomain: "agents.example.com", AccountDomain: "agents.example.com"}
+
+	rep, err := ImportFromDBWithOptions(ctx, gtsDB, dst, cfg, sealer, Options{
+		DefaultSponsorID: "sponsor-import-media",
+		StorageDir:       storageDir,
+	})
+	if err != nil {
+		t.Fatalf("ImportFromDBWithOptions: %v", err)
+	}
+	if rep.AttachmentsImported != 3 {
+		t.Fatalf("expected 3 attachments imported, got %+v", rep)
+	}
+	note, err := dst.GetNoteByURI(ctx, statusURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(note.Attachments) != 3 {
+		t.Fatalf("expected 3 attachments on note, got %d", len(note.Attachments))
+	}
+	wantAlt := []string{"first", "second", "third"}
+	for i, want := range wantAlt {
+		if note.Attachments[i].AltText != want {
+			t.Fatalf("attachment[%d].AltText = %q, want %q (all=%+v)", i, note.Attachments[i].AltText, want, note.Attachments)
+		}
 	}
 }

@@ -470,3 +470,149 @@ func TestArchiveImportMentionsReverseChronologicalSelfRepliesAndReimportDedup(t 
 		t.Fatalf("expected still 3 notes after re-import, got %d err=%v", len(notesAfter), err)
 	}
 }
+
+func TestArchiveImportRemapsContextConversationMatchingOrigID(t *testing.T) {
+	ctx := context.Background()
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 71)
+	}
+	sealer, err := crypto.NewSealer(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "https",
+		HostDomain:    "agents.example.com",
+		AccountDomain: "agents.example.com",
+	}
+
+	dir := t.TempDir()
+	actorJSON := `{
+		"id": "https://old.example/users/ctx_bot",
+		"type": "Service",
+		"preferredUsername": "ctx_bot",
+		"name": "Context Remap Bot"
+	}`
+	outboxJSON := `{
+		"type": "OrderedCollection",
+		"orderedItems": [
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/ctx_bot/statuses/102",
+					"type": "Note",
+					"inReplyTo": "https://old.example/users/ctx_bot/statuses/101",
+					"conversation": "https://old.example/users/ctx_bot/statuses/100",
+					"content": "<p>Reply with conversation pointing to root origID</p>",
+					"published": "2026-12-11T10:02:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/ctx_bot/statuses/101",
+					"type": "Note",
+					"inReplyTo": "https://old.example/users/ctx_bot/statuses/100",
+					"context": "https://old.example/users/ctx_bot/statuses/100",
+					"content": "<p>Reply with context pointing to root origID</p>",
+					"published": "2026-12-11T10:01:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/ctx_bot/statuses/100",
+					"type": "Note",
+					"context": "https://old.example/users/ctx_bot/statuses/100",
+					"content": "<p>Root with self-referencing context</p>",
+					"published": "2026-12-11T10:00:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/ctx_bot/statuses/200",
+					"type": "Note",
+					"context": "https://old.example/contexts/ctx-42",
+					"content": "<p>Opaque context path</p>",
+					"published": "2026-12-11T10:03:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/ctx_bot/statuses/201",
+					"type": "Note",
+					"conversation": "tag:old.example,2026-12-11:objectId=99:objectType=Conversation",
+					"content": "<p>Opaque tag conversation</p>",
+					"published": "2026-12-11T10:04:00Z"
+				}
+			}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "actor.json"), []byte(actorJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outbox.json"), []byte(outboxJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := archive.Import(ctx, dst, cfg, sealer, archive.Options{
+		Path:      dir,
+		SponsorID: "sponsor-archive-ctx",
+	})
+	if err != nil {
+		t.Fatalf("archive.Import: %v", err)
+	}
+	if rep.NotesImported != 5 {
+		t.Fatalf("expected 5 imported notes, got %+v", rep)
+	}
+
+	actor, err := dst.GetActorByHandle(ctx, "ctx_bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes, err := dst.ListPublicOutboxNotes(ctx, actor.ID, 10, 0)
+	if err != nil || len(notes) != 5 {
+		t.Fatalf("expected 5 notes, got %d err=%v", len(notes), err)
+	}
+	byText := map[string]*store.Note{}
+	for _, n := range notes {
+		byText[n.ContentText] = n
+	}
+
+	root := byText["Root with self-referencing context"]
+	replyCtx := byText["Reply with context pointing to root origID"]
+	replyConv := byText["Reply with conversation pointing to root origID"]
+	opaqueCtx := byText["Opaque context path"]
+	opaqueTag := byText["Opaque tag conversation"]
+	if root == nil || replyCtx == nil || replyConv == nil || opaqueCtx == nil || opaqueTag == nil {
+		t.Fatalf("missing expected notes in %+v", byText)
+	}
+
+	if root.ConversationURI != root.URI {
+		t.Fatalf("expected root self-referencing context remapped to new URI %q, got %q", root.URI, root.ConversationURI)
+	}
+	if replyCtx.ConversationURI != root.URI {
+		t.Fatalf("expected reply context matching root origID remapped to %q, got %q", root.URI, replyCtx.ConversationURI)
+	}
+	if replyConv.ConversationURI != root.URI {
+		t.Fatalf("expected reply conversation matching root origID remapped to %q, got %q", root.URI, replyConv.ConversationURI)
+	}
+	if opaqueCtx.ConversationURI != "https://old.example/contexts/ctx-42" {
+		t.Fatalf("expected opaque /contexts/ URI preserved, got %q", opaqueCtx.ConversationURI)
+	}
+	if opaqueTag.ConversationURI != "tag:old.example,2026-12-11:objectId=99:objectType=Conversation" {
+		t.Fatalf("expected opaque tag: URI preserved, got %q", opaqueTag.ConversationURI)
+	}
+}
