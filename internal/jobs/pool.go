@@ -243,6 +243,12 @@ func (p *Pool[T]) dispatch(ctx context.Context) (claimed int, started int, err e
 	return len(items), started, nil
 }
 
+const (
+	maxDrainZeroStartBatches = 64
+	maxRunZeroStartBatches   = 8
+	maxRunZeroStartTicks     = 8
+)
+
 // Run claims and processes items until ctx is cancelled (using adaptive backoff when idle),
 // then waits for in-flight work to finish cleanly.
 func (p *Pool[T]) Run(ctx context.Context) {
@@ -254,6 +260,7 @@ func (p *Pool[T]) Run(ctx context.Context) {
 	defer sweepTicker.Stop()
 
 	var lastClaimErrLog time.Time
+	zeroStartTicks := 0
 	for {
 		woke := false
 		select {
@@ -269,6 +276,8 @@ func (p *Pool[T]) Run(ctx context.Context) {
 		}
 
 		claimedAny := false
+		deferredFullBatch := false
+		zeroStartBatches := 0
 		for {
 			free := min(cap(p.sem)-len(p.sem), cap(p.claimSem)-len(p.claimSem))
 			if free <= 0 {
@@ -276,21 +285,45 @@ func (p *Pool[T]) Run(ctx context.Context) {
 			}
 			n, started, err := p.dispatch(ctx)
 			if err != nil {
+				deferredFullBatch = false
 				if ctx.Err() == nil && time.Since(lastClaimErrLog) >= 30*time.Second {
 					slog.ErrorContext(ctx, "job pool claim failed", "error", err.Error())
 					lastClaimErrLog = time.Now()
 				}
 				break
 			}
-			if started > 0 {
-				claimedAny = true
-			}
-			if started == 0 || n < free || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				break
 			}
+			if started > 0 {
+				claimedAny = true
+				deferredFullBatch = false
+				zeroStartBatches = 0
+				if n < free {
+					break
+				}
+				continue
+			}
+			deferredFullBatch = n == free && p.Deferred != nil
+			if deferredFullBatch {
+				zeroStartBatches++
+				if zeroStartBatches < maxRunZeroStartBatches {
+					continue
+				}
+			}
+			break
 		}
 
-		if woke || claimedAny || len(p.claimSem) > 0 {
+		keepFastPoll := woke || claimedAny || len(p.claimSem) > 0
+		if claimedAny {
+			zeroStartTicks = 0
+		} else if deferredFullBatch {
+			zeroStartTicks++
+			if zeroStartTicks <= maxRunZeroStartTicks {
+				keepFastPoll = true
+			}
+		}
+		if keepFastPoll {
 			curInterval = p.Interval
 		} else {
 			curInterval = min(curInterval*2, p.MaxInterval)
@@ -310,6 +343,7 @@ func (p *Pool[T]) Run(ctx context.Context) {
 func (p *Pool[T]) Drain(ctx context.Context) (int, error) {
 	p.init()
 	total := 0
+	zeroStartBatches := 0
 	for {
 		n, started, err := p.dispatch(ctx)
 		total += n
@@ -317,20 +351,37 @@ func (p *Pool[T]) Drain(ctx context.Context) (int, error) {
 			p.wg.Wait()
 			return total, err
 		}
-		if started == 0 {
-			p.wg.Wait()
-			if n > 0 {
-				// All claimed items were immediately deferred by an open breaker; stop instead of spinning.
-				return total, nil
-			}
-			// Work finishing may have enqueued nothing new for this pool; one more look then stop.
-			n2, started2, err := p.dispatch(ctx)
-			total += n2
-			if err != nil || n2 == 0 || started2 == 0 {
-				p.wg.Wait()
-				return total, err
-			}
+		if started > 0 {
+			zeroStartBatches = 0
+			continue
 		}
+		p.wg.Wait()
+		if n > 0 {
+			if p.Deferred != nil && zeroStartBatches < maxDrainZeroStartBatches && ctx.Err() == nil {
+				zeroStartBatches++
+				continue
+			}
+			// All claimed items were immediately deferred by an open breaker and either Deferred is nil
+			// or we reached the sweep cap; stop instead of spinning.
+			return total, nil
+		}
+		// Work finishing may have enqueued nothing new for this pool; one more look then stop.
+		n2, started2, err := p.dispatch(ctx)
+		total += n2
+		if err != nil || n2 == 0 {
+			p.wg.Wait()
+			return total, err
+		}
+		if started2 > 0 {
+			zeroStartBatches = 0
+			continue
+		}
+		p.wg.Wait()
+		if p.Deferred != nil && zeroStartBatches < maxDrainZeroStartBatches && ctx.Err() == nil {
+			zeroStartBatches++
+			continue
+		}
+		return total, nil
 	}
 }
 

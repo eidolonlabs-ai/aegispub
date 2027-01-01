@@ -201,6 +201,14 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 			CreatedAt:                 actorCreatedAt,
 		}
 		if err := dst.CreateActor(ctx, actor); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				if existing, gErr := dst.GetActorByHandle(ctx, handle); gErr == nil && existing != nil {
+					mastoIDToLocalID[r.mastoID] = existing.ID
+					mastoIDToHandle[r.mastoID] = existing.Handle
+					mastoIDIsAgent[r.mastoID] = existing.Kind == "agent"
+					handleToLocalID[existing.Handle] = existing.ID
+				}
+			}
 			rep.Skipped = append(rep.Skipped, handle+" (create: "+err.Error()+")")
 			continue
 		}
@@ -373,20 +381,20 @@ func ImportFromDBWithOptions(ctx context.Context, src *sql.DB, dst *store.Store,
 
 	inReplyToExpr := "''"
 	if hasColumn(ctx, src, "statuses", "in_reply_to_id") {
-		inReplyToExpr = "COALESCE(CAST(in_reply_to_id AS TEXT), '')"
+		inReplyToExpr = "COALESCE(CAST(s.in_reply_to_id AS TEXT), '')"
 	}
 	inReplyToAcctExpr := "''"
 	if hasColumn(ctx, src, "statuses", "in_reply_to_account_id") {
-		inReplyToAcctExpr = "COALESCE(CAST(in_reply_to_account_id AS TEXT), '')"
+		inReplyToAcctExpr = "COALESCE(CAST(s.in_reply_to_account_id AS TEXT), '')"
 	}
 
 	sRows, err := src.QueryContext(ctx, `
-		SELECT CAST(id AS TEXT), CAST(account_id AS TEXT), COALESCE(uri, ''),
+		SELECT CAST(s.id AS TEXT), CAST(s.account_id AS TEXT), COALESCE(s.uri, ''),
 		       `+inReplyToExpr+`, `+inReplyToAcctExpr+`,
-		       COALESCE(text, ''), COALESCE(spoiler_text, ''), visibility, created_at
-		FROM statuses
-		WHERE reblog_of_id IS NULL AND deleted_at IS NULL
-		ORDER BY id ASC`)
+		       COALESCE(s.text, ''), COALESCE(s.spoiler_text, ''), s.visibility, s.created_at
+		FROM statuses s
+		WHERE s.reblog_of_id IS NULL AND s.deleted_at IS NULL
+		ORDER BY s.id ASC`)
 	if err == nil {
 		for sRows.Next() {
 			var stID, accID, uri, inReplyToID, inReplyToAcctID, text, cw string

@@ -22,10 +22,12 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,10 +48,11 @@ const (
 )
 
 var (
-	tagRE      = regexp.MustCompile(`<[^>]+>`)
-	blockTagRE = regexp.MustCompile(`(?i)</?(?:p|div|br|li|blockquote|h[1-6])\b[^>]*>`)
-	multiSpace = regexp.MustCompile(`[ \t\r\n]+`)
-	mentionRE  = regexp.MustCompile(`@([a-zA-Z0-9_.-]+)@([a-zA-Z0-9.-]+)`)
+	tagRE       = regexp.MustCompile(`<[^>]+>`)
+	blockTagRE  = regexp.MustCompile(`(?i)</?(?:p|div|br|li|blockquote|h[1-6])\b[^>]*>`)
+	multiSpace  = regexp.MustCompile(`[ \t\r\n]+`)
+	inlineURLRE = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	mentionRE   = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./@-])(@[a-zA-Z0-9_.-]+@[a-zA-Z0-9.:-]+)`)
 )
 
 // Options configures an ActivityPub archive import.
@@ -244,7 +247,8 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 	if rawOutbox, err := ar.ReadFile("outbox.json", maxJSONBytes); err == nil && len(rawOutbox) > 0 {
 		var outboxDoc map[string]any
 		if err := json.Unmarshal(rawOutbox, &outboxDoc); err == nil {
-			items := extractItems(outboxDoc)
+			items := orderArchiveItems(extractItems(outboxDoc))
+			origIDToNewURI := map[string]string{}
 			origIDToConvURI := map[string]string{}
 			origIDToBotHops := map[string]int{}
 			for _, rawItem := range items {
@@ -272,31 +276,49 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					rep.NotesSkipped++
 					continue
 				}
-				noteID := uuid.NewString()
-				noteURI := cfg.NoteURI(actor.Handle, noteID)
 				origID, _ := noteObj["id"].(string)
 				origID = strings.TrimSpace(origID)
+				noteID := uuid.NewString()
 				if origID != "" {
-					// Keep deterministic local URI per imported note if not colliding; preserve original in raw JSON.
-					if existing, err := dst.GetNoteByURI(ctx, origID); err == nil && existing != nil {
+					noteID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(actor.ID+"\x00"+origID)).String()
+				}
+				noteURI := cfg.NoteURI(actor.Handle, noteID)
+				if origID != "" {
+					var existing *store.Note
+					if n, err := dst.GetNoteByURI(ctx, noteURI); err == nil && n != nil {
+						existing = n
+					} else if origID != noteURI {
+						if n, err := dst.GetNoteByURI(ctx, origID); err == nil && n != nil {
+							existing = n
+						}
+					}
+					if existing != nil {
+						origIDToNewURI[origID] = existing.URI
 						if existing.ConversationURI != "" {
 							origIDToConvURI[origID] = existing.ConversationURI
+							origIDToConvURI[existing.URI] = existing.ConversationURI
 						}
 						origIDToBotHops[origID] = existing.BotHopCount
+						origIDToBotHops[existing.URI] = existing.BotHopCount
 						rep.NotesSkipped++
 						continue
 					}
 				}
 				createdAt := time.Now().UTC()
-				if pub, _ := noteObj["published"].(string); pub != "" {
-					if t, err := time.Parse(time.RFC3339, pub); err == nil {
+				if pub, _ := noteObj["published"].(string); strings.TrimSpace(pub) != "" {
+					if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(pub)); err == nil {
 						createdAt = t.UTC()
 					}
 				}
 				summaryCW, _ := noteObj["summary"].(string)
-				inReplyTo, _ := noteObj["inReplyTo"].(string)
-				inReplyTo = strings.TrimSpace(inReplyTo)
-				mentions := extractMentions(contentText)
+				rawInReplyTo := extractURIString(noteObj["inReplyTo"])
+				inReplyTo := rawInReplyTo
+				if rawInReplyTo != "" {
+					if mappedURI, ok := origIDToNewURI[rawInReplyTo]; ok && mappedURI != "" {
+						inReplyTo = mappedURI
+					}
+				}
+				mentions := extractNoteMentions(contentText, noteObj["tag"])
 
 				convURI, _ := noteObj["context"].(string)
 				convURI = strings.TrimSpace(convURI)
@@ -307,6 +329,8 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 				if convURI == "" {
 					if inReplyTo != "" {
 						if parentConv, ok := origIDToConvURI[inReplyTo]; ok && parentConv != "" {
+							convURI = parentConv
+						} else if parentConv, ok := origIDToConvURI[rawInReplyTo]; ok && parentConv != "" {
 							convURI = parentConv
 						} else {
 							convURI = inReplyTo
@@ -321,6 +345,8 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					botHopCount = 1
 					if inReplyTo != "" {
 						if parentHops, ok := origIDToBotHops[inReplyTo]; ok && parentHops > 0 {
+							botHopCount = parentHops + 1
+						} else if parentHops, ok := origIDToBotHops[rawInReplyTo]; ok && parentHops > 0 {
 							botHopCount = parentHops + 1
 						}
 					}
@@ -352,6 +378,7 @@ func Import(ctx context.Context, dst *store.Store, cfg *config.Config, sealer *c
 					continue
 				}
 				if origID != "" {
+					origIDToNewURI[origID] = noteURI
 					origIDToConvURI[origID] = convURI
 					origIDToBotHops[origID] = botHopCount
 				}
@@ -560,16 +587,172 @@ func stripHTML(s string) string {
 	return strings.TrimSpace(multiSpace.ReplaceAllString(s, " "))
 }
 
-func extractMentions(text string) []string {
-	matches := mentionRE.FindAllString(text, -1)
+func extractNoteMentions(contentText string, rawTag any) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, m := range matches {
-		low := strings.ToLower(m)
-		if !seen[low] {
-			seen[low] = true
-			out = append(out, low)
+	addCanon := func(raw string) {
+		if len(out) >= 64 {
+			return
 		}
+		clean := trimTrailingMentionPunct(raw)
+		if clean == "" {
+			return
+		}
+		ph, err := governance.ParseFediverseHandle(clean)
+		if err != nil {
+			return
+		}
+		canon := ph.Canonical()
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+
+	for _, tm := range collectTagMaps(rawTag) {
+		typ, _ := tm["type"].(string)
+		if !strings.EqualFold(strings.TrimSpace(typ), "Mention") {
+			continue
+		}
+		name, _ := tm["name"].(string)
+		cleanName := trimTrailingMentionPunct(name)
+		if cleanName != "" {
+			if ph, err := governance.ParseFediverseHandle(cleanName); err == nil {
+				addCanon(ph.Canonical())
+				continue
+			}
+			bare := strings.TrimPrefix(cleanName, "@")
+			if bare != "" && !strings.Contains(bare, "@") {
+				if href, _ := tm["href"].(string); strings.TrimSpace(href) != "" {
+					if u, err := url.Parse(strings.TrimSpace(href)); err == nil && u.Host != "" {
+						addCanon("@" + bare + "@" + u.Host)
+						continue
+					}
+				}
+			}
+		}
+	}
+
+	cleanedText := inlineURLRE.ReplaceAllString(contentText, " ")
+	for _, sm := range mentionRE.FindAllStringSubmatch(cleanedText, -1) {
+		if len(sm) >= 2 {
+			addCanon(sm[1])
+		}
+	}
+	return out
+}
+
+func trimTrailingMentionPunct(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), ".,;:!?)]}>\"'")
+}
+
+func collectTagMaps(v any) []map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		return []map[string]any{x}
+	case []any:
+		out := make([]map[string]any, 0, len(x))
+		for _, item := range x {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func extractURIString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		if id, _ := x["id"].(string); id != "" {
+			return strings.TrimSpace(id)
+		}
+	}
+	return ""
+}
+
+func parseItemPublished(rawItem any) (time.Time, bool) {
+	m, ok := rawItem.(map[string]any)
+	if !ok {
+		return time.Time{}, false
+	}
+	if noteObj := unwrapNoteObject(m); noteObj != nil {
+		if pub, _ := noteObj["published"].(string); strings.TrimSpace(pub) != "" {
+			if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(pub)); err == nil {
+				return t.UTC(), true
+			}
+		}
+	}
+	if pub, _ := m["published"].(string); strings.TrimSpace(pub) != "" {
+		if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(pub)); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// orderArchiveItems sorts archive items chronologically (oldest first by published timestamp,
+// preserving relative order on ties) and ensures in-archive parents precede replies even when
+// timestamps tie or suffer clock skew.
+func orderArchiveItems(items []any) []any {
+	if len(items) <= 1 {
+		return items
+	}
+	sorted := make([]any, len(items))
+	copy(sorted, items)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		ti, okI := parseItemPublished(sorted[i])
+		tj, okJ := parseItemPublished(sorted[j])
+		if okI != okJ {
+			return okI
+		}
+		if !okI {
+			return false
+		}
+		return ti.Before(tj)
+	})
+
+	idxByOrigID := make(map[string]int, len(sorted))
+	inReplyTos := make([]string, len(sorted))
+	for idx, rawItem := range sorted {
+		m, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		noteObj := unwrapNoteObject(m)
+		if noteObj == nil {
+			continue
+		}
+		if origID, _ := noteObj["id"].(string); strings.TrimSpace(origID) != "" {
+			origID = strings.TrimSpace(origID)
+			if _, exists := idxByOrigID[origID]; !exists {
+				idxByOrigID[origID] = idx
+			}
+		}
+		inReplyTos[idx] = extractURIString(noteObj["inReplyTo"])
+	}
+
+	out := make([]any, 0, len(sorted))
+	state := make([]uint8, len(sorted)) // 0=unvisited, 1=visiting, 2=visited
+	var visit func(int)
+	visit = func(idx int) {
+		if state[idx] != 0 {
+			return
+		}
+		state[idx] = 1
+		if parentID := inReplyTos[idx]; parentID != "" {
+			if pIdx, ok := idxByOrigID[parentID]; ok && state[pIdx] == 0 {
+				visit(pIdx)
+			}
+		}
+		state[idx] = 2
+		out = append(out, sorted[idx])
+	}
+	for idx := range sorted {
+		visit(idx)
 	}
 	return out
 }

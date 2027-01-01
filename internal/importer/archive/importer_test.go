@@ -311,3 +311,162 @@ func TestArchiveImportConversationsDirectAddressingAndBotHops(t *testing.T) {
 		t.Fatalf("expected at least 3 conversations (reply thread, mention, DM), got %d: %+v", len(convs), convs)
 	}
 }
+
+func TestArchiveImportMentionsReverseChronologicalSelfRepliesAndReimportDedup(t *testing.T) {
+	ctx := context.Background()
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 61)
+	}
+	sealer, err := crypto.NewSealer(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "https",
+		HostDomain:    "agents.example.com",
+		AccountDomain: "agents.example.com",
+	}
+
+	dir := t.TempDir()
+	actorJSON := `{
+		"id": "https://old.example/users/rev_bot",
+		"type": "Service",
+		"preferredUsername": "rev_bot",
+		"name": "Reverse Export Bot"
+	}`
+	// Reverse-chronological orderedItems (30 -> 20 -> 10) plus:
+	// - tag Mention array & single map
+	// - trailing sentence period punctuation ("Hi @alice@remote.example.")
+	// - invalid handle ("@bad@-invalid-.example") rejected by ParseFediverseHandle
+	outboxJSON := `{
+		"type": "OrderedCollection",
+		"orderedItems": [
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/rev_bot/statuses/30",
+					"type": "Note",
+					"inReplyTo": "https://old.example/users/rev_bot/statuses/20",
+					"content": "<p>Nested self-reply at end of thread</p>",
+					"published": "2026-12-10T10:00:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/rev_bot/statuses/20",
+					"type": "Note",
+					"inReplyTo": "https://old.example/users/rev_bot/statuses/10",
+					"content": "<p><span class=\"h-card\"><a href=\"https://fourth.example/@dave\" class=\"u-url mention\">@<span>dave</span></a></span> middle self-reply</p>",
+					"tag": {"type": "Mention", "href": "https://fourth.example/users/dave", "name": "@Dave@Fourth.Example."},
+					"published": "2026-12-10T09:00:00Z"
+				}
+			},
+			{
+				"type": "Create",
+				"to": ["https://www.w3.org/ns/activitystreams#Public"],
+				"object": {
+					"id": "https://old.example/users/rev_bot/statuses/10",
+					"type": "Note",
+					"content": "<p>Hi @alice@remote.example. Also cc (@Bob@Other.Example:8443)! Ignore @bad@-invalid-.example.</p>",
+					"tag": [
+						{"type": "Mention", "href": "https://third.example/users/carol", "name": "@Carol@Third.Example"},
+						{"type": "Hashtag", "name": "#migration"}
+					],
+					"published": "2026-12-10T08:00:00Z"
+				}
+			}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "actor.json"), []byte(actorJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outbox.json"), []byte(outboxJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep1, err := archive.Import(ctx, dst, cfg, sealer, archive.Options{
+		Path:      dir,
+		SponsorID: "sponsor-archive-rev",
+	})
+	if err != nil {
+		t.Fatalf("first archive.Import: %v", err)
+	}
+	if !rep1.CreatedNewActor || rep1.NotesImported != 3 || rep1.NotesSkipped != 0 {
+		t.Fatalf("unexpected first import report: %+v", rep1)
+	}
+
+	actor, err := dst.GetActorByHandle(ctx, "rev_bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes, err := dst.ListPublicOutboxNotes(ctx, actor.ID, 10, 0)
+	if err != nil || len(notes) != 3 {
+		t.Fatalf("expected 3 public notes, got %d err=%v", len(notes), err)
+	}
+	byText := map[string]*store.Note{}
+	for _, n := range notes {
+		byText[n.ContentText] = n
+	}
+
+	root := byText["Hi @alice@remote.example. Also cc (@Bob@Other.Example:8443)! Ignore @bad@-invalid-.example."]
+	if root == nil {
+		t.Fatalf("missing root note in %+v", byText)
+	}
+	wantRootMentions := []string{"@carol@third.example", "@alice@remote.example", "@bob@other.example:8443"}
+	if len(root.Mentions) != len(wantRootMentions) {
+		t.Fatalf("unexpected root mentions: got %v, want %v", root.Mentions, wantRootMentions)
+	}
+	for i, want := range wantRootMentions {
+		if root.Mentions[i] != want {
+			t.Fatalf("root mention[%d] = %q, want %q (all=%v)", i, root.Mentions[i], want, root.Mentions)
+		}
+	}
+	if root.InReplyToURI != "" || root.ConversationURI != root.URI || root.BotHopCount != 1 || !root.DirectlyAddressed {
+		t.Fatalf("unexpected root note fields: %+v", root)
+	}
+
+	mid := byText["@dave middle self-reply"]
+	if mid == nil {
+		t.Fatalf("missing middle self-reply note in %+v", byText)
+	}
+	if len(mid.Mentions) != 1 || mid.Mentions[0] != "@dave@fourth.example" {
+		t.Fatalf("expected single-map tag Mention @dave@fourth.example, got %v", mid.Mentions)
+	}
+	if mid.InReplyToURI != root.URI || mid.ConversationURI != root.URI || mid.BotHopCount != 2 || !mid.DirectlyAddressed {
+		t.Fatalf("expected middle reply remapped to root.URI (%q), got inReplyTo=%q conv=%q hops=%d",
+			root.URI, mid.InReplyToURI, mid.ConversationURI, mid.BotHopCount)
+	}
+
+	leaf := byText["Nested self-reply at end of thread"]
+	if leaf == nil {
+		t.Fatalf("missing nested self-reply note in %+v", byText)
+	}
+	if leaf.InReplyToURI != mid.URI || leaf.ConversationURI != root.URI || leaf.BotHopCount != 3 || !leaf.DirectlyAddressed {
+		t.Fatalf("expected leaf reply remapped to mid.URI (%q) with conv=%q hops=3, got inReplyTo=%q conv=%q hops=%d",
+			mid.URI, root.URI, leaf.InReplyToURI, leaf.ConversationURI, leaf.BotHopCount)
+	}
+
+	// Re-importing the exact same archive must deduplicate all deterministic UUIDv5 note URIs cleanly.
+	rep2, err := archive.Import(ctx, dst, cfg, sealer, archive.Options{
+		Path:      dir,
+		SponsorID: "sponsor-archive-rev",
+	})
+	if err != nil {
+		t.Fatalf("second archive.Import: %v", err)
+	}
+	if rep2.CreatedNewActor || rep2.NotesImported != 0 || rep2.NotesSkipped != 3 {
+		t.Fatalf("expected idempotent re-import to skip all 3 existing notes, got %+v", rep2)
+	}
+	notesAfter, err := dst.ListPublicOutboxNotes(ctx, actor.ID, 10, 0)
+	if err != nil || len(notesAfter) != 3 {
+		t.Fatalf("expected still 3 notes after re-import, got %d err=%v", len(notesAfter), err)
+	}
+}

@@ -363,3 +363,209 @@ func TestMastodonImportConversationsMentionsAndLocalDeliveries(t *testing.T) {
 		t.Fatalf("expected 1 local inbox delivery for bob (9003), got %+v", bobInbox)
 	}
 }
+
+func TestMastodonImportNumericStatusOrderAndIdempotentReimport(t *testing.T) {
+	ctx := context.Background()
+	dst, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 51)
+	}
+	sealer, err := crypto.NewSealer(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:        "https",
+		HostDomain:    "social.example.com",
+		AccountDomain: "social.example.com",
+	}
+
+	src, err := storetest.OpenRawDB(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	schema := `
+	CREATE TABLE accounts (
+		id BIGINT PRIMARY KEY,
+		username TEXT NOT NULL,
+		domain TEXT,
+		uri TEXT,
+		display_name TEXT,
+		note TEXT,
+		actor_type TEXT,
+		locked BOOLEAN NOT NULL DEFAULT false,
+		private_key TEXT,
+		public_key TEXT,
+		inbox_url TEXT,
+		shared_inbox_url TEXT,
+		fields TEXT,
+		also_known_as TEXT,
+		avatar_file_name TEXT,
+		suspended_at TIMESTAMP,
+		created_at TIMESTAMP
+	);
+	CREATE TABLE follows (
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		target_account_id BIGINT NOT NULL,
+		uri TEXT
+	);
+	CREATE TABLE statuses (
+		id BIGINT PRIMARY KEY,
+		account_id BIGINT NOT NULL,
+		uri TEXT,
+		in_reply_to_id BIGINT,
+		in_reply_to_account_id BIGINT,
+		text TEXT,
+		spoiler_text TEXT,
+		visibility INTEGER NOT NULL DEFAULT 0,
+		reblog_of_id BIGINT,
+		deleted_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE TABLE mentions (
+		id BIGINT PRIMARY KEY,
+		status_id BIGINT NOT NULL,
+		account_id BIGINT NOT NULL
+	);`
+	if _, err := src.ExecContext(ctx, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	ariaPriv, ariaPub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPriv, bobPub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, remotePub, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := src.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO accounts (id, username, domain, display_name, actor_type, private_key, public_key)
+		VALUES (42, 'aria', NULL, 'Aria Bot', 'Service', $1, $2)`, ariaPriv, ariaPub)
+	exec(`INSERT INTO accounts (id, username, domain, display_name, actor_type, private_key, public_key)
+		VALUES (44, 'bob', NULL, 'Bob Human', 'Person', $1, $2)`, bobPriv, bobPub)
+
+	t0 := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Microsecond)
+	const (
+		u999  = "https://social.example.com/users/aria/statuses/999"
+		u1000 = "https://social.example.com/users/aria/statuses/1000"
+		u1001 = "https://social.example.com/users/bob/statuses/1001"
+	)
+
+	// Insert 1000 and 1001 BEFORE 999 in physical table heap order as well, and cross the 999 -> 1000 digit boundary.
+	// Lexicographically '1000' < '1001' < '999', so numeric BIGINT ORDER BY s.id ASC is required for 999 to be processed first.
+	exec(`INSERT INTO statuses (id, account_id, uri, in_reply_to_id, in_reply_to_account_id, text, spoiler_text, visibility, created_at)
+		VALUES (1000, 42, $1, 999, 42, 'Aria self-reply crossing 999->1000', '', 0, $2)`, u1000, t0.Add(time.Minute))
+	exec(`INSERT INTO statuses (id, account_id, uri, in_reply_to_id, in_reply_to_account_id, text, spoiler_text, visibility, created_at)
+		VALUES (1001, 44, $1, 1000, 42, '@aria reply at 1001', '', 0, $2)`, u1001, t0.Add(2*time.Minute))
+	exec(`INSERT INTO mentions (id, status_id, account_id) VALUES (1, 1001, 42)`)
+	exec(`INSERT INTO statuses (id, account_id, uri, text, spoiler_text, visibility, created_at)
+		VALUES (999, 42, $1, 'Root post at 999', '', 0, $2)`, u999, t0)
+
+	rep1, err := mastodon.ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, mastodon.Options{
+		DefaultSponsorID: "sponsor-masto-order",
+	})
+	if err != nil {
+		t.Fatalf("first mastodon import: %v", err)
+	}
+	if rep1.LocalActorsImported != 2 || rep1.NotesImported != 3 || rep1.LocalDeliveriesImported != 1 {
+		t.Fatalf("unexpected first import report: %+v", rep1)
+	}
+
+	n1000, err := dst.GetNoteByURI(ctx, u1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1000.InReplyToURI != u999 || n1000.ConversationURI != u999 || n1000.BotHopCount != 2 {
+		t.Fatalf("expected status 1000 to resolve parent 999 via numeric s.id sort, got inReplyTo=%q conv=%q hops=%d",
+			n1000.InReplyToURI, n1000.ConversationURI, n1000.BotHopCount)
+	}
+	n1001, err := dst.GetNoteByURI(ctx, u1001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1001.InReplyToURI != u1000 || n1001.ConversationURI != u999 {
+		t.Fatalf("expected status 1001 conversation to propagate to 999, got inReplyTo=%q conv=%q",
+			n1001.InReplyToURI, n1001.ConversationURI)
+	}
+
+	// Re-import with unchanged DB: actors hit ErrConflict, no duplicate notes or deliveries created.
+	rep2, err := mastodon.ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, mastodon.Options{
+		DefaultSponsorID: "sponsor-masto-order",
+	})
+	if err != nil {
+		t.Fatalf("unchanged re-import: %v", err)
+	}
+	if rep2.LocalActorsImported != 0 || rep2.NotesImported != 0 || rep2.LocalDeliveriesImported != 0 {
+		t.Fatalf("expected zero new actors/notes/deliveries on unchanged re-import, got %+v", rep2)
+	}
+
+	// Add a new remote follower, follow relationship, and status 1002 in Mastodon DB, then re-import to verify backfill (L4).
+	const u1002 = "https://social.example.com/users/bob/statuses/1002"
+	exec(`INSERT INTO accounts (id, username, domain, uri, display_name, inbox_url, shared_inbox_url, public_key, actor_type)
+		VALUES (200, 'charlie', 'remote.example', 'https://remote.example/users/charlie', 'Charlie', 'https://remote.example/users/charlie/inbox', 'https://remote.example/inbox', $1, 'Person')`,
+		remotePub)
+	exec(`INSERT INTO follows (id, account_id, target_account_id, uri)
+		VALUES (10, 200, 42, 'https://remote.example/follows/10')`)
+	exec(`INSERT INTO statuses (id, account_id, uri, in_reply_to_id, in_reply_to_account_id, text, spoiler_text, visibility, created_at)
+		VALUES (1002, 44, $1, 1000, 42, '@aria@social.example.com backfilled reply on re-import', '', 0, $2)`,
+		u1002, t0.Add(3*time.Minute))
+
+	rep3, err := mastodon.ImportFromDBWithOptions(ctx, src, dst, cfg, sealer, mastodon.Options{
+		DefaultSponsorID: "sponsor-masto-order",
+	})
+	if err != nil {
+		t.Fatalf("backfill re-import: %v", err)
+	}
+	if rep3.LocalActorsImported != 0 || rep3.RemoteActorsImported != 1 || rep3.FollowsImported != 1 || rep3.NotesImported != 1 || rep3.LocalDeliveriesImported != 1 {
+		t.Fatalf("expected re-import to backfill 1 remote actor, 1 follow, 1 note, and 1 local delivery, got %+v", rep3)
+	}
+
+	n1002, err := dst.GetNoteByURI(ctx, u1002)
+	if err != nil {
+		t.Fatalf("backfilled status 1002 missing: %v", err)
+	}
+	if n1002.InReplyToURI != u1000 || n1002.ConversationURI != u999 {
+		t.Fatalf("expected backfilled status 1002 to thread onto 1000/999, got inReplyTo=%q conv=%q",
+			n1002.InReplyToURI, n1002.ConversationURI)
+	}
+
+	aria, err := dst.GetActorByHandle(ctx, "aria")
+	if err != nil {
+		t.Fatal(err)
+	}
+	followers, err := dst.ListFollows(ctx, aria.ID, "inbound", "accepted")
+	if err != nil {
+		t.Fatalf("ListFollows: %v", err)
+	}
+	if len(followers) != 1 || followers[0].RemoteActorURI != "https://remote.example/users/charlie" {
+		t.Fatalf("expected backfilled follower charlie for existing actor aria, got %+v", followers)
+	}
+	ariaInbox, err := dst.ListInboxNotesWithOptions(ctx, store.InboxQuery{
+		RecipientActorID:      aria.ID,
+		DirectlyAddressedOnly: true,
+		Limit:                 20,
+	})
+	if err != nil {
+		t.Fatalf("aria ListInboxNotesWithOptions after re-import: %v", err)
+	}
+	if len(ariaInbox) != 2 {
+		t.Fatalf("expected 2 local inbox deliveries for aria (1001 and backfilled 1002), got %d: %+v", len(ariaInbox), ariaInbox)
+	}
+}

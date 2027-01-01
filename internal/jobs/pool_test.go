@@ -369,18 +369,41 @@ func TestPoolRunAndDrainDoNotSpinOnOpenBreaker(t *testing.T) {
 	if drainErr != nil {
 		t.Fatalf("Drain returned unexpected error: %v", drainErr)
 	}
-	if drainCount != 4 || atomic.LoadInt32(&drainClaims) != 1 || atomic.LoadInt32(&drainDeferred) != 4 || atomic.LoadInt32(&drainHandled) != 0 {
+	wantDrainClaims := int32(maxDrainZeroStartBatches + 1)
+	if atomic.LoadInt32(&drainClaims) != wantDrainClaims || drainCount != int(wantDrainClaims)*4 || atomic.LoadInt32(&drainDeferred) != wantDrainClaims*4 || atomic.LoadInt32(&drainHandled) != 0 {
 		t.Fatalf("unexpected Drain counts: total=%d claims=%d deferred=%d handled=%d",
 			drainCount, drainClaims, drainDeferred, drainHandled)
 	}
 
-	// Verify Pool.Run breaks out of its inner burst loop when started == 0 rather than spinning.
+	// When Deferred == nil, Drain cannot push rows out of the due window so it must stop after 1 claim.
+	var noDeferClaims int32
+	noDeferPool := &Pool[string]{
+		Concurrency: 4,
+		PerHost:     2,
+		Breaker:     b,
+		Claim: func(ctx context.Context, n int) ([]string, error) {
+			atomic.AddInt32(&noDeferClaims, 1)
+			out := make([]string, n)
+			for i := range out {
+				out[i] = "dead.example"
+			}
+			return out, nil
+		},
+		Host:   func(s string) string { return s },
+		Handle: func(ctx context.Context, s string) error { return nil },
+	}
+	if got, err := noDeferPool.Drain(context.Background()); err != nil || got != 4 || atomic.LoadInt32(&noDeferClaims) != 1 {
+		t.Fatalf("expected Deferred==nil Drain to stop after 1 claim (4 items), got total=%d claims=%d err=%v", got, noDeferClaims, err)
+	}
+
+	// Verify Pool.Run bounds its inner burst loop to maxRunZeroStartBatches per tick and backs off
+	// after maxRunZeroStartTicks consecutive zero-start ticks rather than spinning on a non-mutating mock Claim.
 	var runClaims, runDeferred, runHandled int32
 	runPool := &Pool[string]{
 		Concurrency: 4,
 		PerHost:     2,
-		Interval:    25 * time.Millisecond,
-		MaxInterval: 50 * time.Millisecond,
+		Interval:    10 * time.Millisecond,
+		MaxInterval: 80 * time.Millisecond,
 		Breaker:     b,
 		Claim: func(ctx context.Context, n int) ([]string, error) {
 			atomic.AddInt32(&runClaims, 1)
@@ -400,18 +423,194 @@ func TestPoolRunAndDrainDoNotSpinOnOpenBreaker(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
 	defer cancel()
 	runPool.Run(ctx)
 
 	claims := atomic.LoadInt32(&runClaims)
-	if claims == 0 || claims > 10 {
-		t.Fatalf("expected Pool.Run to poll without tight spinning on open breaker, got %d claim calls", claims)
+	// 8 fast ticks at 10ms (80ms) + backed-off ticks (20ms + 40ms + 80ms = 140ms) => ~11 ticks * 8 batches = ~88 claims max.
+	if claims == 0 || claims > 120 {
+		t.Fatalf("expected Pool.Run to poll with bounded sweeps and backoff on open breaker, got %d claim calls", claims)
 	}
 	if atomic.LoadInt32(&runHandled) != 0 {
 		t.Fatalf("expected 0 handled items for open breaker, got %d", runHandled)
 	}
 	if atomic.LoadInt32(&runDeferred) != claims*4 {
 		t.Fatalf("expected all claimed items deferred (%d), got %d", claims*4, runDeferred)
+	}
+}
+
+func TestPoolDrainAndRunSweepPastOpenBreakerBacklogToHealthyHosts(t *testing.T) {
+	type queuedJob struct {
+		id            int
+		host          string
+		nextAttemptAt time.Time
+	}
+
+	newQueue := func(deadCount, healthyCount int) (
+		claimFn func(ctx context.Context, n int) ([]int, error),
+		deferFn func(ctx context.Context, id int, until time.Time),
+		hostFn func(id int) string,
+	) {
+		var mu sync.Mutex
+		now := time.Now().UTC().Add(-time.Minute)
+		jobsByID := make(map[int]*queuedJob, deadCount+healthyCount)
+		order := make([]int, 0, deadCount+healthyCount)
+		nextID := 1
+		for i := 0; i < deadCount; i++ {
+			id := nextID
+			nextID++
+			jobsByID[id] = &queuedJob{id: id, host: "dead.example", nextAttemptAt: now.Add(time.Duration(id) * time.Microsecond)}
+			order = append(order, id)
+		}
+		for i := 0; i < healthyCount; i++ {
+			id := nextID
+			nextID++
+			jobsByID[id] = &queuedJob{id: id, host: "healthy.example", nextAttemptAt: now.Add(time.Duration(id) * time.Microsecond)}
+			order = append(order, id)
+		}
+		claimedInFlight := map[int]bool{}
+
+		claimFn = func(ctx context.Context, n int) ([]int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cutoff := time.Now().UTC()
+			var out []int
+			for _, id := range order {
+				if len(out) >= n {
+					break
+				}
+				j, ok := jobsByID[id]
+				if !ok || claimedInFlight[id] || j.nextAttemptAt.After(cutoff) {
+					continue
+				}
+				claimedInFlight[id] = true
+				out = append(out, id)
+			}
+			return out, nil
+		}
+		deferFn = func(ctx context.Context, id int, until time.Time) {
+			mu.Lock()
+			defer mu.Unlock()
+			delete(claimedInFlight, id)
+			if j, ok := jobsByID[id]; ok {
+				j.nextAttemptAt = until
+			}
+		}
+		hostFn = func(id int) string {
+			mu.Lock()
+			defer mu.Unlock()
+			if j, ok := jobsByID[id]; ok {
+				return j.host
+			}
+			return ""
+		}
+		return claimFn, deferFn, hostFn
+	}
+
+	// 1. Pool.Drain: sweep past 64*Concurrency (256) open-breaker dead.example rows to execute healthy.example rows behind them.
+	b := NewBreaker(1, time.Minute, time.Hour)
+	b.Failure("dead.example")
+	if _, open := b.OpenUntil("dead.example"); !open {
+		t.Fatal("expected dead.example breaker to be open")
+	}
+
+	const conc = 4
+	const deadDrainCount = maxDrainZeroStartBatches * conc // 256 >= Concurrency
+	const healthyDrainCount = 6
+
+	claimFn, deferFn, hostFn := newQueue(deadDrainCount, healthyDrainCount)
+	var drainDeferred, drainHealthyHandled, drainDeadHandled int32
+	drainPool := &Pool[int]{
+		Concurrency: conc,
+		PerHost:     2,
+		Breaker:     b,
+		Claim:       claimFn,
+		Host:        hostFn,
+		Handle: func(ctx context.Context, id int) error {
+			if hostFn(id) == "dead.example" {
+				atomic.AddInt32(&drainDeadHandled, 1)
+			} else {
+				atomic.AddInt32(&drainHealthyHandled, 1)
+			}
+			return nil
+		},
+		Deferred: func(ctx context.Context, id int, until time.Time) {
+			deferFn(ctx, id, until)
+			atomic.AddInt32(&drainDeferred, 1)
+		},
+	}
+
+	claimedTotal, err := drainPool.Drain(context.Background())
+	if err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if atomic.LoadInt32(&drainDeadHandled) != 0 {
+		t.Fatalf("expected 0 dead.example jobs handled, got %d", drainDeadHandled)
+	}
+	if atomic.LoadInt32(&drainDeferred) != deadDrainCount {
+		t.Fatalf("expected all %d dead.example jobs deferred, got %d", deadDrainCount, drainDeferred)
+	}
+	if atomic.LoadInt32(&drainHealthyHandled) != healthyDrainCount {
+		t.Fatalf("expected all %d healthy.example jobs behind open-breaker backlog to be drained, got %d (claimedTotal=%d)",
+			healthyDrainCount, drainHealthyHandled, claimedTotal)
+	}
+
+	// 2. Pool.Run: sweep past 12*Concurrency (48 > maxRunZeroStartBatches*Concurrency) open-breaker dead.example rows
+	// across fast burst ticks to execute all healthy.example rows behind them, then go idle cleanly.
+	const deadRunCount = 12 * conc
+	const healthyRunCount = 5
+	runClaimFn, runDeferFn, runHostFn := newQueue(deadRunCount, healthyRunCount)
+	var runDeferred, runHealthyHandled, runDeadHandled int32
+	allHealthyDone := make(chan struct{})
+
+	runPool := &Pool[int]{
+		Concurrency: conc,
+		PerHost:     2,
+		Interval:    10 * time.Millisecond,
+		MaxInterval: 200 * time.Millisecond,
+		Breaker:     b,
+		Claim:       runClaimFn,
+		Host:        runHostFn,
+		Handle: func(ctx context.Context, id int) error {
+			if runHostFn(id) == "dead.example" {
+				atomic.AddInt32(&runDeadHandled, 1)
+			} else if atomic.AddInt32(&runHealthyHandled, 1) == healthyRunCount {
+				close(allHealthyDone)
+			}
+			return nil
+		},
+		Deferred: func(ctx context.Context, id int, until time.Time) {
+			runDeferFn(ctx, id, until)
+			atomic.AddInt32(&runDeferred, 1)
+		},
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		runPool.Run(runCtx)
+		close(runDone)
+	}()
+
+	select {
+	case <-allHealthyDone:
+	case <-time.After(2 * time.Second):
+		runCancel()
+		<-runDone
+		t.Fatalf("Pool.Run failed to sweep past open-breaker backlog to healthy hosts: deferred=%d healthyHandled=%d",
+			atomic.LoadInt32(&runDeferred), atomic.LoadInt32(&runHealthyHandled))
+	}
+	runCancel()
+	<-runDone
+
+	if atomic.LoadInt32(&runDeadHandled) != 0 {
+		t.Fatalf("expected 0 dead.example jobs handled in Run, got %d", runDeadHandled)
+	}
+	if atomic.LoadInt32(&runDeferred) != deadRunCount {
+		t.Fatalf("expected %d dead.example jobs deferred in Run, got %d", deadRunCount, runDeferred)
+	}
+	if atomic.LoadInt32(&runHealthyHandled) != healthyRunCount {
+		t.Fatalf("expected %d healthy.example jobs handled in Run, got %d", healthyRunCount, runHealthyHandled)
 	}
 }
