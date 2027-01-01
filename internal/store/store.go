@@ -1122,9 +1122,18 @@ func (s *Store) GetRemoteActorByDomainAndUser(ctx context.Context, domain, usern
 	if domain == "" || user == "" {
 		return nil, ErrNotFound
 	}
+	escUser := escapeSQLLike(strings.ToLower(user))
 	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(
 		`SELECT uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
-		 FROM remote_actors WHERE LOWER(domain) = LOWER(?) ORDER BY fetched_at DESC LIMIT 25`), domain)
+		 FROM remote_actors
+		 WHERE LOWER(domain) = LOWER(?)
+		   AND (
+		     LOWER(LTRIM(BTRIM(handle), '@')) LIKE ? ESCAPE '\'
+		     OR LOWER(uri) LIKE ? ESCAPE '\'
+		     OR LOWER(uri) LIKE ? ESCAPE '\'
+		   )
+		 ORDER BY fetched_at DESC LIMIT 25`),
+		domain, escUser+"@%", "%/"+escUser+"%", "%/@"+escUser+"%")
 	if err != nil {
 		return nil, err
 	}
@@ -1155,6 +1164,10 @@ func (s *Store) GetRemoteActorByDomainAndUser(ctx context.Context, domain, usern
 		return handleFallback, nil
 	}
 	return nil, ErrNotFound
+}
+
+func escapeSQLLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 func remoteActorHandleMatchesUser(handle, user string) bool {
@@ -1665,6 +1678,139 @@ func (s *Store) ListInboxNotesWithOptions(ctx context.Context, opts InboxQuery) 
 	return s.queryNotes(ctx, q, args...)
 }
 
+// privateConvPredicatePublic returns a SQL boolean expression that is true when conversation
+// convExpr is privately rooted (so public viewers must not expand or expose it):
+//   (a) a non-public note sits at the root of convExpr, OR
+//   (b) no stored public/unlisted root exists for convExpr AND a non-public note in convExpr
+//       does not reply to a stored public/unlisted note.
+func privateConvPredicatePublic(convExpr string) string {
+	return `(
+		EXISTS (
+			SELECT 1 FROM notes priv
+			WHERE priv.uri = ` + convExpr + `
+			  AND priv.visibility NOT IN ('public', 'unlisted')
+		)
+		OR EXISTS (
+			SELECT 1 FROM notes priv
+			WHERE priv.conversation_uri = ` + convExpr + `
+			  AND priv.in_reply_to_uri = ''
+			  AND priv.visibility NOT IN ('public', 'unlisted')
+		)
+		OR (
+			NOT EXISTS (
+				SELECT 1 FROM notes pub
+				WHERE pub.uri = ` + convExpr + `
+				  AND pub.visibility IN ('public', 'unlisted')
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM notes pub
+				WHERE pub.conversation_uri = ` + convExpr + `
+				  AND pub.in_reply_to_uri = ''
+				  AND pub.visibility IN ('public', 'unlisted')
+			)
+			AND EXISTS (
+				SELECT 1 FROM notes priv
+				WHERE priv.conversation_uri = ` + convExpr + `
+				  AND priv.visibility NOT IN ('public', 'unlisted')
+				  AND NOT EXISTS (
+					SELECT 1 FROM notes pubp
+					WHERE pubp.uri = priv.in_reply_to_uri
+					  AND pubp.visibility IN ('public', 'unlisted')
+				  )
+			)
+		)
+	)`
+}
+
+// privateConvPredicateForActor returns a SQL boolean expression that is true when conversation
+// convExpr is privately rooted by a note unauthorized to actorParam.
+func privateConvPredicateForActor(convExpr, actorParam string) string {
+	unauth := `
+			  AND priv.visibility NOT IN ('public', 'unlisted')
+			  AND COALESCE(priv.local_actor_id, '') <> ` + actorParam + `
+			  AND COALESCE(priv.recipient_actor_id, '') <> ` + actorParam + `
+			  AND NOT EXISTS (
+				SELECT 1 FROM notes own
+				WHERE own.uri = priv.uri
+				  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = ` + actorParam + ` OR own.recipient_actor_id = ` + actorParam + `)
+			  )`
+	return `(
+		EXISTS (
+			SELECT 1 FROM notes priv
+			WHERE priv.uri = ` + convExpr + unauth + `
+		)
+		OR EXISTS (
+			SELECT 1 FROM notes priv
+			WHERE priv.conversation_uri = ` + convExpr + `
+			  AND priv.in_reply_to_uri = ''` + unauth + `
+		)
+		OR (
+			NOT EXISTS (
+				SELECT 1 FROM notes pub
+				WHERE pub.uri = ` + convExpr + `
+				  AND pub.visibility IN ('public', 'unlisted')
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM notes pub
+				WHERE pub.conversation_uri = ` + convExpr + `
+				  AND pub.in_reply_to_uri = ''
+				  AND pub.visibility IN ('public', 'unlisted')
+			)
+			AND EXISTS (
+				SELECT 1 FROM notes priv
+				WHERE priv.conversation_uri = ` + convExpr + unauth + `
+				  AND NOT EXISTS (
+					SELECT 1 FROM notes pubp
+					WHERE pubp.uri = priv.in_reply_to_uri
+					  AND pubp.visibility IN ('public', 'unlisted')
+				  )
+			)
+		)
+	)`
+}
+
+// FindPrivateConversationNote returns a stored non-public note that owns/roots convURI using the
+// same private-rooted conversation rule as ListThreadNotes. Returns ErrNotFound if convURI has a
+// stored public/unlisted root or no matching non-public note exists.
+func (s *Store) FindPrivateConversationNote(ctx context.Context, convURI string) (*Note, error) {
+	convURI = strings.TrimSpace(convURI)
+	if convURI == "" {
+		return nil, ErrNotFound
+	}
+	q := `SELECT ` + noteSelectColsQualified + `
+		FROM notes n
+		WHERE n.visibility NOT IN ('public', 'unlisted')
+		  AND NOT EXISTS (
+			SELECT 1 FROM notes pub
+			WHERE pub.uri = $1
+			  AND pub.visibility IN ('public', 'unlisted')
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM notes pub
+			WHERE pub.conversation_uri = $1
+			  AND pub.in_reply_to_uri = ''
+			  AND pub.visibility IN ('public', 'unlisted')
+		  )
+		  AND (
+			n.uri = $1
+			OR (n.conversation_uri = $1 AND n.in_reply_to_uri = '')
+			OR (
+				n.conversation_uri = $1
+				AND NOT EXISTS (
+					SELECT 1 FROM notes pubp
+					WHERE pubp.uri = n.in_reply_to_uri
+					  AND pubp.visibility IN ('public', 'unlisted')
+				)
+			)
+		  )
+		ORDER BY
+			CASE WHEN n.visibility = 'direct' THEN 0 ELSE 1 END,
+			CASE WHEN n.in_reply_to_uri = '' THEN 0 ELSE 1 END,
+			n.created_at ASC, n.id ASC
+		LIMIT 1`
+	return s.scanNoteRow(s.q(ctx).QueryRowContext(ctx, q, convURI))
+}
+
 // ListThreadNotes walks up known public/unlisted ancestors to the highest stored conversation root
 // and recursively collects all known public/unlisted descendants (deduplicated by canonical URI,
 // ordered oldest-first, depth-capped, and anchored so rootOrReplyURI is never dropped by limit).
@@ -1708,21 +1854,13 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			  AND n.conversation_uri IN (
 				SELECT a.conversation_uri FROM ancestors a
 				WHERE a.conversation_uri <> ''
-				  AND NOT EXISTS (
-					SELECT 1 FROM notes priv
-					WHERE (priv.uri = a.conversation_uri OR priv.conversation_uri = a.conversation_uri)
-					  AND priv.visibility NOT IN ('public', 'unlisted')
-				  )
+				  AND NOT ` + privateConvPredicatePublic("a.conversation_uri") + `
 			  )
 			UNION
 			SELECT DISTINCT n.uri
 			FROM notes n
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
-			  AND NOT EXISTS (
-				SELECT 1 FROM notes priv
-				WHERE (priv.uri = $1 OR priv.conversation_uri = $1)
-				  AND priv.visibility NOT IN ('public', 'unlisted')
-			  )
+			  AND NOT ` + privateConvPredicatePublic("$1") + `
 			  AND n.conversation_uri = $1
 			  AND n.visibility IN ('public', 'unlisted')
 		),
@@ -1736,11 +1874,7 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			SELECT $1 AS uri
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
 			  AND NOT EXISTS (SELECT 1 FROM conv_seeds)
-			  AND NOT EXISTS (
-				SELECT 1 FROM notes priv
-				WHERE (priv.uri = $1 OR priv.conversation_uri = $1)
-				  AND priv.visibility NOT IN ('public', 'unlisted')
-			  )
+			  AND NOT ` + privateConvPredicatePublic("$1") + `
 		),
 		thread_uris(uri, depth, visited) AS (
 			SELECT r.uri, 0, ARRAY[r.uri] FROM root r
@@ -1752,7 +1886,6 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 				FROM notes n
 				WHERE n.in_reply_to_uri = t.uri
 				  AND n.visibility IN ('public', 'unlisted')
-				  AND NOT EXISTS (SELECT 1 FROM conv_seeds cs WHERE cs.uri = n.uri)
 			) c
 			WHERE t.depth < 50
 			  AND NOT (c.uri = ANY(t.visited))
@@ -1763,24 +1896,10 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 				'' AS recipient_actor_id,
 				n.direction, n.visibility,
 				n.in_reply_to_uri,
-				CASE
-					WHEN n.conversation_uri <> '' AND EXISTS (
-						SELECT 1 FROM notes priv
-						WHERE (priv.uri = n.conversation_uri OR priv.conversation_uri = n.conversation_uri)
-						  AND priv.visibility NOT IN ('public', 'unlisted')
-					) THEN n.uri
-					ELSE n.conversation_uri
-				END AS conversation_uri,
+				n.conversation_uri,
 				FALSE AS directly_addressed,
 				n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
-				CASE
-					WHEN n.in_reply_to_uri <> '' AND EXISTS (
-						SELECT 1 FROM notes p
-						WHERE p.uri = n.in_reply_to_uri
-						  AND p.visibility NOT IN ('public', 'unlisted')
-					) THEN CASE WHEN n.sender_is_bot <> 0 THEN 1 ELSE 0 END
-					ELSE n.bot_hop_count
-				END AS bot_hop_count,
+				n.bot_hop_count,
 				n.sender_is_bot,
 				CASE WHEN n.direction IN ('outbound', 'local') THEN 'local' ELSE 'stranger' END AS trust_tier,
 				n.signature_verified, n.raw_activity_json, n.created_at
@@ -1812,10 +1931,29 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 				END AS end_rn
 			FROM bounds
 		)
-		SELECT ` + noteSelectCols + `
+		SELECT
+			ordered.id, ordered.uri, ordered.actor_uri, ordered.local_actor_id,
+			ordered.recipient_actor_id, ordered.direction, ordered.visibility,
+			ordered.in_reply_to_uri,
+			CASE
+				WHEN ordered.conversation_uri <> '' AND ` + privateConvPredicatePublic("ordered.conversation_uri") + `
+				THEN ordered.uri
+				ELSE ordered.conversation_uri
+			END AS conversation_uri,
+			ordered.directly_addressed,
+			ordered.content_html, ordered.content_text, ordered.summary_cw, ordered.mentions_json, ordered.attachments_json,
+			CASE
+				WHEN ordered.in_reply_to_uri <> '' AND EXISTS (
+					SELECT 1 FROM notes p
+					WHERE p.uri = ordered.in_reply_to_uri
+					  AND p.visibility NOT IN ('public', 'unlisted')
+				) THEN CASE WHEN ordered.sender_is_bot <> 0 THEN 1 ELSE 0 END
+				ELSE ordered.bot_hop_count
+			END AS bot_hop_count,
+			ordered.sender_is_bot, ordered.trust_tier, ordered.signature_verified, ordered.raw_activity_json, ordered.created_at
 		FROM ordered, win
 		WHERE ordered.rn BETWEEN win.start_rn AND win.end_rn
-		ORDER BY created_at ASC, id ASC`
+		ORDER BY ordered.created_at ASC, ordered.id ASC`
 	return s.queryNotes(ctx, q, uri, limit)
 }
 
@@ -1879,35 +2017,13 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			  AND n.conversation_uri IN (
 				SELECT a.conversation_uri FROM ancestors a
 				WHERE a.conversation_uri <> ''
-				  AND NOT EXISTS (
-					SELECT 1 FROM notes priv
-					WHERE (priv.uri = a.conversation_uri OR priv.conversation_uri = a.conversation_uri)
-					  AND priv.visibility NOT IN ('public', 'unlisted')
-					  AND COALESCE(priv.local_actor_id, '') <> $1
-					  AND COALESCE(priv.recipient_actor_id, '') <> $1
-					  AND NOT EXISTS (
-						SELECT 1 FROM notes own
-						WHERE own.uri = priv.uri
-						  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
-					  )
-				  )
+				  AND NOT ` + privateConvPredicateForActor("a.conversation_uri", "$1") + `
 			  )
 			UNION
 			SELECT DISTINCT n.uri
 			FROM notes n
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
-			  AND NOT EXISTS (
-				SELECT 1 FROM notes priv
-				WHERE (priv.uri = $2 OR priv.conversation_uri = $2)
-				  AND priv.visibility NOT IN ('public', 'unlisted')
-				  AND COALESCE(priv.local_actor_id, '') <> $1
-				  AND COALESCE(priv.recipient_actor_id, '') <> $1
-				  AND NOT EXISTS (
-					SELECT 1 FROM notes own
-					WHERE own.uri = priv.uri
-					  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
-				  )
-			  )
+			  AND NOT ` + privateConvPredicateForActor("$2", "$1") + `
 			  AND n.conversation_uri = $2
 			  AND (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
 		),
@@ -1921,18 +2037,7 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			SELECT $2 AS uri
 			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
 			  AND NOT EXISTS (SELECT 1 FROM conv_seeds)
-			  AND NOT EXISTS (
-				SELECT 1 FROM notes priv
-				WHERE (priv.uri = $2 OR priv.conversation_uri = $2)
-				  AND priv.visibility NOT IN ('public', 'unlisted')
-				  AND COALESCE(priv.local_actor_id, '') <> $1
-				  AND COALESCE(priv.recipient_actor_id, '') <> $1
-				  AND NOT EXISTS (
-					SELECT 1 FROM notes own
-					WHERE own.uri = priv.uri
-					  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
-				  )
-			  )
+			  AND NOT ` + privateConvPredicateForActor("$2", "$1") + `
 		),
 		thread_uris(uri, depth, visited) AS (
 			SELECT r.uri, 0, ARRAY[r.uri] FROM root r
@@ -1944,7 +2049,6 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 				FROM notes n
 				WHERE n.in_reply_to_uri = t.uri
 				  AND (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
-				  AND NOT EXISTS (SELECT 1 FROM conv_seeds cs WHERE cs.uri = n.uri)
 			) c
 			WHERE t.depth < 50
 			  AND NOT (c.uri = ANY(t.visited))
@@ -1955,44 +2059,10 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1 THEN '' ELSE n.recipient_actor_id END AS recipient_actor_id,
 				n.direction, n.visibility,
 				n.in_reply_to_uri,
-				CASE
-					WHEN COALESCE(n.recipient_actor_id, '') <> $1
-					  AND COALESCE(n.local_actor_id, '') <> $1
-					  AND n.conversation_uri <> ''
-					  AND EXISTS (
-						SELECT 1 FROM notes priv
-						WHERE (priv.uri = n.conversation_uri OR priv.conversation_uri = n.conversation_uri)
-						  AND priv.visibility NOT IN ('public', 'unlisted')
-						  AND COALESCE(priv.local_actor_id, '') <> $1
-						  AND COALESCE(priv.recipient_actor_id, '') <> $1
-						  AND NOT EXISTS (
-							SELECT 1 FROM notes own
-							WHERE own.uri = priv.uri
-							  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
-						  )
-					  ) THEN n.uri
-					ELSE n.conversation_uri
-				END AS conversation_uri,
+				n.conversation_uri,
 				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1 THEN FALSE ELSE n.directly_addressed END AS directly_addressed,
 				n.content_html, n.content_text, n.summary_cw, n.mentions_json, n.attachments_json,
-				CASE
-					WHEN COALESCE(n.recipient_actor_id, '') <> $1
-					  AND COALESCE(n.local_actor_id, '') <> $1
-					  AND n.in_reply_to_uri <> ''
-					  AND EXISTS (
-						SELECT 1 FROM notes p
-						WHERE p.uri = n.in_reply_to_uri
-						  AND p.visibility NOT IN ('public', 'unlisted')
-						  AND COALESCE(p.local_actor_id, '') <> $1
-						  AND COALESCE(p.recipient_actor_id, '') <> $1
-						  AND NOT EXISTS (
-							SELECT 1 FROM notes own
-							WHERE own.uri = p.uri
-							  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
-						  )
-					  ) THEN CASE WHEN n.sender_is_bot <> 0 THEN 1 ELSE 0 END
-					ELSE n.bot_hop_count
-				END AS bot_hop_count,
+				n.bot_hop_count,
 				n.sender_is_bot,
 				CASE WHEN COALESCE(n.recipient_actor_id, '') <> $1 AND COALESCE(n.local_actor_id, '') <> $1
 					THEN CASE WHEN n.direction IN ('outbound', 'local') THEN 'local' ELSE 'stranger' END
@@ -2033,10 +2103,42 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 				END AS end_rn
 			FROM bounds
 		)
-		SELECT ` + noteSelectCols + `
+		SELECT
+			ordered.id, ordered.uri, ordered.actor_uri, ordered.local_actor_id,
+			ordered.recipient_actor_id, ordered.direction, ordered.visibility,
+			ordered.in_reply_to_uri,
+			CASE
+				WHEN COALESCE(ordered.recipient_actor_id, '') <> $1
+				  AND COALESCE(ordered.local_actor_id, '') <> $1
+				  AND ordered.conversation_uri <> ''
+				  AND ` + privateConvPredicateForActor("ordered.conversation_uri", "$1") + `
+				THEN ordered.uri
+				ELSE ordered.conversation_uri
+			END AS conversation_uri,
+			ordered.directly_addressed,
+			ordered.content_html, ordered.content_text, ordered.summary_cw, ordered.mentions_json, ordered.attachments_json,
+			CASE
+				WHEN COALESCE(ordered.recipient_actor_id, '') <> $1
+				  AND COALESCE(ordered.local_actor_id, '') <> $1
+				  AND ordered.in_reply_to_uri <> ''
+				  AND EXISTS (
+					SELECT 1 FROM notes p
+					WHERE p.uri = ordered.in_reply_to_uri
+					  AND p.visibility NOT IN ('public', 'unlisted')
+					  AND COALESCE(p.local_actor_id, '') <> $1
+					  AND COALESCE(p.recipient_actor_id, '') <> $1
+					  AND NOT EXISTS (
+						SELECT 1 FROM notes own
+						WHERE own.uri = p.uri
+						  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = $1 OR own.recipient_actor_id = $1)
+					  )
+				  ) THEN CASE WHEN ordered.sender_is_bot <> 0 THEN 1 ELSE 0 END
+				ELSE ordered.bot_hop_count
+			END AS bot_hop_count,
+			ordered.sender_is_bot, ordered.trust_tier, ordered.signature_verified, ordered.raw_activity_json, ordered.created_at
 		FROM ordered, win
 		WHERE ordered.rn BETWEEN win.start_rn AND win.end_rn
-		ORDER BY created_at ASC, id ASC`
+		ORDER BY ordered.created_at ASC, ordered.id ASC`
 	return s.queryNotes(ctx, q, actorID, uri, limit)
 }
 

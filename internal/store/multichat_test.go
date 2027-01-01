@@ -1233,3 +1233,331 @@ func TestListThreadNotesPrivateConversationAndBotHopMasking(t *testing.T) {
 		t.Fatalf("ListThreadNotesForActor(act_b) leaked shared local DM: len=%d err=%v", len(gotB), err)
 	}
 }
+
+func TestMigration0015IndexesAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sqlBytes, err := migrationsFS.ReadFile("migrations/0015_private_thread_and_domain_indexes.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, string(sqlBytes)); err != nil {
+		t.Fatalf("re-run 0015 migration SQL: %v", err)
+	}
+
+	for _, idxName := range []string{
+		"idx_notes_private_uri",
+		"idx_notes_private_conv",
+		"idx_remote_actors_lower_domain",
+	} {
+		var count int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1`, idxName).Scan(&count); err != nil {
+			t.Fatalf("query pg_indexes %s: %v", idxName, err)
+		}
+		if count != 1 {
+			t.Fatalf("expected index %s to exist, count=%d", idxName, count)
+		}
+	}
+}
+
+func TestListThreadNotesPrivateSideRepliesDoNotTaintPublicThread(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "act_a")
+	seedActor(t, s, "act_b")
+
+	base := time.Date(2026, 6, 8, 12, 0, 0, 0, time.UTC)
+	pubConv := "tag:mastodon.example,2026-06-08:objectId=777:objectType=Conversation"
+	pubRoot := "https://remote.test/notes/h1-pub-root"
+	pubReply := "https://remote.test/notes/h1-pub-reply"
+	privDM := "https://remote.test/notes/h1-priv-dm-side"
+	privFollowers := "https://remote.test/notes/h1-priv-followers-side"
+
+	// Missing-root public thread with a private side-reply to a stored public reply.
+	missingRootConv := "tag:mastodon.example,2026-06-08:objectId=778:objectType=Conversation"
+	missingPubParent := "https://remote.test/notes/h1-missing-pub-root"
+	storedPubChild := "https://remote.test/notes/h1-stored-pub-child"
+	privSideOfChild := "https://remote.test/notes/h1-priv-side-of-child"
+
+	// Genuinely private-rooted opaque conversation (with missing private root + unstored parent).
+	privMissingRootConv := "urn:h1-private-missing-root-conv"
+	privOrphanDM := "https://remote.test/notes/h1-priv-orphan-dm"
+	pubBranchOfPriv := "https://remote.test/notes/h1-pub-branch-of-priv"
+
+	for _, n := range []*Note{
+		{ID: "h1-pub-root", URI: pubRoot, ActorURI: "https://remote.test/users/alice", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", ConversationURI: pubConv, ContentText: "public root", CreatedAt: base},
+		{ID: "h1-pub-reply", URI: pubReply, ActorURI: "https://remote.test/users/bob", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", InReplyToURI: pubRoot, ConversationURI: pubConv, ContentText: "public reply", CreatedAt: base.Add(time.Second)},
+		// Third-party direct & followers side-replies to the public thread, carrying pubConv.
+		{ID: "h1-priv-dm", URI: privDM, ActorURI: "https://remote.test/users/carol", RecipientActorID: "act_a", Direction: "inbound", Visibility: "direct", InReplyToURI: pubRoot, ConversationURI: pubConv, DirectlyAddressed: true, ContentText: "private dm side reply", CreatedAt: base.Add(2 * time.Second)},
+		{ID: "h1-priv-fol", URI: privFollowers, ActorURI: "https://remote.test/users/dave", RecipientActorID: "act_a", Direction: "inbound", Visibility: "followers", InReplyToURI: pubReply, ConversationURI: pubConv, ContentText: "followers-only side reply", CreatedAt: base.Add(3 * time.Second)},
+
+		// Missing public root + stored public reply + private side-reply to the stored public reply.
+		{ID: "h1-pub-child", URI: storedPubChild, ActorURI: "https://remote.test/users/alice", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", InReplyToURI: missingPubParent, ConversationURI: missingRootConv, ContentText: "public child", CreatedAt: base.Add(10 * time.Second)},
+		{ID: "h1-priv-side-child", URI: privSideOfChild, ActorURI: "https://remote.test/users/carol", RecipientActorID: "act_a", Direction: "inbound", Visibility: "direct", InReplyToURI: storedPubChild, ConversationURI: missingRootConv, DirectlyAddressed: true, ContentText: "dm side of public child", CreatedAt: base.Add(11 * time.Second)},
+
+		// Private-rooted opaque conversation whose root was never stored.
+		{ID: "h1-priv-orphan", URI: privOrphanDM, ActorURI: "https://remote.test/users/carol", RecipientActorID: "act_a", Direction: "inbound", Visibility: "direct", InReplyToURI: "https://remote.test/notes/unstored-dm-root", ConversationURI: privMissingRootConv, DirectlyAddressed: true, ContentText: "orphan dm", CreatedAt: base.Add(20 * time.Second)},
+		{ID: "h1-pub-branch-priv", URI: pubBranchOfPriv, ActorURI: "https://remote.test/users/eve", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", InReplyToURI: privOrphanDM, ConversationURI: privMissingRootConv, ContentText: "public branch", CreatedAt: base.Add(21 * time.Second)},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Public ListThreadNotes by opaque conversation_uri MUST return both public notes with intact ConversationURI.
+	pubByConv, err := s.ListThreadNotes(ctx, pubConv, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubByConv) != 2 || pubByConv[0].URI != pubRoot || pubByConv[1].URI != pubReply {
+		t.Fatalf("ListThreadNotes(pubConv) tainted by private side-replies: got %+v", pubByConv)
+	}
+	for _, n := range pubByConv {
+		if n.ConversationURI != pubConv {
+			t.Fatalf("ListThreadNotes rewrote public ConversationURI on %s: got %q, want %q", n.URI, n.ConversationURI, pubConv)
+		}
+	}
+
+	// 2. Public ListThreadNotes by pubReply MUST also keep ConversationURI intact.
+	pubByReply, err := s.ListThreadNotes(ctx, pubReply, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubByReply) != 2 || pubByReply[0].ConversationURI != pubConv || pubByReply[1].ConversationURI != pubConv {
+		t.Fatalf("ListThreadNotes(pubReply) unexpected: %+v", pubByReply)
+	}
+
+	// 3. Uninvolved actor act_b sees both public notes with intact ConversationURI and neither private side-reply.
+	bThread, err := s.ListThreadNotesForActor(ctx, "act_b", pubConv, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bThread) != 2 || bThread[0].URI != pubRoot || bThread[1].URI != pubReply {
+		t.Fatalf("ListThreadNotesForActor(act_b, pubConv) got %+v", bThread)
+	}
+	for _, n := range bThread {
+		if n.ConversationURI != pubConv {
+			t.Fatalf("ListThreadNotesForActor(act_b) rewrote ConversationURI on %s: got %q, want %q", n.URI, n.ConversationURI, pubConv)
+		}
+	}
+
+	// 4. Involved actor act_a sees all 4 notes (public + own private side-replies).
+	aThread, err := s.ListThreadNotesForActor(ctx, "act_a", pubConv, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aThread) != 4 {
+		t.Fatalf("ListThreadNotesForActor(act_a, pubConv) len=%d, want 4", len(aThread))
+	}
+
+	// 5. Missing public root + private side-reply to stored public reply must NOT taint missingRootConv.
+	pubMissingRoot, err := s.ListThreadNotes(ctx, missingRootConv, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubMissingRoot) != 1 || pubMissingRoot[0].URI != storedPubChild || pubMissingRoot[0].ConversationURI != missingRootConv {
+		t.Fatalf("ListThreadNotes(missingRootConv) tainted: got %+v", pubMissingRoot)
+	}
+
+	// 6. Genuinely private-rooted opaque conversation (even with missing root) MUST still return [] to uninvolved callers.
+	if leaked, err := s.ListThreadNotes(ctx, privMissingRootConv, 50); err != nil || len(leaked) != 0 {
+		t.Fatalf("ListThreadNotes(privMissingRootConv) leaked: len=%d err=%v", len(leaked), err)
+	}
+	if leaked, err := s.ListThreadNotesForActor(ctx, "act_b", privMissingRootConv, 50); err != nil || len(leaked) != 0 {
+		t.Fatalf("ListThreadNotesForActor(act_b, privMissingRootConv) leaked: len=%d err=%v", len(leaked), err)
+	}
+	// Probing pubBranchOfPriv directly masks its conversation_uri to pubBranchOfPriv.
+	branchView, err := s.ListThreadNotes(ctx, pubBranchOfPriv, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(branchView) != 1 || branchView[0].ConversationURI != pubBranchOfPriv {
+		t.Fatalf("expected masked ConversationURI on pubBranchOfPriv, got %+v", branchView)
+	}
+}
+
+func TestListThreadNotesMultiHundredPerformanceNoJITStall(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "perf_actor")
+
+	base := time.Date(2026, 6, 9, 12, 0, 0, 0, time.UTC)
+	convURI := "https://remote.test/contexts/perf-thread-250"
+	rootURI := "https://remote.test/notes/perf-root"
+	if err := s.CreateNote(ctx, &Note{
+		ID: "perf-root", URI: rootURI, ActorURI: "https://remote.test/users/alice",
+		RecipientActorID: "perf_actor", Direction: "inbound", Visibility: "public",
+		ConversationURI: convURI, ContentText: "root", CreatedAt: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 250; i++ {
+		parent := rootURI
+		if i > 1 && i%5 != 0 {
+			parent = fmt.Sprintf("https://remote.test/notes/perf-%03d", i-1)
+		}
+		if err := s.CreateNote(ctx, &Note{
+			ID: fmt.Sprintf("perf-%03d", i), URI: fmt.Sprintf("https://remote.test/notes/perf-%03d", i),
+			ActorURI: "https://remote.test/users/bob", RecipientActorID: "perf_actor",
+			Direction: "inbound", Visibility: "public", InReplyToURI: parent,
+			ConversationURI: convURI, ContentText: fmt.Sprintf("msg %d", i),
+			CreatedAt: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `ANALYZE notes`); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	gotPub, err := s.ListThreadNotes(ctx, "https://remote.test/notes/perf-200", 50)
+	pubElapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotPub) != 50 {
+		t.Fatalf("ListThreadNotes perf thread len=%d, want 50", len(gotPub))
+	}
+	if pubElapsed > 500*time.Millisecond {
+		t.Fatalf("ListThreadNotes on 251-note thread took %v (expected < 500ms, no JIT stall)", pubElapsed)
+	}
+
+	start = time.Now()
+	gotAct, err := s.ListThreadNotesForActor(ctx, "perf_actor", "https://remote.test/notes/perf-200", 50)
+	actElapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotAct) != 50 {
+		t.Fatalf("ListThreadNotesForActor perf thread len=%d, want 50", len(gotAct))
+	}
+	if actElapsed > 500*time.Millisecond {
+		t.Fatalf("ListThreadNotesForActor on 251-note thread took %v (expected < 500ms, no JIT stall)", actElapsed)
+	}
+}
+
+func TestGetRemoteActorByDomainAndUserManyActorsOnSplitDomain(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	// Older target accounts on split-domain ap.split.test.
+	for _, ra := range []*RemoteActor{
+		{
+			URI: "https://ap.split.test/users/alice", Handle: "@alice@split.test",
+			Domain: "ap.split.test", InboxURI: "https://ap.split.test/inbox", FetchedAt: t0,
+		},
+		{
+			URI: "https://ap.split.test/@bob_1", Handle: "@bob_1@split.test",
+			Domain: "ap.split.test", InboxURI: "https://ap.split.test/inbox", FetchedAt: t0.Add(time.Second),
+		},
+		{
+			URI: "https://ap.split.test/@bobX1", Handle: "@bobX1@split.test",
+			Domain: "ap.split.test", InboxURI: "https://ap.split.test/inbox", FetchedAt: t0.Add(2 * time.Second),
+		},
+	} {
+		if err := s.UpsertRemoteActor(ctx, ra); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 30 newer accounts on the same domain (exceeding the LIMIT 25 cap).
+	for i := 1; i <= 30; i++ {
+		u := fmt.Sprintf("newer%02d", i)
+		if err := s.UpsertRemoteActor(ctx, &RemoteActor{
+			URI:       "https://ap.split.test/users/" + u,
+			Handle:    "@" + u + "@split.test",
+			Domain:    "ap.split.test",
+			InboxURI:  "https://ap.split.test/inbox",
+			FetchedAt: t0.Add(time.Duration(i+10) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Also insert a newer prefix-colliding account alice2 to verify Go exact-match filtering.
+	if err := s.UpsertRemoteActor(ctx, &RemoteActor{
+		URI: "https://ap.split.test/users/alice2", Handle: "@alice2@split.test",
+		Domain: "ap.split.test", InboxURI: "https://ap.split.test/inbox", FetchedAt: t0.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotAlice, err := s.GetRemoteActorByDomainAndUser(ctx, "ap.split.test", "alice")
+	if err != nil || gotAlice.URI != "https://ap.split.test/users/alice" {
+		t.Fatalf("GetRemoteActorByDomainAndUser(ap.split.test, alice) = %+v, err=%v", gotAlice, err)
+	}
+	gotBob, err := s.GetRemoteActorByDomainAndUser(ctx, "ap.split.test", "bob_1")
+	if err != nil || gotBob.URI != "https://ap.split.test/@bob_1" {
+		t.Fatalf("GetRemoteActorByDomainAndUser(ap.split.test, bob_1) = %+v, err=%v", gotBob, err)
+	}
+}
+
+func TestFindPrivateConversationNote(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "act_h2")
+
+	base := time.Date(2026, 6, 11, 12, 0, 0, 0, time.UTC)
+	privConv := "urn:h2-priv-dm"
+	privOrphanConv := "urn:h2-priv-orphan"
+	pubConv := "urn:h2-pub-with-priv-side"
+	pubMissingRootConv := "urn:h2-pub-missing-root-with-priv-side"
+
+	for _, n := range []*Note{
+		// Private DM root + private reply.
+		{ID: "h2-dm-root", URI: "https://r.test/h2/dm-root", ActorURI: "https://r.test/users/alice", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "direct", ConversationURI: privConv, DirectlyAddressed: true, ContentText: "dm root", CreatedAt: base},
+		{ID: "h2-dm-reply", URI: "https://r.test/h2/dm-reply", ActorURI: "https://r.test/users/bob", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "direct", InReplyToURI: "https://r.test/h2/dm-root", ConversationURI: privConv, DirectlyAddressed: true, ContentText: "dm reply", CreatedAt: base.Add(time.Second)},
+
+		// Missing private root + private reply whose parent is unstored.
+		{ID: "h2-dm-orphan", URI: "https://r.test/h2/dm-orphan", ActorURI: "https://r.test/users/alice", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "direct", InReplyToURI: "https://r.test/h2/unstored-root", ConversationURI: privOrphanConv, DirectlyAddressed: true, ContentText: "dm orphan", CreatedAt: base.Add(2 * time.Second)},
+
+		// Public-rooted conversation with a private DM side-reply.
+		{ID: "h2-pub-root", URI: "https://r.test/h2/pub-root", ActorURI: "https://r.test/users/alice", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "public", ConversationURI: pubConv, ContentText: "pub root", CreatedAt: base.Add(3 * time.Second)},
+		{ID: "h2-pub-priv-side", URI: "https://r.test/h2/pub-priv-side", ActorURI: "https://r.test/users/bob", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "direct", InReplyToURI: "https://r.test/h2/pub-root", ConversationURI: pubConv, DirectlyAddressed: true, ContentText: "priv side", CreatedAt: base.Add(4 * time.Second)},
+
+		// Missing public root + stored public reply + private DM side-reply to the public reply.
+		{ID: "h2-pub-child", URI: "https://r.test/h2/pub-child", ActorURI: "https://r.test/users/alice", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "public", InReplyToURI: "https://r.test/h2/missing-pub-root", ConversationURI: pubMissingRootConv, ContentText: "pub child", CreatedAt: base.Add(5 * time.Second)},
+		{ID: "h2-pub-child-priv", URI: "https://r.test/h2/pub-child-priv", ActorURI: "https://r.test/users/bob", RecipientActorID: "act_h2", Direction: "inbound", Visibility: "direct", InReplyToURI: "https://r.test/h2/pub-child", ConversationURI: pubMissingRootConv, DirectlyAddressed: true, ContentText: "priv side of pub child", CreatedAt: base.Add(6 * time.Second)},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gotRoot, err := s.FindPrivateConversationNote(ctx, privConv)
+	if err != nil || gotRoot.ID != "h2-dm-root" {
+		t.Fatalf("FindPrivateConversationNote(privConv) = %+v, err=%v; want h2-dm-root", gotRoot, err)
+	}
+	gotOrphan, err := s.FindPrivateConversationNote(ctx, privOrphanConv)
+	if err != nil || gotOrphan.ID != "h2-dm-orphan" {
+		t.Fatalf("FindPrivateConversationNote(privOrphanConv) = %+v, err=%v; want h2-dm-orphan", gotOrphan, err)
+	}
+	if _, err := s.FindPrivateConversationNote(ctx, pubConv); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindPrivateConversationNote(pubConv) err=%v, want ErrNotFound", err)
+	}
+	if _, err := s.FindPrivateConversationNote(ctx, pubMissingRootConv); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindPrivateConversationNote(pubMissingRootConv) err=%v, want ErrNotFound", err)
+	}
+	if _, err := s.FindPrivateConversationNote(ctx, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindPrivateConversationNote(empty) err=%v, want ErrNotFound", err)
+	}
+	if _, err := s.FindPrivateConversationNote(ctx, "urn:does-not-exist"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindPrivateConversationNote(unknown) err=%v, want ErrNotFound", err)
+	}
+}
