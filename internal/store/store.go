@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"golang.org/x/net/idna"
 )
 
 //go:embed migrations/*.sql
@@ -168,8 +169,12 @@ func (s *Store) rebind(q string) string {
 	var b strings.Builder
 	b.Grow(len(q) + 16)
 	idx := 1
+	inQuote := false
 	for i := 0; i < len(q); i++ {
-		if q[i] == '?' {
+		if q[i] == '\'' {
+			inQuote = !inQuote
+			b.WriteByte(q[i])
+		} else if q[i] == '?' && !inQuote {
 			b.WriteByte('$')
 			b.WriteString(strconv.Itoa(idx))
 			idx++
@@ -1123,17 +1128,17 @@ func (s *Store) GetRemoteActorByDomainAndUser(ctx context.Context, domain, usern
 		return nil, ErrNotFound
 	}
 	escUser := escapeSQLLike(strings.ToLower(user))
-	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(
+	rows, err := s.q(ctx).QueryContext(ctx,
 		`SELECT uri, profile_url, handle, domain, display_name, inbox_uri, shared_inbox_uri, public_key_id, public_key_pem, is_bot, fetched_at
 		 FROM remote_actors
-		 WHERE LOWER(domain) = LOWER(?)
+		 WHERE LOWER(domain) = LOWER($1)
 		   AND (
-		     LOWER(LTRIM(BTRIM(handle), '@')) LIKE ? ESCAPE '\'
-		     OR LOWER(uri) LIKE ? ESCAPE '\'
-		     OR LOWER(uri) LIKE ? ESCAPE '\'
+		     LOWER(LTRIM(BTRIM(handle), '@')) LIKE $2 ESCAPE '\'
+		     OR LOWER(RTRIM(SPLIT_PART(SPLIT_PART(uri, '#', 1), '?', 1), '/')) LIKE $3 ESCAPE '\'
+		     OR LOWER(RTRIM(SPLIT_PART(SPLIT_PART(uri, '#', 1), '?', 1), '/')) LIKE $4 ESCAPE '\'
 		   )
-		 ORDER BY fetched_at DESC LIMIT 25`),
-		domain, escUser+"@%", "%/"+escUser+"%", "%/@"+escUser+"%")
+		 ORDER BY fetched_at DESC LIMIT 25`,
+		domain, escUser+"@%", "%/"+escUser, "%/@"+escUser)
 	if err != nil {
 		return nil, err
 	}
@@ -1678,44 +1683,65 @@ func (s *Store) ListInboxNotesWithOptions(ctx context.Context, opts InboxQuery) 
 	return s.queryNotes(ctx, q, args...)
 }
 
+func sqlNoteURINotEqual(alias, excludeExpr string) string {
+	if excludeExpr == "" {
+		return ""
+	}
+	return " AND " + alias + ".uri <> " + excludeExpr
+}
+
 // privateConvPredicatePublic returns a SQL boolean expression that is true when conversation
 // convExpr is privately rooted (so public viewers must not expand or expose it):
 //   (a) a non-public note sits at the root of convExpr, OR
 //   (b) no stored public/unlisted root exists for convExpr AND a non-public note in convExpr
-//       does not reply to a stored public/unlisted note.
+//       is not part of a side-tree branching off a stored public/unlisted note.
 func privateConvPredicatePublic(convExpr string) string {
+	return privateConvPredicatePublicExcluding(convExpr, "")
+}
+
+func privateConvPredicatePublicExcluding(convExpr, excludeExpr string) string {
+	vis := func(alias string) string {
+		return alias + `.visibility IN ('public', 'unlisted')`
+	}
 	return `(
 		EXISTS (
 			SELECT 1 FROM notes priv
 			WHERE priv.uri = ` + convExpr + `
-			  AND priv.visibility NOT IN ('public', 'unlisted')
+			  AND priv.visibility NOT IN ('public', 'unlisted')` + sqlNoteURINotEqual("priv", excludeExpr) + `
 		)
 		OR EXISTS (
 			SELECT 1 FROM notes priv
 			WHERE priv.conversation_uri = ` + convExpr + `
 			  AND priv.in_reply_to_uri = ''
-			  AND priv.visibility NOT IN ('public', 'unlisted')
+			  AND priv.visibility NOT IN ('public', 'unlisted')` + sqlNoteURINotEqual("priv", excludeExpr) + `
 		)
 		OR (
 			NOT EXISTS (
 				SELECT 1 FROM notes pub
 				WHERE pub.uri = ` + convExpr + `
-				  AND pub.visibility IN ('public', 'unlisted')
+				  AND ` + vis("pub") + sqlNoteURINotEqual("pub", excludeExpr) + `
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM notes pub
 				WHERE pub.conversation_uri = ` + convExpr + `
 				  AND pub.in_reply_to_uri = ''
-				  AND pub.visibility IN ('public', 'unlisted')
+				  AND ` + vis("pub") + sqlNoteURINotEqual("pub", excludeExpr) + `
 			)
 			AND EXISTS (
 				SELECT 1 FROM notes priv
 				WHERE priv.conversation_uri = ` + convExpr + `
-				  AND priv.visibility NOT IN ('public', 'unlisted')
-				  AND NOT EXISTS (
-					SELECT 1 FROM notes pubp
-					WHERE pubp.uri = priv.in_reply_to_uri
-					  AND pubp.visibility IN ('public', 'unlisted')
+				  AND priv.visibility NOT IN ('public', 'unlisted')` + sqlNoteURINotEqual("priv", excludeExpr) + `
+				  AND (
+					NOT EXISTS (
+						SELECT 1 FROM notes v
+						WHERE v.conversation_uri = ` + convExpr + `
+						  AND ` + vis("v") + sqlNoteURINotEqual("v", excludeExpr) + `
+					)
+					OR NOT EXISTS (
+						SELECT 1 FROM notes p
+						WHERE p.uri = priv.in_reply_to_uri
+						  AND (` + vis("p") + ` OR p.conversation_uri = ` + convExpr + `)` + sqlNoteURINotEqual("p", excludeExpr) + `
+					)
 				  )
 			)
 		)
@@ -1725,14 +1751,21 @@ func privateConvPredicatePublic(convExpr string) string {
 // privateConvPredicateForActor returns a SQL boolean expression that is true when conversation
 // convExpr is privately rooted by a note unauthorized to actorParam.
 func privateConvPredicateForActor(convExpr, actorParam string) string {
+	return privateConvPredicateForActorExcluding(convExpr, actorParam, "")
+}
+
+func privateConvPredicateForActorExcluding(convExpr, actorParam, excludeExpr string) string {
+	vis := func(alias string) string {
+		return `(` + alias + `.visibility IN ('public', 'unlisted') OR ` + alias + `.local_actor_id = ` + actorParam + ` OR ` + alias + `.recipient_actor_id = ` + actorParam + `)`
+	}
 	unauth := `
 			  AND priv.visibility NOT IN ('public', 'unlisted')
 			  AND COALESCE(priv.local_actor_id, '') <> ` + actorParam + `
-			  AND COALESCE(priv.recipient_actor_id, '') <> ` + actorParam + `
+			  AND COALESCE(priv.recipient_actor_id, '') <> ` + actorParam + sqlNoteURINotEqual("priv", excludeExpr) + `
 			  AND NOT EXISTS (
 				SELECT 1 FROM notes own
 				WHERE own.uri = priv.uri
-				  AND (own.visibility IN ('public', 'unlisted') OR own.local_actor_id = ` + actorParam + ` OR own.recipient_actor_id = ` + actorParam + `)
+				  AND ` + vis("own") + sqlNoteURINotEqual("own", excludeExpr) + `
 			  )`
 	return `(
 		EXISTS (
@@ -1748,25 +1781,136 @@ func privateConvPredicateForActor(convExpr, actorParam string) string {
 			NOT EXISTS (
 				SELECT 1 FROM notes pub
 				WHERE pub.uri = ` + convExpr + `
-				  AND pub.visibility IN ('public', 'unlisted')
+				  AND ` + vis("pub") + sqlNoteURINotEqual("pub", excludeExpr) + `
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM notes pub
 				WHERE pub.conversation_uri = ` + convExpr + `
 				  AND pub.in_reply_to_uri = ''
-				  AND pub.visibility IN ('public', 'unlisted')
+				  AND ` + vis("pub") + sqlNoteURINotEqual("pub", excludeExpr) + `
 			)
 			AND EXISTS (
 				SELECT 1 FROM notes priv
 				WHERE priv.conversation_uri = ` + convExpr + unauth + `
-				  AND NOT EXISTS (
-					SELECT 1 FROM notes pubp
-					WHERE pubp.uri = priv.in_reply_to_uri
-					  AND pubp.visibility IN ('public', 'unlisted')
+				  AND (
+					NOT EXISTS (
+						SELECT 1 FROM notes v
+						WHERE v.conversation_uri = ` + convExpr + `
+						  AND ` + vis("v") + sqlNoteURINotEqual("v", excludeExpr) + `
+					)
+					OR NOT EXISTS (
+						SELECT 1 FROM notes p
+						WHERE p.uri = priv.in_reply_to_uri
+						  AND (` + vis("p") + ` OR p.conversation_uri = ` + convExpr + `)` + sqlNoteURINotEqual("p", excludeExpr) + `
+					)
 				  )
 			)
 		)
 	)`
+}
+
+// PrivateConversationInspection reports whether convURI is privately rooted among prior stored
+// notes (excluding excludeNoteURI), whether it is privately rooted by notes unauthorized to
+// actorID, whether it contains any direct note, and up to 50 recent non-public notes visible to actorID.
+type PrivateConversationInspection struct {
+	IsPrivatelyRooted   bool
+	UnauthorizedToActor bool
+	HasDirectNote       bool
+	ActorPrivateNotes   []*Note
+}
+
+// InspectPrivateConversation evaluates private-conversation ownership and participation for convURI,
+// optionally scoped to local viewer actorID and excluding excludeNoteURI (e.g. an in-flight multi-recipient delivery).
+func (s *Store) InspectPrivateConversation(ctx context.Context, convURI, actorID, excludeNoteURI string) (*PrivateConversationInspection, error) {
+	convURI = strings.TrimSpace(convURI)
+	if convURI == "" {
+		return &PrivateConversationInspection{}, nil
+	}
+	actorID = strings.TrimSpace(actorID)
+	excludeNoteURI = strings.TrimSpace(excludeNoteURI)
+
+	res := &PrivateConversationInspection{}
+	if actorID == "" {
+		if excludeNoteURI == "" {
+			q := `SELECT ` + privateConvPredicatePublicExcluding("$1", "") + `,
+				EXISTS (
+					SELECT 1 FROM notes d
+					WHERE (d.uri = $1 OR d.conversation_uri = $1)
+					  AND d.visibility = 'direct'
+				)`
+			if err := s.q(ctx).QueryRowContext(ctx, q, convURI).Scan(&res.IsPrivatelyRooted, &res.HasDirectNote); err != nil {
+				return nil, err
+			}
+		} else {
+			q := `SELECT ` + privateConvPredicatePublicExcluding("$1", "$2") + `,
+				EXISTS (
+					SELECT 1 FROM notes d
+					WHERE (d.uri = $1 OR d.conversation_uri = $1)
+					  AND d.uri <> $2
+					  AND d.visibility = 'direct'
+				)`
+			if err := s.q(ctx).QueryRowContext(ctx, q, convURI, excludeNoteURI).Scan(&res.IsPrivatelyRooted, &res.HasDirectNote); err != nil {
+				return nil, err
+			}
+		}
+		return res, nil
+	}
+
+	if excludeNoteURI == "" {
+		q := `SELECT ` + privateConvPredicatePublicExcluding("$1", "") + `,
+			` + privateConvPredicateForActorExcluding("$1", "$2", "") + `,
+			EXISTS (
+				SELECT 1 FROM notes d
+				WHERE (d.uri = $1 OR d.conversation_uri = $1)
+				  AND d.visibility = 'direct'
+			)`
+		if err := s.q(ctx).QueryRowContext(ctx, q, convURI, actorID).Scan(
+			&res.IsPrivatelyRooted, &res.UnauthorizedToActor, &res.HasDirectNote,
+		); err != nil {
+			return nil, err
+		}
+		nq := `SELECT ` + noteSelectColsQualified + `
+			FROM notes n
+			WHERE (n.uri = $1 OR n.conversation_uri = $1)
+			  AND n.visibility NOT IN ('public', 'unlisted')
+			  AND (n.local_actor_id = $2 OR n.recipient_actor_id = $2)
+			ORDER BY n.created_at DESC, n.id DESC
+			LIMIT 50`
+		notes, err := s.queryNotes(ctx, nq, convURI, actorID)
+		if err != nil {
+			return nil, err
+		}
+		res.ActorPrivateNotes = notes
+		return res, nil
+	}
+
+	q := `SELECT ` + privateConvPredicatePublicExcluding("$1", "$3") + `,
+		` + privateConvPredicateForActorExcluding("$1", "$2", "$3") + `,
+		EXISTS (
+			SELECT 1 FROM notes d
+			WHERE (d.uri = $1 OR d.conversation_uri = $1)
+			  AND d.uri <> $3
+			  AND d.visibility = 'direct'
+		)`
+	if err := s.q(ctx).QueryRowContext(ctx, q, convURI, actorID, excludeNoteURI).Scan(
+		&res.IsPrivatelyRooted, &res.UnauthorizedToActor, &res.HasDirectNote,
+	); err != nil {
+		return nil, err
+	}
+	nq := `SELECT ` + noteSelectColsQualified + `
+		FROM notes n
+		WHERE (n.uri = $1 OR n.conversation_uri = $1)
+		  AND n.uri <> $3
+		  AND n.visibility NOT IN ('public', 'unlisted')
+		  AND (n.local_actor_id = $2 OR n.recipient_actor_id = $2)
+		ORDER BY n.created_at DESC, n.id DESC
+		LIMIT 50`
+	notes, err := s.queryNotes(ctx, nq, convURI, actorID, excludeNoteURI)
+	if err != nil {
+		return nil, err
+	}
+	res.ActorPrivateNotes = notes
+	return res, nil
 }
 
 // FindPrivateConversationNote returns a stored non-public note that owns/roots convURI using the
@@ -1796,10 +1940,17 @@ func (s *Store) FindPrivateConversationNote(ctx context.Context, convURI string)
 			OR (n.conversation_uri = $1 AND n.in_reply_to_uri = '')
 			OR (
 				n.conversation_uri = $1
-				AND NOT EXISTS (
-					SELECT 1 FROM notes pubp
-					WHERE pubp.uri = n.in_reply_to_uri
-					  AND pubp.visibility IN ('public', 'unlisted')
+				AND (
+					NOT EXISTS (
+						SELECT 1 FROM notes v
+						WHERE v.conversation_uri = $1
+						  AND v.visibility IN ('public', 'unlisted')
+					)
+					OR NOT EXISTS (
+						SELECT 1 FROM notes p
+						WHERE p.uri = n.in_reply_to_uri
+						  AND (p.visibility IN ('public', 'unlisted') OR p.conversation_uri = $1)
+					)
 				)
 			)
 		  )
@@ -1889,6 +2040,7 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			) c
 			WHERE t.depth < 50
 			  AND NOT (c.uri = ANY(t.visited))
+			  AND NOT EXISTS (SELECT 1 FROM conv_seeds cs WHERE cs.uri = c.uri)
 		),
 		dedup AS (
 			SELECT DISTINCT ON (n.uri)
@@ -2052,6 +2204,7 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			) c
 			WHERE t.depth < 50
 			  AND NOT (c.uri = ANY(t.visited))
+			  AND NOT EXISTS (SELECT 1 FROM conv_seeds cs WHERE cs.uri = c.uri)
 		),
 		dedup AS (
 			SELECT DISTINCT ON (n.uri)
@@ -2446,7 +2599,11 @@ func (s *Store) UpdateNoteAttachments(ctx context.Context, noteID string, attach
 	if len(attachments) == 0 {
 		b = []byte("[]")
 	}
-	_, err := s.q(ctx).ExecContext(ctx, s.rebind(`UPDATE notes SET attachments_json = ? WHERE id = ?`), string(b), noteID)
+	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE notes SET attachments_json = ?
+		 WHERE id = ?
+		    OR (uri = (SELECT uri FROM notes WHERE id = ?) AND direction IN ('outbound', 'local'))`),
+		string(b), noteID, noteID)
 	return err
 }
 
@@ -2684,10 +2841,19 @@ func normalizePolicyDomain(raw string) string {
 	d := strings.ToLower(strings.TrimSpace(raw))
 	d = strings.TrimPrefix(d, "*.")
 	d = strings.TrimPrefix(d, ".")
-	if idx := strings.IndexByte(d, ':'); idx > 0 && !strings.Contains(d[idx+1:], ":") {
+	if strings.HasPrefix(d, "[") {
+		if end := strings.IndexByte(d, ']'); end > 0 && (end == len(d)-1 || d[end+1] == ':') {
+			d = d[1:end]
+		}
+	} else if idx := strings.IndexByte(d, ':'); idx > 0 && !strings.Contains(d[idx+1:], ":") {
 		d = d[:idx]
 	}
 	d = strings.TrimRight(d, ".")
+	if d != "" {
+		if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
+			d = strings.TrimRight(strings.ToLower(ascii), ".")
+		}
+	}
 	return d
 }
 
