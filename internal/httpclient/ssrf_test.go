@@ -17,6 +17,13 @@ func TestValidateIPBlocksPrivateAndFly6PN(t *testing.T) {
 		"::1",
 		"fdaa:0:1234::1",
 		"::ffff:127.0.0.1",
+		"64:ff9b::127.0.0.1",     // NAT64 well-known prefix (RFC 6052)
+		"64:ff9b:1::10.0.0.1",    // NAT64 local-use prefix (RFC 8215)
+		"::ffff:0:127.0.0.1",     // IPv4-translated (RFC 2765)
+		"2002:7f00:0001::1",      // 6to4 (RFC 3056)
+		"100::1",                 // Discard-only (RFC 6666)
+		"2001:2::1",              // Benchmarking (RFC 5180)
+		"2001:db8::1",            // Documentation (RFC 3849)
 	}
 	for _, raw := range blocked {
 		addr := netip.MustParseAddr(raw)

@@ -29,6 +29,13 @@ var (
 		"240.0.0.0/4",
 		"::/128",
 		"::1/128",
+		"64:ff9b::/96",    // NAT64 well-known prefix (RFC 6052)
+		"64:ff9b:1::/48",  // NAT64 local-use prefix (RFC 8215)
+		"::ffff:0:0:0/96", // IPv4-translated addresses (RFC 2765)
+		"100::/64",        // Discard-only (RFC 6666)
+		"2001:2::/48",     // Benchmarking (RFC 5180)
+		"2001:db8::/32",   // Documentation (RFC 3849)
+		"2002::/16",       // 6to4 (RFC 3056)
 		"fc00::/7",
 		"fdaa::/16", // Fly.io 6PN internal mesh
 		"fe80::/10",

@@ -26,6 +26,7 @@ import (
 func TestFetchRemoteActorRejectsForeignID(t *testing.T) {
 	ctx := context.Background()
 	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ContentTypeAP)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":    "https://remote.example/users/victim",
 			"type":  "Person",
@@ -2065,5 +2066,673 @@ func TestSignedRedirectsTombstoneKeyVerificationAndFailedKeysTTL(t *testing.T) {
 	e410 := v410.(failedKeyEntry)
 	if !e410.tombstoned || time.Until(e410.until) < 23*time.Hour {
 		t.Fatalf("expected 410 key tombstoned with ~24h TTL, got %+v", e410)
+	}
+}
+
+// TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation verifies:
+// - H1: botChainLength is evaluated per-recipient so direct & followers-only bot loops increment BotHopCount.
+// - H2: unmentioned parentAuthorActorID is never auto-added for direct parents, only for followers parents when
+//       the remote actor is an accepted follower, and invisible/forged local inReplyTo URIs cannot hijack
+//       conversationURI or leak private conversation roots across recipients.
+func TestRound2_H1H2_PerRecipientBotHopsAndConversationIsolation(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-h1h2", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "alice_bot", DisplayName: "Alice Bot", Kind: "agent", SponsorID: "sp-h1h2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "bob_bot", DisplayName: "Bob Bot", Kind: "agent", SponsorID: "sp-h1h2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remoteBot := &store.RemoteActor{
+		URI:      "https://remote.example/users/rbot",
+		Handle:   "@rbot@remote.example",
+		Domain:   "remote.example",
+		InboxURI: "https://remote.example/users/rbot/inbox",
+		IsBot:    true,
+	}
+	if err := st.UpsertRemoteActor(ctx, remoteBot); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Alice sends a direct note (BotHopCount=2, SenderIsBot=true, ConversationURI="urn:secret-dm-thread").
+	dmParentURI := cfg.NoteURI(alice.Actor.Handle, "dm-parent-1")
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:              "dm-parent-1",
+		URI:             dmParentURI,
+		ActorURI:        cfg.ActorURI(alice.Actor.Handle),
+		LocalActorID:    alice.Actor.ID,
+		Direction:       "outbound",
+		Visibility:      "direct",
+		ConversationURI: "urn:secret-dm-thread",
+		ContentHTML:     "<p>secret dm</p>",
+		ContentText:     "secret dm",
+		BotHopCount:     2,
+		SenderIsBot:     true,
+		CreatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1a. Remote bot replies to dmParentURI addressing ONLY Bob (not Alice).
+	// Alice must NOT be auto-added as a recipient (H2), and Bob must NOT inherit Alice's private
+	// ConversationURI or BotHopCount, nor adopt the invisible local dmParentURI as ConversationURI!
+	forgedReplyURI := "https://remote.example/notes/forged-dm-reply"
+	actForged := map[string]any{
+		"id":    "https://remote.example/acts/forged-dm-reply",
+		"type":  "Create",
+		"actor": remoteBot.URI,
+		"object": map[string]any{
+			"id":           forgedReplyURI,
+			"type":         "Note",
+			"attributedTo": remoteBot.URI,
+			"inReplyTo":    dmParentURI,
+			"content":      "<p>probing private local note</p>",
+			"to":           []any{cfg.ActorURI(bob.Actor.Handle)},
+		},
+	}
+	if err := svc.handleInboundCreate(ctx, remoteBot, actForged, "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetNoteByURIForRecipient(ctx, forgedReplyURI, alice.Actor.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected unmentioned direct parent author Alice NOT auto-added, got err=%v", err)
+	}
+	bobNote, err := st.GetNoteByURIForRecipient(ctx, forgedReplyURI, bob.Actor.ID)
+	if err != nil {
+		t.Fatalf("expected Bob to receive note: %v", err)
+	}
+	if bobNote.ConversationURI != forgedReplyURI {
+		t.Fatalf("expected Bob's ConversationURI to fall back to noteURI %q (not leak secret thread or local inReplyTo), got %q", forgedReplyURI, bobNote.ConversationURI)
+	}
+	if bobNote.BotHopCount != 1 {
+		t.Fatalf("expected Bob's BotHopCount=1 (cannot see Alice's private parent), got %d", bobNote.BotHopCount)
+	}
+
+	// 1b. Remote bot replies to dmParentURI addressing Alice explicitly.
+	// Alice CAN see dmParentURI, so Alice inherits ConversationURI="urn:secret-dm-thread" and BotHopCount=3 (H1)!
+	dmReplyURI := "https://remote.example/notes/dm-reply-alice"
+	actDMReply := map[string]any{
+		"id":    "https://remote.example/acts/dm-reply-alice",
+		"type":  "Create",
+		"actor": remoteBot.URI,
+		"object": map[string]any{
+			"id":           dmReplyURI,
+			"type":         "Note",
+			"attributedTo": remoteBot.URI,
+			"inReplyTo":    dmParentURI,
+			"content":      "<p>bot reply in direct thread</p>",
+			"to":           []any{cfg.ActorURI(alice.Actor.Handle)},
+		},
+	}
+	if err := svc.handleInboundCreate(ctx, remoteBot, actDMReply, "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	aliceDMReply, err := st.GetNoteByURIForRecipient(ctx, dmReplyURI, alice.Actor.ID)
+	if err != nil {
+		t.Fatalf("expected Alice to receive DM reply: %v", err)
+	}
+	if aliceDMReply.ConversationURI != "urn:secret-dm-thread" {
+		t.Fatalf("expected Alice to inherit ConversationURI=urn:secret-dm-thread, got %q", aliceDMReply.ConversationURI)
+	}
+	if aliceDMReply.BotHopCount != 3 {
+		t.Fatalf("expected Alice BotHopCount=3 (1 + parent 2) across direct bot loop, got %d", aliceDMReply.BotHopCount)
+	}
+
+	// 2. Followers-only parent: auto-add parentAuthor ONLY when remoteBot has an accepted inbound follow.
+	folParentURI := cfg.NoteURI(alice.Actor.Handle, "fol-parent-1")
+	if err := st.CreateNote(ctx, &store.Note{
+		ID:              "fol-parent-1",
+		URI:             folParentURI,
+		ActorURI:        cfg.ActorURI(alice.Actor.Handle),
+		LocalActorID:    alice.Actor.ID,
+		Direction:       "outbound",
+		Visibility:      "followers",
+		ConversationURI: "urn:followers-thread",
+		ContentHTML:     "<p>followers only</p>",
+		ContentText:     "followers only",
+		BotHopCount:     1,
+		SenderIsBot:     true,
+		CreatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2a. Before remoteBot follows Alice: unmentioned reply to followers-only parent must NOT auto-add Alice.
+	folReplyNoFollowURI := "https://remote.example/notes/fol-reply-nofollow"
+	if err := svc.handleInboundCreate(ctx, remoteBot, map[string]any{
+		"id":    "https://remote.example/acts/fol-reply-nofollow",
+		"type":  "Create",
+		"actor": remoteBot.URI,
+		"object": map[string]any{
+			"id":           folReplyNoFollowURI,
+			"type":         "Note",
+			"attributedTo": remoteBot.URI,
+			"inReplyTo":    folParentURI,
+			"content":      "<p>stranger replying to followers-only note</p>",
+			"to":           []any{PublicCollection},
+		},
+	}, "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetNoteByURIForRecipient(ctx, folReplyNoFollowURI, alice.Actor.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected non-follower reply to followers-only note NOT to auto-add Alice, got err=%v", err)
+	}
+
+	// 2b. After remoteBot has an accepted inbound follow of Alice: Alice IS auto-added and BotHopCount=2!
+	if err := st.UpsertFollow(ctx, &store.Follow{
+		ID:             "fol-rbot-alice",
+		LocalActorID:   alice.Actor.ID,
+		RemoteActorURI: remoteBot.URI,
+		Direction:      "inbound",
+		State:          "accepted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	folReplyWithFollowURI := "https://remote.example/notes/fol-reply-withfollow"
+	if err := svc.handleInboundCreate(ctx, remoteBot, map[string]any{
+		"id":    "https://remote.example/acts/fol-reply-withfollow",
+		"type":  "Create",
+		"actor": remoteBot.URI,
+		"object": map[string]any{
+			"id":           folReplyWithFollowURI,
+			"type":         "Note",
+			"attributedTo": remoteBot.URI,
+			"inReplyTo":    folParentURI,
+			"content":      "<p>follower replying to followers-only note</p>",
+			"to":           []any{PublicCollection},
+		},
+	}, "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	aliceFolReply, err := st.GetNoteByURIForRecipient(ctx, folReplyWithFollowURI, alice.Actor.ID)
+	if err != nil {
+		t.Fatalf("expected accepted follower reply to auto-add Alice: %v", err)
+	}
+	if aliceFolReply.ConversationURI != "urn:followers-thread" || aliceFolReply.BotHopCount != 2 || !aliceFolReply.DirectlyAddressed {
+		t.Fatalf("expected conv=urn:followers-thread, hops=2, directlyAddressed=true, got conv=%q hops=%d direct=%v",
+			aliceFolReply.ConversationURI, aliceFolReply.BotHopCount, aliceFolReply.DirectlyAddressed)
+	}
+
+	// 3. External http(s) inReplyTo (not matching local host/account domain) IS preserved as ConversationURI.
+	extReplyURI := "https://remote.example/notes/ext-reply"
+	extParent := "https://other.example/notes/root-42"
+	if err := svc.handleInboundCreate(ctx, remoteBot, map[string]any{
+		"id":    "https://remote.example/acts/ext-reply",
+		"type":  "Create",
+		"actor": remoteBot.URI,
+		"object": map[string]any{
+			"id":           extReplyURI,
+			"type":         "Note",
+			"attributedTo": remoteBot.URI,
+			"inReplyTo":    extParent,
+			"content":      "<p>reply to external thread</p>",
+			"to":           []any{cfg.ActorURI(bob.Actor.Handle)},
+		},
+	}, "", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	bobExtNote, err := st.GetNoteByURIForRecipient(ctx, extReplyURI, bob.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobExtNote.ConversationURI != extParent {
+		t.Fatalf("expected external inReplyTo %q as ConversationURI, got %q", extParent, bobExtNote.ConversationURI)
+	}
+}
+
+// TestRound2_M7_CanonicalIDAndJSONContentType verifies:
+// - fetchJSONWithStatus rejects non-JSON Content-Types (text/plain, text/html, application/octet-stream).
+// - parseAndStoreRemoteActor rejects same-host non-canonical id != finalURL.
+// - resolveKeyOwner refetches canonical id when a path-style key doc returns "inbox" on a non-canonical URL,
+//   and rejects same-host impersonation.
+// - parseTombstoneKeyOwner only accepts finalURL == id or finalURL == id + "/main-key".
+func TestRound2_M7_CanonicalIDAndJSONContentType(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	_, alicePubPEM, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, evilPubPEM, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/non-json-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`{"id":"` + srv.URL + `/non-json-html","type":"Person","inbox":"` + srv.URL + `/inbox"}`))
+		case "/non-json-plain":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(`{"id":"` + srv.URL + `/non-json-plain","type":"Person","inbox":"` + srv.URL + `/inbox"}`))
+		case "/users/impostor":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    srv.URL + "/users/alice", // same host, different path!
+				"type":  "Person",
+				"inbox": srv.URL + "/users/alice/inbox",
+				"publicKey": map[string]any{
+					"id":           srv.URL + "/users/impostor/main-key",
+					"owner":        srv.URL + "/users/alice",
+					"publicKeyPem": evilPubPEM,
+				},
+			})
+		case "/users/alice":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                srv.URL + "/users/alice",
+				"type":              "Person",
+				"preferredUsername": "alice",
+				"inbox":             srv.URL + "/users/alice/inbox",
+				"publicKey": map[string]any{
+					"id":           srv.URL + "/users/alice/main-key",
+					"owner":        srv.URL + "/users/alice",
+					"publicKeyPem": alicePubPEM,
+				},
+			})
+		case "/users/alice/main-key":
+			// Path-style key URL serving the full actor doc with "inbox" on non-canonical URL.
+			w.Header().Set("Content-Type", "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                srv.URL + "/users/alice",
+				"type":              "Person",
+				"preferredUsername": "alice",
+				"inbox":             srv.URL + "/users/alice/inbox",
+				"publicKey": map[string]any{
+					"id":           srv.URL + "/users/alice/main-key",
+					"owner":        srv.URL + "/users/alice",
+					"publicKeyPem": alicePubPEM,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Non-JSON Content-Types must be rejected.
+	if _, err := svc.FetchRemoteActor(ctx, srv.URL+"/non-json-html", true); err == nil {
+		t.Fatal("expected text/html actor response to be rejected")
+	}
+	if _, err := svc.FetchRemoteActor(ctx, srv.URL+"/non-json-plain", true); err == nil {
+		t.Fatal("expected text/plain actor response to be rejected")
+	}
+
+	// 2. Same-host non-canonical id != finalURL must be rejected.
+	if _, err := svc.FetchRemoteActor(ctx, srv.URL+"/users/impostor", true); err == nil {
+		t.Fatal("expected same-host non-canonical id != finalURL to be rejected")
+	}
+
+	// 3. Path-style key URL returning full actor doc with "inbox" succeeds by refetching canonical id.
+	ra, err := svc.resolveKeyOwner(ctx, srv.URL+"/users/alice/main-key", true, false)
+	if err != nil {
+		t.Fatalf("expected canonical refetch for path-style key doc to succeed: %v", err)
+	}
+	if ra.URI != srv.URL+"/users/alice" || ra.PublicKeyPEM != alicePubPEM {
+		t.Fatalf("unexpected resolved actor: %+v", ra)
+	}
+
+	// 4. Impostor key URL returning alice's id must fail because canonical /users/alice does not publish impostor's keyID.
+	if _, err := svc.resolveKeyOwner(ctx, srv.URL+"/users/impostor/main-key", true, false); err == nil {
+		t.Fatal("expected impostor key doc claiming alice's id to be rejected")
+	}
+
+	// 5. parseTombstoneKeyOwner canonical URL check.
+	tombDoc := map[string]any{
+		"id":   "https://remote.example/users/gone",
+		"type": "Tombstone",
+		"publicKey": map[string]any{
+			"id":           "https://remote.example/users/gone#main-key",
+			"owner":        "https://remote.example/users/gone",
+			"publicKeyPem": alicePubPEM,
+		},
+	}
+	if _, ok := parseTombstoneKeyOwner("https://remote.example/users/gone", "https://remote.example/users/gone#main-key", tombDoc, "https://REMOTE.EXAMPLE/users/gone"); !ok {
+		t.Fatal("expected canonical Tombstone URL (case-insensitive host) to succeed")
+	}
+	if _, ok := parseTombstoneKeyOwner("https://remote.example/users/gone/main-key", "https://remote.example/users/gone#main-key", tombDoc, "https://remote.example/users/gone/main-key"); !ok {
+		t.Fatal("expected Tombstone URL at id+/main-key to succeed")
+	}
+	if _, ok := parseTombstoneKeyOwner("https://remote.example/users/evil", "https://remote.example/users/gone#main-key", tombDoc, "https://remote.example/users/evil"); ok {
+		t.Fatal("expected non-canonical same-host Tombstone URL to be rejected")
+	}
+}
+
+// TestRound2_M8_InboundMoveBlockSandboxAndDedup verifies:
+// - Domain-blocked targetURI is rejected BEFORE any outbound HTTP fetch, and old follows are deleted.
+// - Single fetch (deduplicated) for Move target; actor-blocked target aborts and deletes old follows.
+// - Per-local-actor sandbox deletes follow for sandboxed actors, migrates as pending for manual-approval
+//   or silenced-domain actors, and migrates as accepted for unrestricted actors.
+func TestRound2_M8_InboundMoveBlockSandboxAndDedup(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-m8", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	openActor, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "open_m8", DisplayName: "Open", Kind: "human", SponsorID: "sp-m8",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualActor, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "manual_m8", DisplayName: "Manual", Kind: "human", SponsorID: "sp-m8",
+		ManuallyApprovesFollowers: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sandboxActor, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "sandbox_m8", DisplayName: "Sandbox", Kind: "agent", SponsorID: "sp-m8",
+		Governance: &store.GovernancePolicy{AllowedDomains: []string{"only-allowed.example"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Blocked target domain: ZERO HTTP fetches, old follows deleted.
+	blockedHits := 0
+	blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blockedHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer blockedSrv.Close()
+	blockedHost := strings.TrimPrefix(blockedSrv.URL, "http://")
+	if err := st.UpsertDomainPolicy(ctx, &store.DomainPolicy{Domain: blockedHost, Action: "block", Reason: "defederated"}); err != nil {
+		t.Fatal(err)
+	}
+	oldRemote1 := &store.RemoteActor{
+		URI:      "https://old1.example/users/mover",
+		Handle:   "@mover@old1.example",
+		Domain:   "old1.example",
+		InboxURI: "https://old1.example/users/mover/inbox",
+	}
+	_ = st.UpsertRemoteActor(ctx, oldRemote1)
+	_ = st.UpsertFollow(ctx, &store.Follow{
+		ID: "f-m8-1", LocalActorID: openActor.Actor.ID, RemoteActorURI: oldRemote1.URI, Direction: "inbound", State: "accepted",
+	})
+	if err := svc.handleInboundMove(ctx, oldRemote1, map[string]any{
+		"type":   "Move",
+		"actor":  oldRemote1.URI,
+		"object": oldRemote1.URI,
+		"target": blockedSrv.URL + "/users/newmover",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if blockedHits != 0 {
+		t.Fatalf("expected 0 fetches to blocked target domain, got %d", blockedHits)
+	}
+	if _, err := st.GetFollow(ctx, openActor.Actor.ID, oldRemote1.URI, "inbound"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected old follow deleted when moving to blocked domain, got err=%v", err)
+	}
+	if err := st.DeleteDomainPolicy(ctx, blockedHost); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Valid target server: verify single fetch (deduplicated) and per-actor sandbox/manual-approval enforcement.
+	targetFetches := 0
+	oldRemote2 := &store.RemoteActor{
+		URI:      "https://old2.example/users/mover2",
+		Handle:   "@mover2@old2.example",
+		Domain:   "old2.example",
+		InboxURI: "https://old2.example/users/mover2/inbox",
+	}
+	var targetSrv *httptest.Server
+	targetSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetFetches++
+		w.Header().Set("Content-Type", ContentTypeAP)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                targetSrv.URL + "/users/mover2_new",
+			"type":              "Person",
+			"preferredUsername": "mover2_new",
+			"inbox":             targetSrv.URL + "/users/mover2_new/inbox",
+			"alsoKnownAs":       []string{oldRemote2.URI},
+		})
+	}))
+	defer targetSrv.Close()
+	targetURI := targetSrv.URL + "/users/mover2_new"
+
+	_ = st.UpsertRemoteActor(ctx, oldRemote2)
+	for i, a := range []*store.Actor{openActor.Actor, manualActor.Actor, sandboxActor.Actor} {
+		_ = st.UpsertFollow(ctx, &store.Follow{
+			ID: fmt.Sprintf("f-m8-2-%d", i), LocalActorID: a.ID, RemoteActorURI: oldRemote2.URI, Direction: "inbound", State: "accepted",
+		})
+	}
+	if err := svc.handleInboundMove(ctx, oldRemote2, map[string]any{
+		"type":   "Move",
+		"actor":  oldRemote2.URI,
+		"object": oldRemote2.URI,
+		"target": targetURI,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if targetFetches != 1 {
+		t.Fatalf("expected deduplicated single fetch to target actor, got %d", targetFetches)
+	}
+	// openActor: migrated as accepted.
+	fOpen, err := st.GetFollow(ctx, openActor.Actor.ID, targetURI, "inbound")
+	if err != nil || fOpen.State != "accepted" {
+		t.Fatalf("expected openActor follow migrated as accepted, got follow=%+v err=%v", fOpen, err)
+	}
+	// manualActor: migrated as pending.
+	fManual, err := st.GetFollow(ctx, manualActor.Actor.ID, targetURI, "inbound")
+	if err != nil || fManual.State != "pending" {
+		t.Fatalf("expected manualActor follow migrated as pending, got follow=%+v err=%v", fManual, err)
+	}
+	// sandboxActor: old follow deleted and NOT migrated.
+	if _, err := st.GetFollow(ctx, sandboxActor.Actor.ID, oldRemote2.URI, "inbound"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected sandboxActor old follow deleted, got err=%v", err)
+	}
+	if _, err := st.GetFollow(ctx, sandboxActor.Actor.ID, targetURI, "inbound"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected sandboxActor follow NOT migrated to out-of-sandbox target, got err=%v", err)
+	}
+
+	// 3. Actor-blocked target: aborts and deletes old follows without migrating.
+	oldRemote3 := &store.RemoteActor{
+		URI:      "https://old3.example/users/mover3",
+		Handle:   "@mover3@old3.example",
+		Domain:   "old3.example",
+		InboxURI: "https://old3.example/users/mover3/inbox",
+	}
+	var blockedActorSrv *httptest.Server
+	blockedActorSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", ContentTypeAP)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                blockedActorSrv.URL + "/users/bad_target",
+			"type":              "Person",
+			"preferredUsername": "bad_target",
+			"inbox":             blockedActorSrv.URL + "/users/bad_target/inbox",
+			"alsoKnownAs":       []string{oldRemote3.URI},
+		})
+	}))
+	defer blockedActorSrv.Close()
+	badTargetURI := blockedActorSrv.URL + "/users/bad_target"
+	if err := st.UpsertBlockedActor(ctx, &store.BlockedActor{ActorURI: badTargetURI, Reason: "spam"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.UpsertRemoteActor(ctx, oldRemote3)
+	_ = st.UpsertFollow(ctx, &store.Follow{
+		ID: "f-m8-3", LocalActorID: openActor.Actor.ID, RemoteActorURI: oldRemote3.URI, Direction: "inbound", State: "accepted",
+	})
+	if err := svc.handleInboundMove(ctx, oldRemote3, map[string]any{
+		"type":   "Move",
+		"actor":  oldRemote3.URI,
+		"object": oldRemote3.URI,
+		"target": badTargetURI,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetFollow(ctx, openActor.Actor.ID, oldRemote3.URI, "inbound"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected old follow deleted when moving to blocked actor, got err=%v", err)
+	}
+	if _, err := st.GetFollow(ctx, openActor.Actor.ID, badTargetURI, "inbound"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no follow migrated to blocked actor, got err=%v", err)
+	}
+}
+
+// TestRound2_L1_PostWebFingerMentionSuppressionAnd403 verifies:
+// - Public note mentioning a handle whose post-WebFinger actor host is outside agent sandbox omits
+//   both HTML h-card link and BuildNoteObject Mention tag / cc.
+// - Direct message to a post-WebFinger sandboxed/blocked target returns governance.ErrForbidden.
+func TestRound2_L1_PostWebFingerMentionSuppressionAnd403(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	// Split-domain remote: account domain = apexSrv (allowed by agent), actor host = apSrv (NOT in agent allowlist).
+	var apSrv, apexSrv *httptest.Server
+	apSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/webfinger":
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": r.URL.Query().Get("resource"),
+				"links":   []map[string]any{{"rel": "self", "type": "application/activity+json", "href": apSrv.URL + "/users/split"}},
+			})
+		case "/users/split":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                apSrv.URL + "/users/split",
+				"type":              "Person",
+				"preferredUsername": "split",
+				"url":               apSrv.URL + "/@split",
+				"inbox":             apSrv.URL + "/users/split/inbox",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apSrv.Close()
+
+	apexSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/webfinger" {
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": r.URL.Query().Get("resource"),
+				"links":   []map[string]any{{"rel": "self", "type": "application/activity+json", "href": apSrv.URL + "/users/split"}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apexSrv.Close()
+
+	apexPort := strings.TrimPrefix(apexSrv.URL, "http://127.0.0.1:")
+	apexHost := "localhost:" + apexPort
+	splitHandle := "@split@" + apexHost
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-l1", DisplayName: "Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	prov, err := gov.ProvisionActor(ctx, "", nil, governance.ProvisionActorInput{
+		Handle: "l1_bot", DisplayName: "L1 Bot", Kind: "agent", SponsorID: "sp-l1",
+		Governance: &store.GovernancePolicy{
+			// Allows "localhost" (pre-WebFinger account domain) while rejecting "127.0.0.1"
+			// (post-WebFinger actor host domain) so HandleBlockedOrSandboxed fires post-WebFinger.
+			AllowedDomains:   []string{"localhost"},
+			AllowPublicPosts: true,
+			AllowColdDMs:     true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Public note mentioning splitHandle: post-WebFinger host is outside sandbox -> suppress HTML link & Mention tag.
+	res, err := svc.PublishNote(ctx, "req-l1-pub", nil, prov.Actor, PublishNoteInput{
+		Visibility:  "public",
+		ContentText: "Hello " + splitHandle + "!",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote public failed: %v", err)
+	}
+	if strings.Contains(res.Note.ContentHTML, apSrv.URL) || strings.Contains(res.Note.ContentHTML, `class="u-url mention"`) {
+		t.Fatalf("expected blocked/sandboxed mention href suppressed from ContentHTML, got %q", res.Note.ContentHTML)
+	}
+	noteObj := svc.BuildNoteObject(ctx, prov.Actor, res.Note)
+	if _, hasTag := noteObj["tag"]; hasTag {
+		t.Fatalf("expected Mention tag suppressed from BuildNoteObject, got tag=%v", noteObj["tag"])
+	}
+
+	// 2. Direct message to splitHandle: post-WebFinger sandbox denial must wrap governance.ErrForbidden.
+	_, err = svc.PublishNote(ctx, "req-l1-dm", nil, prov.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "Secret DM to " + splitHandle,
+	})
+	if !errors.Is(err, governance.ErrForbidden) {
+		t.Fatalf("expected governance.ErrForbidden for post-WebFinger sandboxed DM, got %v", err)
+	}
+}
+
+// TestRound2_L2_IdempotentDeleteAfterPurge verifies that a second Delete inbox item
+// after PurgeRemoteActor succeeds idempotently instead of dead-lettering.
+func TestRound2_L2_IdempotentDeleteAfterPurge(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, _ := crypto.NewSealer(make([]byte, 32))
+	cfg := &config.Config{Scheme: "http", HostDomain: "local.test", AccountDomain: "local.test", AllowPrivateFederation: true}
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	svc := NewService(st, cfg, sealer, gov, webhooks.NewDispatcher(st, cfg, sealer, nil), nil)
+
+	remoteURI := "https://remote.example/users/purged"
+	delJSON := fmt.Sprintf(`{"id":"%s#del-1","type":"Delete","actor":"%s","object":"%s"}`, remoteURI, remoteURI, remoteURI)
+	item := &store.InboxItem{
+		ID:             "inbox-del-2",
+		RemoteActorURI: remoteURI,
+		TargetHandle:   "bob",
+		ActivityJSON:   delJSON,
+	}
+	// Remote actor is already purged (not in remote_actors table).
+	if err := svc.processInboxItem(ctx, item); err != nil {
+		t.Fatalf("expected idempotent nil on Delete after PurgeRemoteActor, got %v", err)
 	}
 }
