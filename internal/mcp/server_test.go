@@ -125,13 +125,14 @@ func TestMCPFollowGovernancePausedFreezeSandboxAndInboxAttachments(t *testing.T)
 
 	// 3. read_my_inbox includes image attachments.
 	if err := st.CreateNote(ctx, &store.Note{
-		ID:               "in-img-1",
-		URI:              "https://allowed.example/notes/1",
-		ActorURI:         "https://allowed.example/users/bob",
-		RecipientActorID: actor.ID,
-		Direction:        "inbound",
-		Visibility:       "public",
-		ContentText:      "photo",
+		ID:                "in-img-1",
+		URI:               "https://allowed.example/notes/1",
+		ActorURI:          "https://allowed.example/users/bob",
+		RecipientActorID:  actor.ID,
+		Direction:         "inbound",
+		Visibility:        "public",
+		DirectlyAddressed: true,
+		ContentText:       "photo",
 		Attachments: []store.NoteAttachment{{
 			URL:       "https://allowed.example/media/1.png",
 			MediaType: "image/png",
@@ -500,5 +501,339 @@ func TestMCPSchemasInstructionsFullThreadProfileTrimAndLimits(t *testing.T) {
 		if !isErr || !strings.Contains(errTxt, "not found") {
 			t.Fatalf("expected read_thread(%q) to return not-found error, got isErr=%v txt=%q", missing, isErr, errTxt)
 		}
+	}
+}
+
+func TestMCPMultiChatReadThreadConversationsInboxAndNotifications(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Scheme:                 "http",
+		HostDomain:             "local.test",
+		AccountDomain:          "local.test",
+		AdminAPIKey:            "admin-key",
+		InstanceName:           "MultiChat MCP Test",
+		AllowPrivateFederation: true,
+	}
+	authn := auth.NewAuthenticator(st, cfg.AdminAPIKey, nil, nil)
+	gov := governance.NewEngine(st, cfg, sealer, nil)
+	wh := webhooks.NewDispatcher(st, cfg, sealer, nil)
+	ap := activitypub.NewService(st, cfg, sealer, gov, wh, nil)
+	srv := mcp.NewServer(st, cfg, authn, gov, ap, nil)
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-mc",
+		DisplayName: "Sponsor MC",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aria, err := gov.ProvisionActor(ctx, "req-aria", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle:      "aria",
+		Kind:        "agent",
+		DisplayName: "Aria",
+		SponsorID:   "sp-mc",
+		MintToken:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := gov.ProvisionActor(ctx, "req-other", &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}, governance.ProvisionActorInput{
+		Handle:      "other",
+		Kind:        "agent",
+		DisplayName: "Other",
+		SponsorID:   "sp-mc",
+		MintToken:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postOnlyTok, postOnlyHash, err := crypto.GenerateBearerToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateActorToken(ctx, &store.ActorToken{
+		ID:        "tok-post-only",
+		ActorID:   aria.Actor.ID,
+		Name:      "post-only",
+		TokenHash: postOnlyHash,
+		Scopes:    []string{"post"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	callTool := func(token, tool string, args map[string]any) (string, bool) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tool, "arguments": args},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		txt := ""
+		if len(out.Result.Content) > 0 {
+			txt = out.Result.Content[0].Text
+		}
+		return txt, out.Result.IsError
+	}
+
+	// 1. JSON-RPC 2.0 notification compliance: any absent-id notification returns 202 with empty body.
+	for _, method := range []string{"notifications/initialized", "notifications/cancelled", "notifications/progress", "notifications/unknown"} {
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  method,
+			"params":  map[string]any{"requestId": 1},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+			t.Fatalf("notification %s: expected 202 with empty body, got %d %q", method, rec.Code, rec.Body.String())
+		}
+	}
+	// Unknown method WITH id must still return -32601.
+	{
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 99, "method": "no/such/method"})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "-32601") {
+			t.Fatalf("expected 200 with -32601 for unknown method with id, got %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// Seed threads and inbox notes with sub-second timestamps.
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 123456000, time.UTC)
+	dmRootURI := "https://remote.example/notes/dm-root"
+	dmReplyURI := cfg.NoteURI("aria", "dm-reply")
+	follRootURI := "https://remote.example/notes/foll-root"
+	follReplyURI := cfg.NoteURI("aria", "foll-reply")
+	localNoteURI := cfg.NoteURI("other", "local-ping")
+	passiveNoteURI := "https://remote.example/notes/passive-followed"
+
+	mustNote := func(n *store.Note) {
+		t.Helper()
+		if err := st.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Direct thread: inbound DM + aria's outbound reply.
+	mustNote(&store.Note{
+		ID: "dm-1", URI: dmRootURI, ActorURI: "https://remote.example/users/alice",
+		RecipientActorID: aria.Actor.ID, Direction: "inbound", Visibility: "direct",
+		ConversationURI: dmRootURI, DirectlyAddressed: true,
+		ContentText: "@aria@local.test secret hello", Mentions: []string{"@aria@local.test"},
+		CreatedAt: baseTime,
+	})
+	mustNote(&store.Note{
+		ID: "dm-2", URI: dmReplyURI, ActorURI: cfg.ActorURI("aria"),
+		LocalActorID: aria.Actor.ID, Direction: "outbound", Visibility: "direct",
+		InReplyToURI: dmRootURI, ConversationURI: dmRootURI,
+		ContentText: "@alice@remote.example secret reply", Mentions: []string{"@alice@remote.example"},
+		CreatedAt: baseTime.Add(2 * time.Second),
+	})
+	// Followers-only thread: inbound + aria's outbound reply.
+	mustNote(&store.Note{
+		ID: "foll-1", URI: follRootURI, ActorURI: "https://remote.example/users/bob",
+		RecipientActorID: aria.Actor.ID, Direction: "inbound", Visibility: "followers",
+		ConversationURI: follRootURI, DirectlyAddressed: true,
+		ContentText: "@aria@local.test followers update", Mentions: []string{"@aria@local.test"},
+		CreatedAt: baseTime.Add(5 * time.Second),
+	})
+	mustNote(&store.Note{
+		ID: "foll-2", URI: follReplyURI, ActorURI: cfg.ActorURI("aria"),
+		LocalActorID: aria.Actor.ID, Direction: "outbound", Visibility: "followers",
+		InReplyToURI: follRootURI, ConversationURI: follRootURI,
+		ContentText: "@bob@remote.example got it", Mentions: []string{"@bob@remote.example"},
+		CreatedAt: baseTime.Add(6 * time.Second),
+	})
+	// Local directly-addressed note sharing the EXACT same timestamp as foll-1 (to test since_id tie-breaker)
+	// and verifying untrusted_remote_content=false for local notes.
+	mustNote(&store.Note{
+		ID: "local-1", URI: localNoteURI, ActorURI: cfg.ActorURI("other"),
+		RecipientActorID: aria.Actor.ID, Direction: "local", Visibility: "public",
+		InReplyToURI: follRootURI, ConversationURI: follRootURI, DirectlyAddressed: true,
+		ContentText: "@aria@local.test local ping", Mentions: []string{"@aria@local.test"},
+		CreatedAt: baseTime.Add(5 * time.Second),
+	})
+	// Passive followed note (DirectlyAddressed: false).
+	mustNote(&store.Note{
+		ID: "passive-1", URI: passiveNoteURI, ActorURI: "https://remote.example/users/carol",
+		RecipientActorID: aria.Actor.ID, Direction: "inbound", Visibility: "public",
+		ConversationURI: passiveNoteURI, DirectlyAddressed: false,
+		ContentText: "just broadcasting to followers",
+		CreatedAt:   baseTime.Add(10 * time.Second),
+	})
+
+	// 2. read_thread: resident aria sees direct + followers threads (including own outbound replies),
+	//    while anonymous and other resident cannot see aria's private DM thread.
+	for _, threadURI := range []string{dmRootURI, follRootURI} {
+		if txt, isErr := callTool("", "read_thread", map[string]any{"note_uri": threadURI}); !isErr || !strings.Contains(txt, "not found") {
+			t.Fatalf("expected anonymous read_thread(%s) to hide private thread, got isErr=%v txt=%s", threadURI, isErr, txt)
+		}
+		if txt, isErr := callTool(other.AccessToken, "read_thread", map[string]any{"note_uri": threadURI}); !isErr || !strings.Contains(txt, "not found") {
+			t.Fatalf("expected other resident read_thread(%s) to hide aria's private thread, got isErr=%v txt=%s", threadURI, isErr, txt)
+		}
+	}
+	dmTxt, isErr := callTool(aria.AccessToken, "read_thread", map[string]any{"note_uri": dmRootURI})
+	if isErr {
+		t.Fatalf("aria read_thread(dm) failed: %s", dmTxt)
+	}
+	var dmThread struct {
+		Notes []map[string]any `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(dmTxt), &dmThread); err != nil {
+		t.Fatal(err)
+	}
+	if len(dmThread.Notes) != 2 || dmThread.Notes[0]["uri"] != dmRootURI || dmThread.Notes[1]["uri"] != dmReplyURI {
+		t.Fatalf("expected aria to see both DM root and own outbound reply, got %+v", dmThread.Notes)
+	}
+
+	follTxt, isErr := callTool(aria.AccessToken, "read_thread", map[string]any{"note_uri": follRootURI})
+	if isErr {
+		t.Fatalf("aria read_thread(followers) failed: %s", follTxt)
+	}
+	if !strings.Contains(follTxt, follRootURI) || !strings.Contains(follTxt, follReplyURI) {
+		t.Fatalf("expected aria to see followers thread + outbound reply, got %s", follTxt)
+	}
+
+	// 3. list_conversations: returns aria's conversations with RFC3339Nano, supports before pagination, enforces read_inbox scope.
+	if txt, isErr := callTool(postOnlyTok, "list_conversations", map[string]any{}); !isErr || !strings.Contains(txt, "read_inbox") {
+		t.Fatalf("expected list_conversations without read_inbox scope to fail, got isErr=%v txt=%q", isErr, txt)
+	}
+	convTxt, isErr := callTool(aria.AccessToken, "list_conversations", map[string]any{"limit": 10})
+	if isErr {
+		t.Fatalf("list_conversations failed: %s", convTxt)
+	}
+	var convResp struct {
+		Conversations []struct {
+			ConversationURI string   `json:"conversation_uri"`
+			Visibility      string   `json:"visibility"`
+			Participants    []string `json:"participants"`
+			MessageCount    int      `json:"message_count"`
+			LastNoteURI     string   `json:"last_note_uri"`
+			LastSenderURI   string   `json:"last_sender_uri"`
+			LastDirection   string   `json:"last_direction"`
+			LastContentText string   `json:"last_content_text"`
+			LastCreatedAt   string   `json:"last_created_at"`
+		} `json:"conversations"`
+	}
+	if err := json.Unmarshal([]byte(convTxt), &convResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(convResp.Conversations) != 2 {
+		t.Fatalf("expected 2 conversations (followers + direct), got %d: %s", len(convResp.Conversations), convTxt)
+	}
+	if convResp.Conversations[0].ConversationURI != follRootURI || convResp.Conversations[1].ConversationURI != dmRootURI {
+		t.Fatalf("expected conversations ordered newest first [follRootURI, dmRootURI], got %+v", convResp.Conversations)
+	}
+	if !strings.Contains(convResp.Conversations[0].LastCreatedAt, ".123456Z") {
+		t.Fatalf("expected RFC3339Nano last_created_at, got %q", convResp.Conversations[0].LastCreatedAt)
+	}
+	// before pagination returns only the older DM conversation.
+	olderTxt, isErr := callTool(aria.AccessToken, "list_conversations", map[string]any{
+		"before": baseTime.Add(4 * time.Second).Format(time.RFC3339Nano),
+	})
+	if isErr || !strings.Contains(olderTxt, dmRootURI) || strings.Contains(olderTxt, follRootURI) {
+		t.Fatalf("expected before pagination to return only dmRootURI, got isErr=%v txt=%s", isErr, olderTxt)
+	}
+	if txt, isErr := callTool(aria.AccessToken, "list_conversations", map[string]any{"before": "not-a-date"}); !isErr || !strings.Contains(txt, "invalid before") {
+		t.Fatalf("expected invalid before to error, got isErr=%v txt=%q", isErr, txt)
+	}
+
+	// 4. read_my_inbox: default excludes passive followed note, includes in_reply_to_uri + conversation_uri + RFC3339Nano + untrusted_remote_content.
+	inbTxt, isErr := callTool(aria.AccessToken, "read_my_inbox", map[string]any{"limit": 10})
+	if isErr {
+		t.Fatalf("read_my_inbox failed: %s", inbTxt)
+	}
+	var inbResp struct {
+		Inbox []map[string]any `json:"inbox"`
+	}
+	if err := json.Unmarshal([]byte(inbTxt), &inbResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(inbResp.Inbox) != 3 {
+		t.Fatalf("expected 3 directly-addressed inbox notes (excluding passive-1), got %d: %s", len(inbResp.Inbox), inbTxt)
+	}
+	for _, item := range inbResp.Inbox {
+		if _, ok := item["in_reply_to_uri"]; !ok {
+			t.Fatalf("expected in_reply_to_uri in inbox item: %+v", item)
+		}
+		if _, ok := item["in_reply_to"]; !ok {
+			t.Fatalf("expected in_reply_to in inbox item: %+v", item)
+		}
+		if _, ok := item["conversation_uri"]; !ok {
+			t.Fatalf("expected conversation_uri in inbox item: %+v", item)
+		}
+		createdAt, _ := item["created_at"].(string)
+		if !strings.Contains(createdAt, ".123456Z") {
+			t.Fatalf("expected RFC3339Nano created_at, got %q", createdAt)
+		}
+		if item["id"] == "local-1" {
+			if untrusted, ok := item["untrusted_remote_content"].(bool); !ok || untrusted {
+				t.Fatalf("expected untrusted_remote_content=false for local note, got %+v", item["untrusted_remote_content"])
+			}
+		} else {
+			if untrusted, ok := item["untrusted_remote_content"].(bool); !ok || !untrusted {
+				t.Fatalf("expected untrusted_remote_content=true for inbound note %v, got %+v", item["id"], item["untrusted_remote_content"])
+			}
+		}
+	}
+
+	// include_followed=true includes passive-1.
+	allInbTxt, isErr := callTool(aria.AccessToken, "read_my_inbox", map[string]any{"include_followed": true})
+	if isErr || !strings.Contains(allInbTxt, passiveNoteURI) {
+		t.Fatalf("expected include_followed=true to return passive note, got isErr=%v txt=%s", isErr, allInbTxt)
+	}
+
+	// since + since_id cursor pagination returns only local-1 (same timestamp as foll-1, "local-1" > "foll-1").
+	cursorTxt, isErr := callTool(aria.AccessToken, "read_my_inbox", map[string]any{
+		"since":    baseTime.Add(5 * time.Second).Format(time.RFC3339Nano),
+		"since_id": "foll-1",
+	})
+	if isErr {
+		t.Fatalf("read_my_inbox with since/since_id failed: %s", cursorTxt)
+	}
+	var cursorResp struct {
+		Inbox []map[string]any `json:"inbox"`
+	}
+	if err := json.Unmarshal([]byte(cursorTxt), &cursorResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(cursorResp.Inbox) != 1 || cursorResp.Inbox[0]["id"] != "local-1" {
+		t.Fatalf("expected since+since_id cursor to return only [local-1], got %+v", cursorResp.Inbox)
+	}
+	if txt, isErr := callTool(aria.AccessToken, "read_my_inbox", map[string]any{"since": "bogus"}); !isErr || !strings.Contains(txt, "invalid since") {
+		t.Fatalf("expected invalid since to error, got isErr=%v txt=%q", isErr, txt)
 	}
 }

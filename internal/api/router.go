@@ -166,6 +166,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/actors/{handle}/pin/{noteId}", s.handlePinNote)
 	mux.HandleFunc("DELETE /api/v1/actors/{handle}/pin/{noteId}", s.handleUnpinNote)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/inbox", s.handlePullInbox)
+	mux.HandleFunc("GET /api/v1/actors/{handle}/conversations", s.handleListConversations)
 	mux.HandleFunc("GET /api/v1/actors/{handle}/followers", s.handleListFollowersAPI)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/followers/approve", s.handleApproveFollowerAPI)
 	mux.HandleFunc("POST /api/v1/actors/{handle}/followers/reject", s.handleRejectFollowerAPI)
@@ -667,7 +668,7 @@ func (s *Server) handleAtProfile(w http.ResponseWriter, r *http.Request) {
 	handle := strings.ToLower(strings.TrimPrefix(seg, "@"))
 	if rh, err := s.Store.GetRetiredHandle(r.Context(), handle); err == nil {
 		if wantsActivityPub(r) {
-			activitypub.WriteJSON(w, http.StatusGone, activitypub.ContentTypeAP, s.AP.BuildTombstoneDocument(rh))
+			activitypub.WriteJSON(w, http.StatusGone, activitypub.ContentTypeAP, s.buildRetiredTombstoneDocument(r.Context(), rh))
 			return
 		}
 		http.Error(w, "This account has been retired.", http.StatusGone)
@@ -708,10 +709,32 @@ func (s *Server) withLegacyStatusRedirects(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) buildRetiredTombstoneDocument(ctx context.Context, rh *store.RetiredHandle) map[string]any {
+	doc := s.AP.BuildTombstoneDocument(rh)
+	// Preserve the retired actor's publicKey on the 410 Gone Tombstone so remote servers can
+	// still verify the HTTP signature on queued Delete(Actor) deliveries.
+	if actor, err := s.Store.GetActorByHandle(ctx, rh.Handle); err == nil && actor != nil && actor.RSAPublicKeyPEM != "" {
+		doc["@context"] = []any{
+			"https://www.w3.org/ns/activitystreams",
+			"https://w3id.org/security/v1",
+		}
+		keyID := actor.PublicKeyURI
+		if keyID == "" {
+			keyID = rh.ActorURI + "#main-key"
+		}
+		doc["publicKey"] = map[string]any{
+			"id":           keyID,
+			"owner":        rh.ActorURI,
+			"publicKeyPem": actor.RSAPublicKeyPEM,
+		}
+	}
+	return doc
+}
+
 func (s *Server) handleActorGet(w http.ResponseWriter, r *http.Request) {
 	handle := strings.ToLower(strings.TrimSpace(r.PathValue("handle")))
 	if rh, err := s.Store.GetRetiredHandle(r.Context(), handle); err == nil {
-		activitypub.WriteJSON(w, http.StatusGone, activitypub.ContentTypeAP, s.AP.BuildTombstoneDocument(rh))
+		activitypub.WriteJSON(w, http.StatusGone, activitypub.ContentTypeAP, s.buildRetiredTombstoneDocument(r.Context(), rh))
 		return
 	}
 	actor, err := s.Store.GetActorByHandle(r.Context(), handle)
@@ -1037,6 +1060,11 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 
 	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, maxMediaBytes+(64<<10))
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		if err := r.ParseMultipartForm(maxMediaBytes); err != nil {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "media_too_large_or_invalid_multipart"})
 			return
@@ -1952,12 +1980,28 @@ func (s *Server) handleRetireActor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor.Status = "retired"
-	_ = s.Store.RevokeActorTokens(r.Context(), actor.ID)
-	_ = s.Store.RetireHandle(r.Context(), &store.RetiredHandle{
+	if err := s.Store.RevokeActorTokens(r.Context(), actor.ID); err != nil {
+		slog.ErrorContext(r.Context(), "failed to revoke actor tokens on retire",
+			"actor_id", actor.ID,
+			"handle", actor.Handle,
+			"error", err,
+		)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed_to_revoke_actor_tokens"})
+		return
+	}
+	if err := s.Store.RetireHandle(r.Context(), &store.RetiredHandle{
 		Handle:   actor.Handle,
 		ActorURI: s.Cfg.ActorURI(actor.Handle),
 		Reason:   "retired_by_sponsor",
-	})
+	}); err != nil {
+		slog.ErrorContext(r.Context(), "failed to record retired handle",
+			"actor_id", actor.ID,
+			"handle", actor.Handle,
+			"error", err,
+		)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed_to_retire_handle"})
+		return
+	}
 	s.AP.QueueDeleteActor(r.Context(), actor)
 	s.Governance.RecordAudit(r.Context(), r.Header.Get("X-Request-Id"), p, "actor.retire", "actor", actor.ID, "allowed", "", map[string]any{"handle": actor.Handle})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "retired", "handle": actor.Handle})
@@ -2260,11 +2304,25 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var since time.Time
-	if raw := r.URL.Query().Get("since"); raw != "" {
-		since, _ = time.Parse(time.RFC3339, raw)
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_since_timestamp"})
+			return
+		}
+		since = parsed
 	}
+	sinceID := strings.TrimSpace(r.URL.Query().Get("since_id"))
+	rawIncludeFollowed := strings.TrimSpace(r.URL.Query().Get("include_followed"))
+	includeFollowed := strings.EqualFold(rawIncludeFollowed, "true") || rawIncludeFollowed == "1"
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	notes, err := s.Store.ListInboxNotes(r.Context(), actor.ID, since, limit)
+	notes, err := s.Store.ListInboxNotesWithOptions(r.Context(), store.InboxQuery{
+		RecipientActorID:      actor.ID,
+		DirectlyAddressedOnly: !includeFollowed,
+		Since:                 since,
+		SinceID:               sinceID,
+		Limit:                 limit,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -2275,6 +2333,45 @@ func (s *Server) handlePullInbox(w http.ResponseWriter, r *http.Request) {
 		notes[i].ActorHandle, notes[i].ActorDisplayName = s.lookupActorHandleAndName(r.Context(), notes[i].ActorURI, localUsersPrefix, handleCache)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": notes})
+}
+
+func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	actor, err := s.resolveAPIActor(r, p)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if !p.IsAdmin && p.ActorID != actor.ID && !p.IsSponsorOf(actor.SponsorID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if !p.HasScope("read_inbox") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing_read_inbox_scope"})
+		return
+	}
+	var before time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_before_timestamp"})
+			return
+		}
+		before = parsed
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	convs, err := s.Store.ListConversations(r.Context(), actor.ID, limit, before)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if convs == nil {
+		convs = []*store.ConversationSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversations": convs})
 }
 
 func (s *Server) lookupActorHandleAndName(ctx context.Context, uri, localUsersPrefix string, cache map[string]struct{ handle, name string }) (string, string) {
@@ -2635,9 +2732,29 @@ func (s *Server) handleDecideDraft(w http.ResponseWriter, r *http.Request) {
 		if res.Note != nil {
 			draft.PublishedNoteID = res.Note.ID
 		}
-		_ = runScoped(func(ctx context.Context) error {
-			return s.Store.UpdateDraftNote(ctx, draft)
-		})
+		updateCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		var updateErr error
+		if !p.IsAdmin && p.SponsorID != "" {
+			updateErr = s.Store.WithSponsorScope(updateCtx, p.SponsorID, func(ctx context.Context) error {
+				return s.Store.UpdateDraftNote(ctx, draft)
+			})
+		} else {
+			updateErr = s.Store.UpdateDraftNote(updateCtx, draft)
+		}
+		if updateErr != nil {
+			slog.ErrorContext(updateCtx, "failed to update approved draft after note publish",
+				"draft_id", draft.ID,
+				"published_note_id", draft.PublishedNoteID,
+				"error", updateErr,
+			)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":             "draft_published_but_status_update_failed",
+				"published_note_id": draft.PublishedNoteID,
+				"note":              res.Note,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "draft": draft, "note": res.Note})
 	}
 }

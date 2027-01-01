@@ -1,0 +1,350 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/eidolonlabs-ai/aegispub/internal/crypto"
+	"github.com/eidolonlabs-ai/aegispub/internal/store"
+)
+
+func TestAPI_PullInboxValidationCursorIncludeFollowedAndConversations(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-api-mc",
+		DisplayName: "Sponsor API MC",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	provision := func(handle, displayName string, govPol any) (*store.Actor, string) {
+		t.Helper()
+		payload := map[string]any{
+			"handle":       handle,
+			"kind":         "agent",
+			"display_name": displayName,
+			"sponsor_id":   "sp-api-mc",
+			"mint_token":   true,
+		}
+		if govPol != nil {
+			payload["governance"] = govPol
+		}
+		r, b := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, payload)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("provision %s failed: %d %s", handle, r.StatusCode, b)
+		}
+		var out struct {
+			Actor       store.Actor `json:"actor"`
+			AccessToken string      `json:"access_token"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		return &out.Actor, out.AccessToken
+	}
+	ariaActor, ariaTok := provision("aria", "Aria", nil)
+	_, otherTok := provision("other", "Other", nil)
+	postOnlyTok, postOnlyHash, err := crypto.GenerateBearerToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.store.CreateActorToken(ctx, &store.ActorToken{
+		ID:        "tok-api-post-only",
+		ActorID:   ariaActor.ID,
+		Name:      "post-only",
+		TokenHash: postOnlyHash,
+		Scopes:    []string{"post"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Date(2026, 7, 1, 10, 0, 0, 654321000, time.UTC)
+	convA := "https://remote.example/notes/conv-a"
+	convB := "https://remote.example/notes/conv-b"
+
+	mustNote := func(n *store.Note) {
+		t.Helper()
+		if err := inst.store.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustNote(&store.Note{
+		ID: "n-1", URI: convA, ActorURI: "https://remote.example/users/alice",
+		RecipientActorID: ariaActor.ID, Direction: "inbound", Visibility: "direct",
+		ConversationURI: convA, DirectlyAddressed: true,
+		ContentText: "@aria hello 1", Mentions: []string{inst.cfg.FullHandle("aria")},
+		CreatedAt: baseTime,
+	})
+	// Same timestamp as n-1 with lexicographically greater ID ("n-2" > "n-1") to verify since_id tie-breaker.
+	mustNote(&store.Note{
+		ID: "n-2", URI: convB, ActorURI: "https://remote.example/users/bob",
+		RecipientActorID: ariaActor.ID, Direction: "inbound", Visibility: "public",
+		ConversationURI: convB, DirectlyAddressed: true,
+		ContentText: "@aria hello 2", Mentions: []string{inst.cfg.FullHandle("aria")},
+		CreatedAt: baseTime,
+	})
+	mustNote(&store.Note{
+		ID: "n-3", URI: "https://remote.example/notes/passive", ActorURI: "https://remote.example/users/carol",
+		RecipientActorID: ariaActor.ID, Direction: "inbound", Visibility: "public",
+		ConversationURI: "https://remote.example/notes/passive", DirectlyAddressed: false,
+		ContentText: "passive followed post",
+		CreatedAt:   baseTime.Add(5 * time.Second),
+	})
+
+	// 1. Invalid since returns 400 Bad Request (never silently ignored).
+	if r, body := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/inbox?since=not-a-timestamp", ariaTok, nil); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid since, got %d: %s", r.StatusCode, body)
+	}
+
+	// 2. Default inbox excludes passive followed note (DirectlyAddressedOnly=true).
+	r, body := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/inbox", ariaTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET inbox failed: %d %s", r.StatusCode, body)
+	}
+	var inboxResp struct {
+		Items []store.Note `json:"items"`
+	}
+	if err := json.Unmarshal(body, &inboxResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(inboxResp.Items) != 2 {
+		t.Fatalf("expected 2 directly-addressed inbox notes, got %d: %s", len(inboxResp.Items), body)
+	}
+	if !strings.Contains(string(body), ".654321Z") {
+		t.Fatalf("expected RFC3339Nano created_at in inbox response, got %s", body)
+	}
+
+	// 3. include_followed=true returns all 3 notes.
+	r, body = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/inbox?include_followed=true", ariaTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET inbox?include_followed=true failed: %d %s", r.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &inboxResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(inboxResp.Items) != 3 {
+		t.Fatalf("expected 3 inbox notes with include_followed=true, got %d: %s", len(inboxResp.Items), body)
+	}
+
+	// 4. since + since_id tie-breaker returns only n-2.
+	q := url.Values{}
+	q.Set("since", baseTime.Format(time.RFC3339Nano))
+	q.Set("since_id", "n-1")
+	r, body = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/inbox?"+q.Encode(), ariaTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET inbox with since+since_id failed: %d %s", r.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &inboxResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(inboxResp.Items) != 1 || inboxResp.Items[0].ID != "n-2" {
+		t.Fatalf("expected only [n-2] after (since, since_id=n-1), got %+v", inboxResp.Items)
+	}
+
+	// 5. GET /api/v1/actors/{handle}/conversations auth, scope, validation, and pagination.
+	if r, _ := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/conversations", "", nil); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth on conversations, got %d", r.StatusCode)
+	}
+	if r, _ := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/conversations", otherTok, nil); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for other actor on conversations, got %d", r.StatusCode)
+	}
+	if r, _ := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/conversations", postOnlyTok, nil); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without read_inbox scope on conversations, got %d", r.StatusCode)
+	}
+	if r, _ := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/conversations?before=bad", ariaTok, nil); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid before timestamp, got %d", r.StatusCode)
+	}
+
+	r, body = doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/aria/conversations", ariaTok, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET conversations failed: %d %s", r.StatusCode, body)
+	}
+	var convResp struct {
+		Conversations []store.ConversationSummary `json:"conversations"`
+	}
+	if err := json.Unmarshal(body, &convResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(convResp.Conversations) != 2 {
+		t.Fatalf("expected 2 conversations, got %d: %s", len(convResp.Conversations), body)
+	}
+}
+
+func TestAPI_RetireActorTombstoneIncludesPublicKeyAndRevokesTokens(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-ret",
+		DisplayName: "Sponsor Ret",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pr, pb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, map[string]any{
+		"handle":       "retiring_bot",
+		"kind":         "agent",
+		"display_name": "Retiring Bot",
+		"sponsor_id":   "sp-ret",
+		"mint_token":   true,
+	})
+	if pr.StatusCode != http.StatusCreated {
+		t.Fatalf("provision retiring_bot failed: %d %s", pr.StatusCode, pb)
+	}
+	var aria struct {
+		Actor       store.Actor `json:"actor"`
+		AccessToken string      `json:"access_token"`
+	}
+	if err := json.Unmarshal(pb, &aria); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retire actor via API.
+	r, body := doJSON(t, http.MethodDelete, inst.srv.URL+"/api/v1/actors/retiring_bot", inst.admin, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE actor failed: %d %s", r.StatusCode, body)
+	}
+
+	// Actor token must be revoked.
+	if r, _ := doJSON(t, http.MethodGet, inst.srv.URL+"/api/v1/actors/retiring_bot/inbox", aria.AccessToken, nil); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked token after retirement, got %d", r.StatusCode)
+	}
+
+	// GET /users/retiring_bot, /users/retiring_bot/main-key, and /@retiring_bot (AP Accept)
+	// must all return 410 Gone with a Tombstone containing publicKey for Delete(Actor) signature verification.
+	for _, path := range []string{"/users/retiring_bot", "/users/retiring_bot/main-key", "/@retiring_bot"} {
+		req, _ := http.NewRequest(http.MethodGet, inst.srv.URL+path, nil)
+		req.Header.Set("Accept", "application/activity+json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusGone {
+			t.Fatalf("GET %s: expected 410 Gone, got %d: %s", path, resp.StatusCode, raw)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("GET %s: invalid JSON: %v", path, err)
+		}
+		if doc["type"] != "Tombstone" {
+			t.Fatalf("GET %s: expected type=Tombstone, got %+v", path, doc["type"])
+		}
+		pk, ok := doc["publicKey"].(map[string]any)
+		if !ok {
+			t.Fatalf("GET %s: expected publicKey on Tombstone, got %s", path, raw)
+		}
+		if pk["id"] != aria.Actor.PublicKeyURI || pk["owner"] != inst.cfg.ActorURI("retiring_bot") || pk["publicKeyPem"] != aria.Actor.RSAPublicKeyPEM {
+			t.Fatalf("GET %s: unexpected publicKey: %+v", path, pk)
+		}
+	}
+}
+
+func TestAPI_DecideDraftApprovedNoDoublePublishAndMultipartUploadCleanup(t *testing.T) {
+	ctx := context.Background()
+	inst := newTestInstance(t, "", "")
+
+	if err := inst.store.CreateSponsor(ctx, &store.Sponsor{
+		ID:          "sp-dm",
+		DisplayName: "Sponsor DM",
+		Status:      "active",
+		MaxAgents:   5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pol := store.DefaultAgentGovernance()
+	pol.AutonomyMode = "supervised"
+	pr, pb := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors", inst.admin, map[string]any{
+		"handle":       "sup_bot",
+		"kind":         "agent",
+		"display_name": "Supervised Bot",
+		"sponsor_id":   "sp-dm",
+		"governance":   pol,
+		"mint_token":   true,
+	})
+	if pr.StatusCode != http.StatusCreated {
+		t.Fatalf("provision sup_bot failed: %d %s", pr.StatusCode, pb)
+	}
+	var aria struct {
+		Actor       store.Actor `json:"actor"`
+		AccessToken string      `json:"access_token"`
+	}
+	if err := json.Unmarshal(pb, &aria); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Submit a supervised draft, approve it, and verify a second approval returns 409 Conflict.
+	r, body := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_bot/notes", aria.AccessToken, map[string]any{
+		"content":    "Needs approval",
+		"visibility": "public",
+	})
+	if r.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 draft queued, got %d: %s", r.StatusCode, body)
+	}
+	var pubResp struct {
+		Draft struct {
+			ID string `json:"id"`
+		} `json:"draft"`
+	}
+	if err := json.Unmarshal(body, &pubResp); err != nil || pubResp.Draft.ID == "" {
+		t.Fatalf("expected draft ID in response, got %s", body)
+	}
+
+	r, body = doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+pubResp.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision": "approve",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 approving draft, got %d: %s", r.StatusCode, body)
+	}
+	if r2, body2 := doJSON(t, http.MethodPost, inst.srv.URL+"/api/v1/drafts/"+pubResp.Draft.ID+"/decide", inst.admin, map[string]any{
+		"decision": "approve",
+	}); r2.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate draft approve, got %d: %s", r2.StatusCode, body2)
+	}
+
+	// 2. Multipart media upload succeeds cleanly with temp file cleanup defer.
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("alt_text", "tiny red pixel")
+	fw, err := mw.CreateFormFile("file", "dot.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(pngBuf.Bytes())
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, inst.srv.URL+"/api/v1/actors/sup_bot/media", &mpBuf)
+	req.Header.Set("Authorization", "Bearer "+aria.AccessToken)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for multipart upload, got %d: %s", resp.StatusCode, respBody)
+	}
+}
