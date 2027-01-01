@@ -388,3 +388,364 @@ func TestLocalFollowersAndConversationHelpers(t *testing.T) {
 		t.Fatalf("CountDirectMentionsInConversationSince(conv-2) = %d (err %v), want 0", cnt2, err)
 	}
 }
+
+func TestMigration0013IndexesAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sqlBytes, err := migrationsFS.ReadFile("migrations/0013_conversation_and_follower_indexes.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, string(sqlBytes)); err != nil {
+		t.Fatalf("re-run 0013 migration SQL: %v", err)
+	}
+
+	for _, idxName := range []string{
+		"idx_notes_conversation_uri",
+		"idx_actors_public_key_uri",
+		"idx_follows_activity_uri",
+	} {
+		var count int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1`, idxName).Scan(&count); err != nil {
+			t.Fatalf("query pg_indexes %s: %v", idxName, err)
+		}
+		if count != 1 {
+			t.Fatalf("expected index %s to exist, count=%d", idxName, count)
+		}
+	}
+}
+
+func TestStoreUTCNormalization(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "utc_actor")
+
+	plus5 := time.FixedZone("UTC+5", 5*3600)
+	tUTC := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	tLocal := tUTC.In(plus5) // 15:00+05:00 == 10:00Z
+
+	if err := s.CreateNote(ctx, &Note{
+		ID: "utc-in", URI: "https://r.test/utc-in", ActorURI: "https://r.test/users/alice",
+		RecipientActorID: "utc_actor", Direction: "inbound", Visibility: "direct",
+		ConversationURI: "conv-utc", DirectlyAddressed: true, ContentText: "hi", CreatedAt: tLocal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNote(ctx, &Note{
+		ID: "utc-out", URI: "https://e.test/utc-out", ActorURI: "https://e.test/users/utc_actor",
+		LocalActorID: "utc_actor", Direction: "outbound", Visibility: "direct",
+		ConversationURI: "conv-utc", Mentions: []string{"@alice@r.test"}, ContentText: "yo", CreatedAt: tLocal.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotIn, err := s.GetNoteByID(ctx, "utc-in")
+	if err != nil || !gotIn.CreatedAt.Equal(tUTC) {
+		t.Fatalf("CreateNote did not normalize CreatedAt to UTC: got=%v want=%v err=%v", gotIn.CreatedAt, tUTC, err)
+	}
+
+	// Querying with a non-UTC Since just before tUTC must find utc-in; at tUTC must return empty.
+	inbox, err := s.ListInboxNotesWithOptions(ctx, InboxQuery{
+		RecipientActorID: "utc_actor",
+		Since:            tLocal.Add(-time.Second),
+		Limit:            10,
+	})
+	if err != nil || len(inbox) != 1 || inbox[0].ID != "utc-in" {
+		t.Fatalf("ListInboxNotesWithOptions non-UTC Since failed: len=%d err=%v", len(inbox), err)
+	}
+
+	outCnt, err := s.CountOutboundNotesSince(ctx, "utc_actor", "direct", tLocal.Add(30*time.Second))
+	if err != nil || outCnt != 1 {
+		t.Fatalf("CountOutboundNotesSince non-UTC since = %d err=%v, want 1", outCnt, err)
+	}
+
+	dmCnt, err := s.CountDirectMentionsSince(ctx, "utc_actor", "@alice@r.test", tLocal)
+	if err != nil || dmCnt != 1 {
+		t.Fatalf("CountDirectMentionsSince non-UTC since = %d err=%v, want 1", dmCnt, err)
+	}
+
+	convs, err := s.ListConversationsWithCursor(ctx, "utc_actor", 10, tLocal.Add(2*time.Minute), "")
+	if err != nil || len(convs) != 1 {
+		t.Fatalf("ListConversationsWithCursor non-UTC before len=%d err=%v, want 1", len(convs), err)
+	}
+}
+
+func TestListThreadNotesOpaqueConversationURI(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "act_a")
+	seedActor(t, s, "act_b")
+
+	base := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	opaquePubConv := "tag:mastodon.social,2026-06-02:objectId=42:objectType=Conversation"
+	opaqueDMConv := "https://pleroma.example/contexts/uuid-secret-dm"
+
+	for _, n := range []*Note{
+		{ID: "op-1", URI: "https://m.test/notes/1", ActorURI: "https://m.test/users/alice", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", ConversationURI: opaquePubConv, ContentText: "first", CreatedAt: base},
+		{ID: "op-2", URI: "https://m.test/notes/2", ActorURI: "https://m.test/users/bob", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", InReplyToURI: "https://m.test/notes/1", ConversationURI: opaquePubConv, ContentText: "second", CreatedAt: base.Add(time.Second)},
+		// Descendant whose conversation_uri was not populated, reachable via LATERAL in_reply_to_uri walk.
+		{ID: "op-3", URI: "https://m.test/notes/3", ActorURI: "https://m.test/users/alice", RecipientActorID: "act_a", Direction: "inbound", Visibility: "public", InReplyToURI: "https://m.test/notes/2", ConversationURI: "", ContentText: "third", CreatedAt: base.Add(2 * time.Second)},
+		// Private DM under opaque conversation URI visible only to act_a.
+		{ID: "dm-op-1", URI: "https://p.test/notes/dm1", ActorURI: "https://p.test/users/alice", RecipientActorID: "act_a", Direction: "inbound", Visibility: "direct", ConversationURI: opaqueDMConv, DirectlyAddressed: true, ContentText: "secret 1", CreatedAt: base.Add(3 * time.Second)},
+		{ID: "dm-op-2", URI: "https://e.test/notes/dm2", ActorURI: "https://e.test/users/act_a", LocalActorID: "act_a", Direction: "outbound", Visibility: "direct", InReplyToURI: "https://p.test/notes/dm1", ConversationURI: opaqueDMConv, ContentText: "secret 2", CreatedAt: base.Add(4 * time.Second)},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pubThread, err := s.ListThreadNotes(ctx, opaquePubConv, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubThread) != 3 || pubThread[0].URI != "https://m.test/notes/1" || pubThread[1].URI != "https://m.test/notes/2" || pubThread[2].URI != "https://m.test/notes/3" {
+		t.Fatalf("unexpected opaque public thread: %+v", pubThread)
+	}
+
+	// Private opaque conversation must NOT leak to public ListThreadNotes or to act_b.
+	if leaked, err := s.ListThreadNotes(ctx, opaqueDMConv, 20); err != nil || len(leaked) != 0 {
+		t.Fatalf("ListThreadNotes leaked opaque private conversation: len=%d err=%v", len(leaked), err)
+	}
+	if leaked, err := s.ListThreadNotesForActor(ctx, "act_b", opaqueDMConv, 20); err != nil || len(leaked) != 0 {
+		t.Fatalf("ListThreadNotesForActor(act_b) leaked opaque private conversation: len=%d err=%v", len(leaked), err)
+	}
+	dmThread, err := s.ListThreadNotesForActor(ctx, "act_a", opaqueDMConv, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dmThread) != 2 || dmThread[0].URI != "https://p.test/notes/dm1" || dmThread[1].URI != "https://e.test/notes/dm2" {
+		t.Fatalf("unexpected opaque private thread for act_a: %+v", dmThread)
+	}
+}
+
+func TestListConversationsRootPostAndCursorTieBreaker(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "me")
+
+	base := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	rootURI := "https://e.test/users/me/notes/root-1"
+	for _, n := range []*Note{
+		// Top-level unmentioned public root note by me.
+		{ID: "root-1", URI: rootURI, ActorURI: "https://e.test/users/me", LocalActorID: "me", Direction: "outbound", Visibility: "public", ConversationURI: rootURI, ContentText: "announcement", CreatedAt: base},
+		// Unreplied top-level public note by me (must NOT appear in conversations).
+		{ID: "root-alone", URI: "https://e.test/users/me/notes/alone", ActorURI: "https://e.test/users/me", LocalActorID: "me", Direction: "outbound", Visibility: "public", ContentText: "solo", CreatedAt: base.Add(time.Minute)},
+		// Bob replies to root-1 at base + 5m.
+		{ID: "reply-bob", URI: "https://r.test/notes/bob-1", ActorURI: "https://r.test/users/bob", RecipientActorID: "me", Direction: "inbound", Visibility: "public", InReplyToURI: rootURI, ConversationURI: rootURI, DirectlyAddressed: true, Mentions: []string{"@me@e.test"}, ContentText: "nice post", CreatedAt: base.Add(5 * time.Minute)},
+		// Two DMs with the EXACT same timestamp (base + 5m) to test (before, beforeURI) tie-breaking.
+		{ID: "tie-a", URI: "https://r.test/conv-a", ActorURI: "https://r.test/users/alice", RecipientActorID: "me", Direction: "inbound", Visibility: "direct", ConversationURI: "https://r.test/conv-a", DirectlyAddressed: true, ContentText: "a", CreatedAt: base.Add(5 * time.Minute)},
+		{ID: "tie-b", URI: "https://r.test/conv-b", ActorURI: "https://r.test/users/carol", RecipientActorID: "me", Direction: "inbound", Visibility: "direct", ConversationURI: "https://r.test/conv-b", DirectlyAddressed: true, ContentText: "b", CreatedAt: base.Add(5 * time.Minute)},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Page through all 3 conversations (all at base+5m, ordered by conv_uri DESC) 1 at a time using cursor.
+	var seen []string
+	var cursorTime time.Time
+	var cursorURI string
+	for i := 0; i < 4; i++ {
+		page, err := s.ListConversationsWithCursor(ctx, "me", 1, cursorTime, cursorURI)
+		if err != nil {
+			t.Fatalf("page %d: %v", i, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		cs := page[0]
+		seen = append(seen, cs.ConversationURI)
+		if cs.ConversationURI == rootURI {
+			if cs.MessageCount != 2 {
+				t.Fatalf("expected root conversation MessageCount=2 (root + reply), got %d", cs.MessageCount)
+			}
+			hasMe := false
+			for _, p := range cs.Participants {
+				if p == "https://e.test/users/me" {
+					hasMe = true
+				}
+			}
+			if !hasMe {
+				t.Fatalf("expected root author in Participants, got %v", cs.Participants)
+			}
+		}
+		cursorTime = cs.LastCreatedAt
+		cursorURI = cs.ConversationURI
+	}
+	if len(seen) != 3 || seen[0] != "https://r.test/conv-b" || seen[1] != "https://r.test/conv-a" || seen[2] != rootURI {
+		t.Fatalf("unexpected cursor-paginated order: %v", seen)
+	}
+}
+
+func TestUpdateDraftNoteClaimed(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSponsor(ctx, &Sponsor{ID: "sp-cas", DisplayName: "CAS", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateActor(ctx, &Actor{
+		ID: "act-cas", Handle: "act_cas", Kind: "agent", SponsorID: "sp-cas",
+		DisplayName: "CAS", Status: "active", RSAPrivateKeyEnc: "v1:x", RSAPublicKeyPEM: "x",
+		PublicKeyURI: "https://e.test/users/act_cas#main-key", Governance: DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	draft := &DraftNote{
+		ID: "draft-cas-1", ActorID: "act-cas", SponsorID: "sp-cas",
+		Visibility: "public", ContentText: "hello", Status: "pending_approval",
+	}
+	if err := s.CreateDraftNote(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimDraftForApproval(ctx, draft.ID, "claiming:tok-a", time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("ClaimDraftForApproval: claimed=%v err=%v", claimed, err)
+	}
+
+	now := time.Now().UTC()
+	draft.Status = "approved"
+	draft.DecidedBy = "sponsor:sp-cas"
+	draft.PublishedNoteID = "note-1"
+	draft.DecidedAt = &now
+
+	// Wrong claim token must fail CAS.
+	ok, err := s.UpdateDraftNoteClaimed(ctx, draft, "claiming:tok-b")
+	if err != nil || ok {
+		t.Fatalf("expected false with wrong claim token, got ok=%v err=%v", ok, err)
+	}
+	// Correct claim token succeeds.
+	ok, err = s.UpdateDraftNoteClaimed(ctx, draft, "claiming:tok-a")
+	if err != nil || !ok {
+		t.Fatalf("expected true with matching claim token, got ok=%v err=%v", ok, err)
+	}
+	// Re-finalizing after approval must fail CAS.
+	ok, err = s.UpdateDraftNoteClaimed(ctx, draft, "claiming:tok-a")
+	if err != nil || ok {
+		t.Fatalf("expected false on second finalize, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCountDirectMentionsAliasesSince(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedActor(t, s, "sender")
+
+	t0 := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	for _, n := range []*Note{
+		{ID: "al-1", URI: "https://e.test/al-1", ActorURI: "https://e.test/users/sender", LocalActorID: "sender", Direction: "outbound", Visibility: "direct", ConversationURI: "conv-1", Mentions: []string{"@alice@remote.test"}, CreatedAt: t0.Add(time.Minute)},
+		{ID: "al-2", URI: "https://e.test/al-2", ActorURI: "https://e.test/users/sender", LocalActorID: "sender", Direction: "outbound", Visibility: "direct", ConversationURI: "conv-1", Mentions: []string{"alice@alias.example"}, CreatedAt: t0.Add(2 * time.Minute)},
+		// Mentions both aliases in one note -> must count as 1 distinct note.
+		{ID: "al-3", URI: "https://e.test/al-3", ActorURI: "https://e.test/users/sender", LocalActorID: "sender", Direction: "outbound", Visibility: "direct", ConversationURI: "conv-1", Mentions: []string{"@alice@remote.test", "@alice@alias.example"}, CreatedAt: t0.Add(3 * time.Minute)},
+		// Different conversation.
+		{ID: "al-4", URI: "https://e.test/al-4", ActorURI: "https://e.test/users/sender", LocalActorID: "sender", Direction: "outbound", Visibility: "direct", ConversationURI: "conv-2", Mentions: []string{"@alice@alias.example"}, CreatedAt: t0.Add(4 * time.Minute)},
+	} {
+		if err := s.CreateNote(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	aliases := []string{"@alice@remote.test", "ALICE@ALIAS.EXAMPLE"}
+	convCnt, err := s.CountDirectMentionsAliasesSince(ctx, "sender", "conv-1", aliases, t0)
+	if err != nil || convCnt != 3 {
+		t.Fatalf("CountDirectMentionsAliasesSince(conv-1) = %d err=%v, want 3", convCnt, err)
+	}
+	globCnt, err := s.CountDirectMentionsAliasesSince(ctx, "sender", "", aliases, t0)
+	if err != nil || globCnt != 4 {
+		t.Fatalf("CountDirectMentionsAliasesSince(global) = %d err=%v, want 4", globCnt, err)
+	}
+}
+
+func TestListLocalFollowerIDsUnionBranchesAndReleaseDeferred(t *testing.T) {
+	ctx := context.Background()
+	s, err := openTestStore(ctx, t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "https://local.test"
+	seedActorWithKey(t, s, "target", "target", "active", baseURL)
+	seedActorWithKey(t, s, "other_target", "other_target", "active", baseURL)
+	// Branch 1 follower with /main-key suffix.
+	if err := s.CreateActor(ctx, &Actor{
+		ID: "f_slash", Handle: "f_slash", Kind: "human", DisplayName: "f_slash", Status: "active",
+		RSAPrivateKeyEnc: "v1:x", RSAPublicKeyPEM: "x",
+		PublicKeyURI: baseURL + "/users/f_slash/main-key", Governance: DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Branch 2 follower whose public_key_uri differs from remote_actor_uri, matched via activity_uri + target_a.
+	if err := s.CreateActor(ctx, &Actor{
+		ID: "f_acturi", Handle: "f_acturi", Kind: "human", DisplayName: "f_acturi", Status: "active",
+		RSAPrivateKeyEnc: "v1:x", RSAPublicKeyPEM: "x",
+		PublicKeyURI: "https://alt.test/users/f_acturi#main-key", Governance: DefaultAgentGovernance(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Actor with a colliding activity_uri pointing to other_target (must NOT match target).
+	seedActorWithKey(t, s, "f_spoof", "f_spoof", "active", baseURL)
+
+	for _, f := range []*Follow{
+		{ID: "ff1", LocalActorID: "target", RemoteActorURI: baseURL + "/users/f_slash", Direction: "inbound", ActivityURI: "a-slash", State: "accepted"},
+		{ID: "ff2", LocalActorID: "target", RemoteActorURI: baseURL + "/users/f_acturi", Direction: "inbound", ActivityURI: "a-shared", State: "accepted"},
+		{ID: "ff3", LocalActorID: "f_acturi", RemoteActorURI: baseURL + "/users/target", Direction: "outbound", ActivityURI: "a-shared", State: "accepted"},
+		{ID: "ff4", LocalActorID: "target", RemoteActorURI: "https://remote.test/users/x", Direction: "inbound", ActivityURI: "a-collide", State: "accepted"},
+		{ID: "ff5", LocalActorID: "f_spoof", RemoteActorURI: baseURL + "/users/other_target", Direction: "outbound", ActivityURI: "a-collide", State: "accepted"},
+	} {
+		if err := s.UpsertFollow(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.ListLocalFollowerIDs(ctx, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "f_acturi" || got[1] != "f_slash" {
+		t.Fatalf("ListLocalFollowerIDs = %v, want [f_acturi, f_slash]", got)
+	}
+
+	// L4: ReleaseDeferredDeliveries(ctx, actorID) must wake previously-retried pending jobs.
+	future := time.Now().UTC().Add(10 * time.Minute)
+	if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{
+		ID: "job-retried", LocalActorID: "target", TargetInbox: "https://remote.test/inbox",
+		ActivityID: "act-1", ActivityJSON: "{}", Attempt: 2, LastError: "503 upstream",
+		NextAttemptAt: future, Status: "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueDeliveryJob(ctx, &DeliveryJob{
+		ID: "job-other", LocalActorID: "other_target", TargetInbox: "https://remote.test/inbox",
+		ActivityID: "act-2", ActivityJSON: "{}", Attempt: 2, LastError: "503 upstream",
+		NextAttemptAt: future, Status: "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseDeferredDeliveries(ctx, "target"); err != nil {
+		t.Fatal(err)
+	}
+	due, err := s.ClaimDueDeliveryJobs(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].ID != "job-retried" {
+		t.Fatalf("expected only job-retried to wake, got %+v", due)
+	}
+}

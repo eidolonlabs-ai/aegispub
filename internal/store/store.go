@@ -1271,6 +1271,8 @@ func (s *Store) MigrateRemoteFollows(ctx context.Context, oldRemoteURI, newRemot
 func (s *Store) CreateNote(ctx context.Context, n *Note) error {
 	if n.CreatedAt.IsZero() {
 		n.CreatedAt = time.Now().UTC()
+	} else {
+		n.CreatedAt = n.CreatedAt.UTC()
 	}
 	if n.ConversationURI == "" && n.InReplyToURI == "" {
 		n.ConversationURI = n.URI
@@ -1562,12 +1564,13 @@ func (s *Store) ListInboxNotesWithOptions(ctx context.Context, opts InboxQuery) 
 		orderBy = "ORDER BY created_at DESC, id DESC LIMIT ?"
 		args = append(args, limit)
 	} else {
+		since := opts.Since.UTC()
 		if opts.SinceID != "" {
 			conds = append(conds, "(created_at, id) > (?, ?)")
-			args = append(args, opts.Since, opts.SinceID)
+			args = append(args, since, opts.SinceID)
 		} else {
 			conds = append(conds, "created_at > ?")
-			args = append(args, opts.Since)
+			args = append(args, since)
 		}
 		orderBy = "ORDER BY created_at ASC, id ASC LIMIT ?"
 		args = append(args, limit)
@@ -1611,31 +1614,44 @@ func (s *Store) ListThreadNotes(ctx context.Context, rootOrReplyURI string, limi
 			  AND a.depth < 50
 			  AND NOT (p.uri = ANY(a.visited))
 		),
+		conv_seeds AS (
+			SELECT DISTINCT n.uri
+			FROM notes n
+			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
+			  AND NOT EXISTS (
+				SELECT 1 FROM notes priv
+				WHERE priv.uri = $1 AND priv.visibility NOT IN ('public', 'unlisted')
+			  )
+			  AND n.conversation_uri = $1
+			  AND n.visibility IN ('public', 'unlisted')
+		),
 		root AS (
 			SELECT uri FROM (
-				SELECT COALESCE(
-					(SELECT uri FROM ancestors ORDER BY depth DESC LIMIT 1),
-					CASE
-						WHEN NOT EXISTS (
-							SELECT 1 FROM notes priv
-							WHERE priv.uri = $1 AND priv.visibility NOT IN ('public', 'unlisted')
-						) THEN $1
-						ELSE NULL
-					END
-				) AS uri
-			) candidate
-			WHERE uri IS NOT NULL
+				SELECT uri FROM ancestors ORDER BY depth DESC LIMIT 1
+			) anc
+			UNION
+			SELECT uri FROM conv_seeds
+			UNION
+			SELECT $1 AS uri
+			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
+			  AND NOT EXISTS (SELECT 1 FROM conv_seeds)
+			  AND NOT EXISTS (
+				SELECT 1 FROM notes priv
+				WHERE priv.uri = $1 AND priv.visibility NOT IN ('public', 'unlisted')
+			  )
 		),
 		thread_uris(uri, depth, visited) AS (
 			SELECT r.uri, 0, ARRAY[r.uri] FROM root r
 			UNION ALL
 			SELECT c.uri, t.depth + 1, t.visited || c.uri
 			FROM thread_uris t
-			JOIN (
-				SELECT DISTINCT uri, in_reply_to_uri
-				FROM notes
-				WHERE visibility IN ('public', 'unlisted')
-			) c ON c.in_reply_to_uri = t.uri
+			CROSS JOIN LATERAL (
+				SELECT DISTINCT n.uri
+				FROM notes n
+				WHERE n.in_reply_to_uri = t.uri
+				  AND n.visibility IN ('public', 'unlisted')
+				  AND NOT EXISTS (SELECT 1 FROM conv_seeds cs WHERE cs.uri = n.uri)
+			) c
 			WHERE t.depth < 50
 			  AND NOT (c.uri = ANY(t.visited))
 		),
@@ -1728,34 +1744,50 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 			  AND a.depth < 50
 			  AND NOT (p.uri = ANY(a.visited))
 		),
+		conv_seeds AS (
+			SELECT DISTINCT n.uri
+			FROM notes n
+			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
+			  AND NOT EXISTS (
+				SELECT 1 FROM notes priv
+				WHERE priv.uri = $2
+				  AND priv.visibility NOT IN ('public', 'unlisted')
+				  AND COALESCE(priv.local_actor_id, '') <> $1
+				  AND COALESCE(priv.recipient_actor_id, '') <> $1
+			  )
+			  AND n.conversation_uri = $2
+			  AND (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
+		),
 		root AS (
 			SELECT uri FROM (
-				SELECT COALESCE(
-					(SELECT uri FROM ancestors ORDER BY depth DESC LIMIT 1),
-					CASE
-						WHEN NOT EXISTS (
-							SELECT 1 FROM notes priv
-							WHERE priv.uri = $2
-							  AND priv.visibility NOT IN ('public', 'unlisted')
-							  AND COALESCE(priv.local_actor_id, '') <> $1
-							  AND COALESCE(priv.recipient_actor_id, '') <> $1
-						) THEN $2
-						ELSE NULL
-					END
-				) AS uri
-			) candidate
-			WHERE uri IS NOT NULL
+				SELECT uri FROM ancestors ORDER BY depth DESC LIMIT 1
+			) anc
+			UNION
+			SELECT uri FROM conv_seeds
+			UNION
+			SELECT $2 AS uri
+			WHERE NOT EXISTS (SELECT 1 FROM ancestors)
+			  AND NOT EXISTS (SELECT 1 FROM conv_seeds)
+			  AND NOT EXISTS (
+				SELECT 1 FROM notes priv
+				WHERE priv.uri = $2
+				  AND priv.visibility NOT IN ('public', 'unlisted')
+				  AND COALESCE(priv.local_actor_id, '') <> $1
+				  AND COALESCE(priv.recipient_actor_id, '') <> $1
+			  )
 		),
 		thread_uris(uri, depth, visited) AS (
 			SELECT r.uri, 0, ARRAY[r.uri] FROM root r
 			UNION ALL
 			SELECT c.uri, t.depth + 1, t.visited || c.uri
 			FROM thread_uris t
-			JOIN (
-				SELECT DISTINCT uri, in_reply_to_uri
-				FROM notes
-				WHERE visibility IN ('public', 'unlisted') OR local_actor_id = $1 OR recipient_actor_id = $1
-			) c ON c.in_reply_to_uri = t.uri
+			CROSS JOIN LATERAL (
+				SELECT DISTINCT n.uri
+				FROM notes n
+				WHERE n.in_reply_to_uri = t.uri
+				  AND (n.visibility IN ('public', 'unlisted') OR n.local_actor_id = $1 OR n.recipient_actor_id = $1)
+				  AND NOT EXISTS (SELECT 1 FROM conv_seeds cs WHERE cs.uri = n.uri)
+			) c
 			WHERE t.depth < 50
 			  AND NOT (c.uri = ANY(t.visited))
 		),
@@ -1805,14 +1837,21 @@ func (s *Store) ListThreadNotesForActor(ctx context.Context, actorID, rootOrRepl
 // ListConversations groups direct messages and addressed threads for actorID by conversation_uri
 // (falling back to uri), ordered by most recent activity descending.
 func (s *Store) ListConversations(ctx context.Context, actorID string, limit int, before time.Time) ([]*ConversationSummary, error) {
+	return s.ListConversationsWithCursor(ctx, actorID, limit, before, "")
+}
+
+// ListConversationsWithCursor groups direct messages and addressed threads for actorID by conversation_uri
+// (falling back to uri), including actorID's own top-level root notes when others reply to them,
+// ordered by most recent activity descending with an optional (before, beforeURI) tie-breaker cursor.
+func (s *Store) ListConversationsWithCursor(ctx context.Context, actorID string, limit int, before time.Time, beforeURI string) ([]*ConversationSummary, error) {
 	if strings.TrimSpace(actorID) == "" {
 		return []*ConversationSummary{}, nil
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	q := `WITH dedup AS (
-			SELECT DISTINCT ON (uri)
+	q := `WITH addressed_notes AS (
+			SELECT
 				COALESCE(NULLIF(conversation_uri, ''), uri) AS conv_uri,
 				uri, actor_uri, direction, visibility, content_text, mentions_json, created_at, id
 			FROM notes
@@ -1820,6 +1859,22 @@ func (s *Store) ListConversations(ctx context.Context, actorID string, limit int
 				(local_actor_id = ? AND (visibility = 'direct' OR in_reply_to_uri <> '' OR mentions_json <> '[]'))
 				OR (recipient_actor_id = ? AND (visibility = 'direct' OR directly_addressed = TRUE))
 			)
+		),
+		combined AS (
+			SELECT conv_uri, uri, actor_uri, direction, visibility, content_text, mentions_json, created_at, id
+			FROM addressed_notes
+			UNION ALL
+			SELECT
+				COALESCE(NULLIF(conversation_uri, ''), uri) AS conv_uri,
+				uri, actor_uri, direction, visibility, content_text, mentions_json, created_at, id
+			FROM notes
+			WHERE local_actor_id = ?
+			  AND uri IN (SELECT DISTINCT conv_uri FROM addressed_notes)
+		),
+		dedup AS (
+			SELECT DISTINCT ON (uri)
+				conv_uri, uri, actor_uri, direction, visibility, content_text, mentions_json, created_at, id
+			FROM combined
 			ORDER BY uri, CASE direction WHEN 'outbound' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, created_at ASC
 		),
 		agg AS (
@@ -1842,10 +1897,17 @@ func (s *Store) ListConversations(ctx context.Context, actorID string, limit int
 			a.msg_count, l.uri, l.actor_uri, l.direction, l.content_text, l.created_at
 		FROM agg a
 		JOIN latest l ON l.conv_uri = a.conv_uri`
-	args := []any{actorID, actorID}
+	args := []any{actorID, actorID, actorID}
 	if !before.IsZero() {
-		q += ` WHERE l.created_at < ?`
-		args = append(args, before)
+		before = before.UTC()
+		beforeURI = strings.TrimSpace(beforeURI)
+		if beforeURI != "" {
+			q += ` WHERE (l.created_at < ? OR (l.created_at = ? AND a.conv_uri < ?))`
+			args = append(args, before, before, beforeURI)
+		} else {
+			q += ` WHERE l.created_at < ?`
+			args = append(args, before)
+		}
 	}
 	q += ` ORDER BY l.created_at DESC, a.conv_uri DESC LIMIT ?`
 	args = append(args, limit)
@@ -1903,7 +1965,7 @@ func (s *Store) ListConversations(ctx context.Context, actorID string, limit int
 
 func (s *Store) CountOutboundNotesSince(ctx context.Context, localActorID string, visibility string, since time.Time) (int, error) {
 	q := `SELECT COUNT(*) FROM notes WHERE local_actor_id = ? AND direction IN ('outbound', 'local') AND created_at >= ?`
-	args := []any{localActorID, since}
+	args := []any{localActorID, since.UTC()}
 	if visibility != "" {
 		q += " AND visibility = ?"
 		args = append(args, visibility)
@@ -2179,6 +2241,28 @@ func (s *Store) UpdateDraftNote(ctx context.Context, d *DraftNote) error {
 		`UPDATE draft_notes SET content_text = ?, status = ?, decided_by = ?, decision_note = ?, published_note_id = ?, decided_at = ? WHERE id = ?`),
 		d.ContentText, d.Status, d.DecidedBy, d.DecisionNote, d.PublishedNoteID, d.DecidedAt, d.ID)
 	return err
+}
+
+// UpdateDraftNoteClaimed atomically finalizes a draft only if it is still pending_approval and
+// owned by expectedClaimToken, preventing a stale approval worker from overwriting a concurrent decision.
+func (s *Store) UpdateDraftNoteClaimed(ctx context.Context, d *DraftNote, expectedClaimToken string) (bool, error) {
+	if strings.TrimSpace(expectedClaimToken) == "" {
+		return false, nil
+	}
+	var decidedAt *time.Time
+	if d.DecidedAt != nil {
+		t := d.DecidedAt.UTC()
+		decidedAt = &t
+	}
+	res, err := s.q(ctx).ExecContext(ctx, s.rebind(
+		`UPDATE draft_notes SET content_text = ?, status = ?, decided_by = ?, decision_note = ?, published_note_id = ?, decided_at = ?
+		 WHERE id = ? AND status = 'pending_approval' AND decided_by = ?`),
+		d.ContentText, d.Status, d.DecidedBy, d.DecisionNote, d.PublishedNoteID, decidedAt, d.ID, expectedClaimToken)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // ClaimDraftForApproval atomically claims a pending draft with a recoverable lease so concurrent

@@ -179,20 +179,20 @@ func (s *Store) DeferDeliveryJob(ctx context.Context, id string, until time.Time
 }
 
 // ReleaseDeferredDeliveries resets next_attempt_at to now for pending delivery jobs that were
-// deferred while an actor was paused or agents were globally frozen (attempt = 0, last_error = ”).
+// deferred while an actor was paused or agents were globally frozen.
 func (s *Store) ReleaseDeferredDeliveries(ctx context.Context, localActorID string) error {
 	now := time.Now().UTC()
-	if strings.TrimSpace(localActorID) != "" {
+	if id := strings.TrimSpace(localActorID); id != "" {
 		_, err := s.q(ctx).ExecContext(ctx, s.rebind(
 			`UPDATE delivery_jobs SET next_attempt_at = ?, updated_at = ?
-			 WHERE local_actor_id = ? AND status = 'pending' AND attempt = 0 AND last_error = ''`),
-			now, now, localActorID)
+			 WHERE local_actor_id = ? AND status = 'pending' AND next_attempt_at > ?`),
+			now, now, id, now)
 		return err
 	}
 	_, err := s.q(ctx).ExecContext(ctx, s.rebind(
 		`UPDATE delivery_jobs SET next_attempt_at = ?, updated_at = ?
-		 WHERE status = 'pending' AND attempt = 0 AND last_error = ''`),
-		now, now)
+		 WHERE status = 'pending' AND attempt = 0 AND last_error = '' AND next_attempt_at > ?`),
+		now, now, now)
 	return err
 }
 
@@ -317,37 +317,54 @@ func (s *Store) LastInboundInConversation(ctx context.Context, recipientActorID,
 
 // CountDirectMentionsSince counts direct notes from the local actor that mention handle after since.
 func (s *Store) CountDirectMentionsSince(ctx context.Context, localActorID, handle string, since time.Time) (int, error) {
-	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(handle)), "@")
-	if norm == "" {
-		return 0, nil
-	}
-	escRepl := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	escWithAt := escRepl.Replace("@" + norm)
-	escNoAt := escRepl.Replace(norm)
-	var n int
-	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
-		WHERE local_actor_id = ? AND direction = 'outbound' AND visibility = 'direct'
-		AND (mentions_json LIKE ? ESCAPE '\' OR mentions_json LIKE ? ESCAPE '\') AND created_at > ?`),
-		localActorID, `%"`+escWithAt+`"%`, `%"`+escNoAt+`"%`, since).Scan(&n)
-	return n, err
+	return s.CountDirectMentionsAliasesSince(ctx, localActorID, "", []string{handle}, since)
 }
 
 // CountDirectMentionsInConversationSince counts outbound direct notes from localActorID
 // within conversationURI that mention targetHandle after since.
 func (s *Store) CountDirectMentionsInConversationSince(ctx context.Context, localActorID, conversationURI, targetHandle string, since time.Time) (int, error) {
 	conv := strings.TrimSpace(conversationURI)
-	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(targetHandle)), "@")
-	if conv == "" || norm == "" {
+	if conv == "" {
+		return 0, nil
+	}
+	return s.CountDirectMentionsAliasesSince(ctx, localActorID, conv, []string{targetHandle}, since)
+}
+
+// CountDirectMentionsAliasesSince counts distinct outbound direct notes from localActorID
+// mentioning any of handles (normalized with or without leading '@') after since (UTC).
+// When conversationURI is non-empty, the count is scoped to that conversation; otherwise it is global.
+func (s *Store) CountDirectMentionsAliasesSince(ctx context.Context, localActorID, conversationURI string, handles []string, since time.Time) (int, error) {
+	seen := make(map[string]bool, len(handles))
+	normHandles := make([]string, 0, len(handles))
+	for _, h := range handles {
+		norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "@")
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		normHandles = append(normHandles, norm)
+	}
+	if len(normHandles) == 0 {
 		return 0, nil
 	}
 	escRepl := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	escWithAt := escRepl.Replace("@" + norm)
-	escNoAt := escRepl.Replace(norm)
+	args := []any{localActorID}
+	q := `SELECT COUNT(DISTINCT id) FROM notes WHERE local_actor_id = ? AND direction = 'outbound' AND visibility = 'direct'`
+	if conv := strings.TrimSpace(conversationURI); conv != "" {
+		q += ` AND conversation_uri = ?`
+		args = append(args, conv)
+	}
+	likeConds := make([]string, 0, len(normHandles))
+	for _, norm := range normHandles {
+		escWithAt := escRepl.Replace("@" + norm)
+		escNoAt := escRepl.Replace(norm)
+		likeConds = append(likeConds, `(mentions_json LIKE ? ESCAPE '\' OR mentions_json LIKE ? ESCAPE '\')`)
+		args = append(args, `%"`+escWithAt+`"%`, `%"`+escNoAt+`"%`)
+	}
+	q += ` AND (` + strings.Join(likeConds, " OR ") + `) AND created_at > ?`
+	args = append(args, since.UTC())
 	var n int
-	err := s.q(ctx).QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM notes
-		WHERE local_actor_id = ? AND conversation_uri = ? AND direction = 'outbound' AND visibility = 'direct'
-		AND (mentions_json LIKE ? ESCAPE '\' OR mentions_json LIKE ? ESCAPE '\') AND created_at > ?`),
-		localActorID, conv, `%"`+escWithAt+`"%`, `%"`+escNoAt+`"%`, since).Scan(&n)
+	err := s.q(ctx).QueryRowContext(ctx, s.rebind(q), args...).Scan(&n)
 	return n, err
 }
 
@@ -411,28 +428,36 @@ func (s *Store) ListLocalFollowerIDs(ctx context.Context, localActorID string) (
 	if strings.TrimSpace(localActorID) == "" {
 		return []string{}, nil
 	}
-	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(`SELECT DISTINCT a.id
+	rows, err := s.q(ctx).QueryContext(ctx, s.rebind(`SELECT id FROM (
+		SELECT a.id
 		FROM follows f
 		JOIN actors a
 		  ON a.status = 'active'
-		 AND (
-			a.public_key_uri = f.remote_actor_uri || '#main-key'
-			OR (
-				f.activity_uri <> ''
-				AND EXISTS (
-					SELECT 1 FROM follows f_out
-					WHERE f_out.local_actor_id = a.id
-					  AND f_out.direction = 'outbound'
-					  AND f_out.state = 'accepted'
-					  AND f_out.activity_uri = f.activity_uri
-				)
-			)
-		 )
+		 AND a.public_key_uri IN (f.remote_actor_uri || '#main-key', f.remote_actor_uri || '/main-key')
 		WHERE f.local_actor_id = ?
 		  AND f.direction = 'inbound'
 		  AND f.state = 'accepted'
 		  AND a.id <> ?
-		ORDER BY a.id ASC`), localActorID, localActorID)
+		UNION
+		SELECT a.id
+		FROM follows f
+		JOIN follows f_out
+		  ON f.activity_uri <> ''
+		 AND f_out.activity_uri = f.activity_uri
+		 AND f_out.direction = 'outbound'
+		 AND f_out.state = 'accepted'
+		JOIN actors a
+		  ON a.id = f_out.local_actor_id
+		 AND a.status = 'active'
+		JOIN actors target_a
+		  ON target_a.id = f.local_actor_id
+		 AND target_a.public_key_uri IN (f_out.remote_actor_uri || '#main-key', f_out.remote_actor_uri || '/main-key')
+		WHERE f.local_actor_id = ?
+		  AND f.direction = 'inbound'
+		  AND f.state = 'accepted'
+		  AND a.id <> ?
+	) sub
+	ORDER BY id ASC`), localActorID, localActorID, localActorID, localActorID)
 	if err != nil {
 		return nil, err
 	}

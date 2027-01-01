@@ -878,15 +878,20 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 			}
 		}
 
-		isParentCoParticipant := func(ph ParsedHandle, targetURI string) bool {
+		isParentAuthor := func(ph ParsedHandle, targetURI string) bool {
 			if parent == nil {
 				return false
 			}
 			m := ph.Canonical()
-			if (targetURI != "" && strings.EqualFold(targetURI, parent.ActorURI)) ||
-				(targetURI == "" && mentionMatchesActorURI(m, parent.ActorURI)) {
-				return true
+			return (targetURI != "" && strings.EqualFold(targetURI, parent.ActorURI)) ||
+				(targetURI == "" && mentionMatchesActorURI(m, parent.ActorURI))
+		}
+
+		isParentCoMention := func(ph ParsedHandle, targetURI string) bool {
+			if parent == nil {
+				return false
 			}
+			m := ph.Canonical()
 			for _, pm := range parent.Mentions {
 				if pParsed, err := ParseFediverseHandle(pm); err == nil {
 					if pParsed.Canonical() == ph.Canonical() || pParsed.CanonicalHostOnly() == ph.CanonicalHostOnly() {
@@ -897,6 +902,16 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 				}
 			}
 			return false
+		}
+
+		isAllowedCoMention := func(ph ParsedHandle, targetURI string) bool {
+			if !isParentCoMention(ph, targetURI) {
+				return false
+			}
+			if req.Visibility == "direct" {
+				return parent.Visibility == "direct" && parent.TrustTier != "stranger"
+			}
+			return true
 		}
 
 		targetURIs := make([]string, len(parsedMentions))
@@ -913,11 +928,13 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 					lastInbound, _ = e.Store.LastInboundFrom(ctx, actor.ID, targetURI)
 				}
 				repliedToInbound := false
-				if isParentCoParticipant(ph, targetURI) {
+				if isParentAuthor(ph, targetURI) {
 					repliedToInbound = true
 					if lastInbound.IsZero() || parent.CreatedAt.After(lastInbound) {
 						lastInbound = parent.CreatedAt
 					}
+				} else if isAllowedCoMention(ph, targetURI) {
+					repliedToInbound = true
 				}
 				if !gov.AllowColdDMs && !req.SkipApproval && !repliedToInbound && lastInbound.IsZero() {
 					follows := false
@@ -962,24 +979,32 @@ func (e *Engine) EvaluateOutboundNote(ctx context.Context, reqID string, p *auth
 				return dec, dErr
 			}
 			// Anti-pester: at most N direct messages to someone since they last replied
-			// (scoped per conversation when replying in an existing thread, global for brand-new DMs).
+			// (scoped per conversation only when replying to a stored inbound parent in which the target
+			// has spoken or is an authorized co-participant; otherwise global).
 			if gov.MaxUnansweredOutbound > 0 {
 				for idx, ph := range parsedMentions {
+					targetURI := targetURIs[idx]
+					lookupURI := targetURI
+					if lookupURI == "" && isParentAuthor(ph, "") {
+						lookupURI = parent.ActorURI
+					}
+					aliases := e.resolveMentionAliases(ctx, ph, lookupURI)
 					var (
-						n   int
-						err error
+						n               int
+						err             error
+						convLastInbound time.Time
 					)
-					if conversationURI != "" {
-						var convLastInbound time.Time
-						if targetURIs[idx] != "" {
-							convLastInbound, _ = e.Store.LastInboundInConversation(ctx, actor.ID, conversationURI, targetURIs[idx])
-						}
-						if isParentCoParticipant(ph, targetURIs[idx]) && (convLastInbound.IsZero() || parent.CreatedAt.After(convLastInbound)) {
-							convLastInbound = parent.CreatedAt
-						}
-						n, err = e.Store.CountDirectMentionsInConversationSince(ctx, actor.ID, conversationURI, ph.Canonical(), convLastInbound)
+					if conversationURI != "" && targetURI != "" {
+						convLastInbound, _ = e.Store.LastInboundInConversation(ctx, actor.ID, conversationURI, targetURI)
+					}
+					if isParentAuthor(ph, targetURI) && (convLastInbound.IsZero() || parent.CreatedAt.After(convLastInbound)) {
+						convLastInbound = parent.CreatedAt
+					}
+					isLegitimateConvParticipant := isParentAuthor(ph, targetURI) || isAllowedCoMention(ph, targetURI)
+					if parent != nil && conversationURI != "" && (!convLastInbound.IsZero() || isLegitimateConvParticipant) {
+						n, err = e.Store.CountDirectMentionsAliasesSince(ctx, actor.ID, conversationURI, aliases, convLastInbound)
 					} else {
-						n, err = e.Store.CountDirectMentionsSince(ctx, actor.ID, ph.Canonical(), lastInboundByMention[idx])
+						n, err = e.Store.CountDirectMentionsAliasesSince(ctx, actor.ID, "", aliases, lastInboundByMention[idx])
 					}
 					if err != nil {
 						return nil, fmt.Errorf("check unanswered outbound count: %w", err)
@@ -1236,6 +1261,27 @@ func (e *Engine) resolveParsedHandleURI(ctx context.Context, ph ParsedHandle) st
 		}
 	}
 	return ""
+}
+
+func (e *Engine) resolveMentionAliases(ctx context.Context, ph ParsedHandle, targetURI string) []string {
+	aliases := []string{ph.Canonical()}
+	if ph.CanonicalHostOnly() != ph.Canonical() {
+		aliases = append(aliases, ph.CanonicalHostOnly())
+	}
+	if e.Cfg != nil && (e.isLocalDomain(ph.HostPort) || e.isLocalDomain(ph.Host)) {
+		if d := strings.ToLower(strings.TrimSpace(e.Cfg.AccountDomain)); d != "" {
+			aliases = append(aliases, "@"+ph.User+"@"+d)
+		}
+		if d := strings.ToLower(strings.TrimSpace(e.Cfg.HostDomain)); d != "" {
+			aliases = append(aliases, "@"+ph.User+"@"+d)
+		}
+	}
+	if targetURI != "" {
+		if ra, err := e.Store.GetRemoteActorByURI(ctx, targetURI); err == nil && ra != nil && strings.TrimSpace(ra.Handle) != "" {
+			aliases = append(aliases, ra.Handle)
+		}
+	}
+	return aliases
 }
 
 // mentionMatchesActorURI reports whether a mention ("@user@host" or actor URI) matches actorURI

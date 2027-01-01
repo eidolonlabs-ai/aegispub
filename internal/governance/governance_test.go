@@ -300,3 +300,212 @@ func TestEvaluateOutboundNoteConversationScopedAntiPester(t *testing.T) {
 		t.Fatalf("expected global max_unanswered_outbound_reached for brand-new DM, got dec=%+v err=%v", dec, err)
 	}
 }
+
+func TestEvaluateOutboundNoteCoMentionRestrictionsAndSilentTimestamp(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Scheme: "https", HostDomain: "example.test", AccountDomain: "example.test"}
+	eng := governance.NewEngine(st, cfg, sealer, nil)
+
+	gov := store.DefaultAgentGovernance()
+	gov.AllowColdDMs = false
+	gov.MaxUnansweredOutbound = 1
+	agent := setupGovernanceAgent(t, st, eng, "agent_h5", gov)
+	p := &auth.Principal{ActorID: agent.ID, Handle: agent.Handle, SponsorID: agent.SponsorID}
+
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	strangerURI := "https://remote.test/users/mallory"
+	followerURI := "https://remote.test/users/alice"
+
+	// 1. Public stranger post mentioning @bob@remote.test must NOT authorize direct DM to @bob@remote.test.
+	pubStrangerURI := "https://remote.test/notes/pub-stranger"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "pub-stranger", URI: pubStrangerURI, ActorURI: strangerURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "public", ConversationURI: pubStrangerURI, DirectlyAddressed: true,
+		TrustTier: "stranger", Mentions: []string{"@agent_h5@example.test", "@bob@remote.test"},
+		ContentText: "hey public", CreatedAt: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err := eng.EvaluateOutboundNote(ctx, "req-pub-stranger", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "dm to co-mentioned stranger", InReplyToURI: pubStrangerURI,
+		Mentions: []string{"@mallory@remote.test", "@bob@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "cold_dm_to_stranger" {
+		t.Fatalf("expected cold_dm_to_stranger for public stranger co-mention, got dec=%+v err=%v", dec, err)
+	}
+
+	// 2. Direct stranger post mentioning @bob@remote.test must NOT authorize direct DM to @bob@remote.test.
+	dmStrangerURI := "https://remote.test/notes/dm-stranger"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "dm-stranger", URI: dmStrangerURI, ActorURI: strangerURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: dmStrangerURI, DirectlyAddressed: true,
+		TrustTier: "stranger", Mentions: []string{"@agent_h5@example.test", "@bob@remote.test"},
+		ContentText: "hey dm", CreatedAt: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-dm-stranger", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "dm to stranger's co-mention", InReplyToURI: dmStrangerURI,
+		Mentions: []string{"@mallory@remote.test", "@bob@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "cold_dm_to_stranger" {
+		t.Fatalf("expected cold_dm_to_stranger for direct stranger co-mention, got dec=%+v err=%v", dec, err)
+	}
+	// Replying solely to the stranger author of the DM is still allowed.
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-dm-stranger-author", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "reply to author only", InReplyToURI: dmStrangerURI,
+		Mentions: []string{"@mallory@remote.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("expected reply to stranger DM author to be allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// 3. Direct follower group DM: Alice's subsequent reply must NOT reset silent Bob's anti-pester clock.
+	groupConv := "https://remote.test/notes/group-follower-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "gf-1", URI: groupConv, ActorURI: followerURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: groupConv, DirectlyAddressed: true,
+		TrustTier: "follower", Mentions: []string{"@agent_h5@example.test", "@bob@remote.test"},
+		ContentText: "group 1", CreatedAt: t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Agent sends first reply mentioning Alice + Bob.
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "gf-out-1", URI: "https://example.test/notes/gf-out-1", ActorURI: cfg.ActorURI(agent.Handle),
+		LocalActorID: agent.ID, Direction: "outbound", Visibility: "direct",
+		InReplyToURI: groupConv, ConversationURI: groupConv,
+		Mentions: []string{"@alice@remote.test", "@bob@remote.test"},
+		ContentText: "reply 1", CreatedAt: t0.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Alice sends a follow-up in the group DM while Bob remains silent.
+	gf2URI := "https://remote.test/notes/group-follower-2"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "gf-2", URI: gf2URI, ActorURI: followerURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", InReplyToURI: "https://example.test/notes/gf-out-1",
+		ConversationURI: groupConv, DirectlyAddressed: true, TrustTier: "follower",
+		Mentions: []string{"@agent_h5@example.test", "@bob@remote.test"},
+		ContentText: "group 2", CreatedAt: t0.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Replying to Alice + silent Bob must be denied (Bob's unanswered count is still 1).
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-gf-silent-bob", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "pinging silent bob again", InReplyToURI: gf2URI,
+		Mentions: []string{"@alice@remote.test", "@bob@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("expected max_unanswered_outbound_reached for silent co-participant Bob, got dec=%+v err=%v", dec, err)
+	}
+	// Replying to Alice alone is allowed because Alice spoke at t0+4m.
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-gf-alice-only", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "replying to alice", InReplyToURI: gf2URI,
+		Mentions: []string{"@alice@remote.test"},
+	})
+	if err != nil || dec.Decision != "allowed" {
+		t.Fatalf("expected reply to Alice alone to be allowed, got dec=%+v err=%v", dec, err)
+	}
+}
+
+func TestEvaluateOutboundNoteAntiPesterFabricatedReplyAndAliases(t *testing.T) {
+	ctx := context.Background()
+	st, err := storetest.Open(ctx, t)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	sealer, err := crypto.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Scheme: "https", HostDomain: "example.test", AccountDomain: "example.test"}
+	eng := governance.NewEngine(st, cfg, sealer, nil)
+
+	gov := store.DefaultAgentGovernance()
+	gov.AllowColdDMs = true
+	gov.MaxUnansweredOutbound = 1
+	agent := setupGovernanceAgent(t, st, eng, "agent_m11", gov)
+	p := &auth.Principal{ActorID: agent.ID, Handle: agent.Handle, SponsorID: agent.SponsorID}
+
+	aliceURI := "https://remote.test/users/alice"
+	if err := st.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI: aliceURI, Handle: "@alice@alias.example", Domain: "remote.test",
+		InboxURI: "https://remote.test/inbox",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	// Earlier unanswered outbound DM mentioning Alice's alias handle.
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "out-alias-1", URI: "https://example.test/notes/out-alias-1",
+		ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", ConversationURI: "https://example.test/notes/out-alias-1",
+		Mentions: []string{"@alice@alias.example"}, ContentText: "first cold dm", CreatedAt: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fabricated InReplyToURI must fall back to global anti-pester and deny.
+	dec, err := eng.EvaluateOutboundNote(ctx, "req-fake-reply", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "bypass attempt", InReplyToURI: "https://evil.test/fake-note-999",
+		Mentions: []string{"@alice@alias.example"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("expected fabricated InReplyToURI to fall back to global anti-pester, got dec=%+v err=%v", dec, err)
+	}
+
+	// 2. Replying to an unrelated inbound note from Bob while mentioning Alice (not in Bob's note) must fall back to global anti-pester.
+	bobNoteURI := "https://remote.test/notes/bob-only"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "bob-only", URI: bobNoteURI, ActorURI: "https://remote.test/users/bob", RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: bobNoteURI, DirectlyAddressed: true,
+		TrustTier: "follower", Mentions: []string{"@agent_m11@example.test"},
+		ContentText: "hi from bob", CreatedAt: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-unrelated-parent", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "sneaking alice into bob's thread", InReplyToURI: bobNoteURI,
+		Mentions: []string{"@bob@remote.test", "@alice@alias.example"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("expected unrelated parent to fall back to global anti-pester for Alice, got dec=%+v err=%v", dec, err)
+	}
+
+	// 3. Handle alias evasion: Alice's inbound note is from aliceURI (cached handle @alice@alias.example),
+	//    agent already sent an unanswered reply mentioning @alice@alias.example in conv-alias,
+	//    now tries to send a second DM mentioning @alice@remote.test -> must be denied via alias lookup.
+	convAlias := "https://remote.test/notes/conv-alias-in"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "conv-alias-in", URI: convAlias, ActorURI: aliceURI, RecipientActorID: agent.ID,
+		Direction: "inbound", Visibility: "direct", ConversationURI: convAlias, DirectlyAddressed: true,
+		TrustTier: "follower", ContentText: "hi", CreatedAt: t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "conv-alias-out", URI: "https://example.test/notes/conv-alias-out",
+		ActorURI: cfg.ActorURI(agent.Handle), LocalActorID: agent.ID,
+		Direction: "outbound", Visibility: "direct", InReplyToURI: convAlias, ConversationURI: convAlias,
+		Mentions: []string{"@alice@alias.example"}, ContentText: "reply 1", CreatedAt: t0.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec, err = eng.EvaluateOutboundNote(ctx, "req-alias-evasion", p, agent, governance.OutboundCheckRequest{
+		Visibility: "direct", ContentText: "reply 2 with host alias", InReplyToURI: convAlias,
+		Mentions: []string{"@alice@remote.test"},
+	})
+	if err != nil || dec.Decision != "denied" || dec.Reason != "max_unanswered_outbound_reached" {
+		t.Fatalf("expected alias evasion to be denied with max_unanswered_outbound_reached, got dec=%+v err=%v", dec, err)
+	}
+}
