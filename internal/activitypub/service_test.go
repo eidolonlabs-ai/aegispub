@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -855,15 +856,35 @@ func TestHandleInboxNonStringActorAndEmptyIDReplay(t *testing.T) {
 
 func TestFailedKeysBoundedAndRetryBackoffClamped(t *testing.T) {
 	svc := &Service{}
-	past := time.Now().Add(-time.Minute)
+	future := time.Now().Add(time.Hour)
 	for i := 0; i < maxFailedKeysEntries+50; i++ {
-		svc.storeFailedKey(fmt.Sprintf("https://remote.example/k/%d", i), failedKeyEntry{until: past})
+		svc.storeFailedKey(fmt.Sprintf("https://remote.example/k/%d", i), failedKeyEntry{until: future})
 	}
 	if got := svc.failedKeysCount.Load(); got != maxFailedKeysEntries {
-		t.Fatalf("expected failedKeysCount capped at %d, got %d", maxFailedKeysEntries, got)
+		t.Fatalf("expected failedKeysCount capped at %d for unexpired entries, got %d", maxFailedKeysEntries, got)
 	}
-	svc.sweepFailedKeys()
-	if got := svc.failedKeysCount.Load(); got != 0 {
+
+	// Expired entries must be swept automatically when hitting the cap so new entries are accepted.
+	svc2 := &Service{}
+	past := time.Now().Add(-time.Minute)
+	for i := 0; i < maxFailedKeysEntries; i++ {
+		svc2.storeFailedKey(fmt.Sprintf("https://remote.example/old/%d", i), failedKeyEntry{until: past})
+	}
+	if got := svc2.failedKeysCount.Load(); got != maxFailedKeysEntries {
+		t.Fatalf("expected %d expired entries before cap sweep, got %d", maxFailedKeysEntries, got)
+	}
+	svc2.storeFailedKey("https://remote.example/fresh/1", failedKeyEntry{until: future})
+	if got := svc2.failedKeysCount.Load(); got != 1 {
+		t.Fatalf("expected failedKeysCount=1 after cap-triggered sweep + insert, got %d", got)
+	}
+	if _, ok := svc2.failedKeys.Load("https://remote.example/fresh/1"); !ok {
+		t.Fatal("expected new entry to be stored after cap-triggered sweep")
+	}
+
+	// Sweeping expired entries decrements failedKeysCount cleanly to 0.
+	svc2.storeFailedKey("https://remote.example/fresh/1", failedKeyEntry{until: past})
+	svc2.sweepFailedKeys()
+	if got := svc2.failedKeysCount.Load(); got != 0 {
 		t.Fatalf("expected failedKeysCount=0 after sweeping expired entries, got %d", got)
 	}
 
@@ -1237,5 +1258,812 @@ func TestBuildActorDocumentJSONLDContextAndSigningKeyCache(t *testing.T) {
 	svc.signOutboundGet(ctx, req3)
 	if req3.Header.Get("Signature") != "" {
 		t.Fatalf("expected paused actor's cached signing key to be invalidated, got Signature=%q", req3.Header.Get("Signature"))
+	}
+
+	// Re-activate and simulate a key rotation mismatch in the cache without calling InvalidateSigningKeyCache:
+	// signOutboundGet must detect the RSAPublicKeyPEM mismatch and re-load the current key.
+	if err := st.UpdateActorStatus(ctx, prov.Actor.ID, "active"); err != nil {
+		t.Fatal(err)
+	}
+	req4 := httptest.NewRequest(http.MethodGet, "https://remote.example/users/x", nil)
+	svc.signOutboundGet(ctx, req4)
+	if req4.Header.Get("Signature") == "" {
+		t.Fatal("expected active actor to sign")
+	}
+	svc.outboundSignMu.Lock()
+	svc.outboundPubPEM = "stale-rotated-pem"
+	svc.outboundSignMu.Unlock()
+	req5 := httptest.NewRequest(http.MethodGet, "https://remote.example/users/x", nil)
+	svc.signOutboundGet(ctx, req5)
+	if req5.Header.Get("Signature") == "" {
+		t.Fatal("expected signOutboundGet to refresh and sign after RSAPublicKeyPEM mismatch")
+	}
+	svc.outboundSignMu.RLock()
+	refreshedPEM := svc.outboundPubPEM
+	svc.outboundSignMu.RUnlock()
+	if refreshedPEM != prov.Actor.RSAPublicKeyPEM {
+		t.Fatalf("expected outboundPubPEM refreshed to current actor PEM, got %q", refreshedPEM)
+	}
+}
+
+// H2: a panic inside inboxPool.Handle must be recovered and dead-lettered via Done instead of leaving the row in_flight.
+func TestInboxPoolPanicRecoveryDeadLettersItem(t *testing.T) {
+	ctx := context.Background()
+	st, _, _, svc := newTestService(t, "local.test", "local.test")
+
+	item := &store.InboxItem{
+		ID:             "inbox-panic-1",
+		RemoteActorURI: "https://remote.example/users/boom",
+		TargetHandle:   "alice",
+		ActivityJSON:   `{"type":"Create"}`,
+	}
+	if err := st.EnqueueInboxItem(ctx, item); err != nil {
+		t.Fatal(err)
+	}
+	svc.inboxPool.Handle = func(ctx context.Context, it *store.InboxItem) error {
+		panic("simulated handler crash")
+	}
+
+	n, err := svc.ProcessInboxBatch(ctx)
+	if err != nil {
+		t.Fatalf("ProcessInboxBatch: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 item processed, got %d", n)
+	}
+
+	sum, err := st.GetQueueSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Inbox.DeadLetter != 1 || sum.Inbox.Processing != 0 || sum.Inbox.Pending != 0 || sum.Inbox.Completed != 0 {
+		t.Fatalf("expected 1 dead_letter and 0 processing/pending/completed in inbox_queue, got %+v", sum.Inbox)
+	}
+	// Claiming again must return zero items (row is dead-lettered, not re-claimable).
+	claimed, err := st.ClaimDueInboxItems(ctx, 10, time.Minute)
+	if err != nil || len(claimed) != 0 {
+		t.Fatalf("expected 0 due inbox items after panic dead-letter, got %d err=%v", len(claimed), err)
+	}
+}
+
+// H4: passive followed posts (DirectlyAddressed=false) must NOT emit note.received webhooks,
+// while directly addressed notes emit note.received with conversation_uri and accurate untrusted_remote_content.
+func TestWebhookWakeGatingAndPayloadParity(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-wh", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	elenaProv, err := gov.ProvisionActor(ctx, "req-wh-elena", nil, governance.ProvisionActorInput{
+		Handle:     "elena",
+		Kind:       "agent",
+		SponsorID:  "sp-wh",
+		WebhookURL: "https://hook.example/elena",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceProv, err := gov.ProvisionActor(ctx, "req-wh-alice", nil, governance.ProvisionActorInput{
+		Handle:    "alice",
+		Kind:      "human",
+		SponsorID: "sp-wh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := &store.RemoteActor{
+		URI:      "https://remote.example/users/rem",
+		Handle:   "@rem@remote.example",
+		Domain:   "remote.example",
+		InboxURI: "https://remote.example/users/rem/inbox",
+	}
+	if err := st.UpsertRemoteActor(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	// Elena follows both remote and local Alice.
+	if err := st.UpsertFollow(ctx, &store.Follow{
+		ID: "f-wh-rem", LocalActorID: elenaProv.Actor.ID, RemoteActorURI: remote.URI, Direction: "outbound", State: "accepted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SendFollow(ctx, elenaProv.Actor, "@alice@local.test"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Passive inbound followed post (sharedInbox, no mention) -> stored, NO webhook.
+	passiveIn := map[string]any{
+		"id": "https://remote.example/act/p1", "type": "Create", "actor": remote.URI,
+		"object": map[string]any{
+			"id":           "https://remote.example/notes/p1",
+			"type":         "Note",
+			"attributedTo": remote.URI,
+			"to":           []any{PublicCollection},
+			"content":      "<p>ambient broadcast</p>",
+		},
+	}
+	rawP1, _ := json.Marshal(passiveIn)
+	if err := svc.handleInboundCreate(ctx, remote, passiveIn, "", string(rawP1)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.GetNoteByURIForRecipient(ctx, "https://remote.example/notes/p1", elenaProv.Actor.ID); err != nil || n.DirectlyAddressed {
+		t.Fatalf("expected passive inbound note stored with DirectlyAddressed=false, got n=%+v err=%v", n, err)
+	}
+	whs, err := st.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(whs) != 0 {
+		t.Fatalf("expected 0 webhooks for passive inbound post, got %d", len(whs))
+	}
+
+	// 2. Directly addressed inbound mention -> 1 webhook with conversation_uri and untrusted_remote_content=true.
+	directIn := map[string]any{
+		"id": "https://remote.example/act/d1", "type": "Create", "actor": remote.URI,
+		"object": map[string]any{
+			"id":           "https://remote.example/notes/d1",
+			"type":         "Note",
+			"attributedTo": remote.URI,
+			"conversation": "tag:remote.example,2026:conv=77",
+			"to":           []any{PublicCollection, "http://local.test/users/elena"},
+			"content":      "<p>@elena ping</p>",
+		},
+	}
+	rawD1, _ := json.Marshal(directIn)
+	if err := svc.handleInboundCreate(ctx, remote, directIn, "", string(rawD1)); err != nil {
+		t.Fatal(err)
+	}
+	whs, err = st.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(whs) != 1 {
+		t.Fatalf("expected 1 webhook for direct inbound mention, got %d err=%v", len(whs), err)
+	}
+	var inPayload map[string]any
+	if err := json.Unmarshal([]byte(whs[0].PayloadJSON), &inPayload); err != nil {
+		t.Fatal(err)
+	}
+	if inPayload["conversation_uri"] != "tag:remote.example,2026:conv=77" || inPayload["untrusted_remote_content"] != true {
+		t.Fatalf("unexpected inbound webhook payload: %+v", inPayload)
+	}
+
+	// 3. Local passive followers-only post by Alice (Elena is follower, not mentioned) -> stored, NO webhook.
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+	resPassive, err := svc.PublishNote(ctx, "req-wh-loc-1", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:  "followers",
+		ContentText: "hello local followers",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.GetNoteByURIForRecipient(ctx, resPassive.Note.URI, elenaProv.Actor.ID); err != nil || n.DirectlyAddressed {
+		t.Fatalf("expected passive local follower copy stored with DirectlyAddressed=false, got n=%+v err=%v", n, err)
+	}
+	whs, err = st.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(whs) != 0 {
+		t.Fatalf("expected 0 webhooks for passive local follower post, got %d err=%v", len(whs), err)
+	}
+
+	// 4. Local direct mention of Elena -> 1 webhook with conversation_uri and untrusted_remote_content=false.
+	resDirect, err := svc.PublishNote(ctx, "req-wh-loc-2", admin, aliceProv.Actor, PublishNoteInput{
+		Visibility:  "public",
+		ContentText: "@elena@local.test check this out",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whs, err = st.ClaimDueWebhookDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(whs) != 1 {
+		t.Fatalf("expected 1 webhook for direct local mention, got %d err=%v", len(whs), err)
+	}
+	var locPayload map[string]any
+	if err := json.Unmarshal([]byte(whs[0].PayloadJSON), &locPayload); err != nil {
+		t.Fatal(err)
+	}
+	if locPayload["conversation_uri"] != resDirect.Note.ConversationURI || locPayload["untrusted_remote_content"] != false {
+		t.Fatalf("unexpected local webhook payload: %+v", locPayload)
+	}
+}
+
+// H6 + L1: transient-only cache fallback, confirmed jrd.Subject split-domain preservation when punyDomain == ra.Domain,
+// and post-WebFinger remote actor block + agent sandbox enforcement in PublishNote and SendFollow.
+func TestPublishNoteAndSendFollowBlockSandboxAndTransientFallback(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-h6", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	humanProv, err := gov.ProvisionActor(ctx, "req-h6-human", nil, governance.ProvisionActorInput{
+		Handle: "alice", Kind: "human", SponsorID: "sp-h6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentProv, err := gov.ProvisionActor(ctx, "req-h6-agent", nil, governance.ProvisionActorInput{
+		Handle: "bot1", Kind: "agent", SponsorID: "sp-h6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := agentProv.Actor.Governance
+	pol.AllowedDomains = []string{"allowed.example"}
+	if err := st.UpdateActorGovernance(ctx, agentProv.Actor.ID, pol); err != nil {
+		t.Fatal(err)
+	}
+	agent, _ := st.GetActorByID(ctx, agentProv.Actor.ID)
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+
+	// 1. Authoritative 404 / 410 must NOT fall back to cached remote actor; 429 MUST fall back.
+	var wfStatus int
+	statusSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "status", wfStatus)
+	}))
+	defer statusSrv.Close()
+	statusHost := strings.TrimPrefix(statusSrv.URL, "http://")
+	if err := st.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI:      statusSrv.URL + "/users/bob",
+		Handle:   "@bob@" + statusHost,
+		Domain:   statusHost,
+		InboxURI: statusSrv.URL + "/users/bob/inbox",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, code := range []int{http.StatusNotFound, http.StatusGone} {
+		wfStatus = code
+		if _, err := svc.PublishNote(ctx, fmt.Sprintf("req-h6-%d", code), admin, humanProv.Actor, PublishNoteInput{
+			Visibility:  "direct",
+			ContentText: "@bob@" + statusHost + " hello",
+		}); err == nil {
+			t.Fatalf("expected HTTP %d NOT to fall back to cached remote actor", code)
+		}
+	}
+	wfStatus = http.StatusTooManyRequests
+	if res, err := svc.PublishNote(ctx, "req-h6-429", admin, humanProv.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@bob@" + statusHost + " hello on 429",
+	}); err != nil || res.Note == nil {
+		t.Fatalf("expected HTTP 429 to fall back to cached remote actor, got err=%v", err)
+	}
+
+	// 2. Confirmed jrd.Subject split-domain handle when punyDomain == ra.Domain (and rejection of unconfirmed spoof).
+	_, pubPEM, _ := crypto.GenerateRSAKeypair()
+	var apSrv, apexSrv *httptest.Server
+	apSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/webfinger":
+			res := r.URL.Query().Get("resource")
+			w.Header().Set("Content-Type", "application/jrd+json")
+			if strings.Contains(res, "alice@") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"subject": "acct:alice@" + strings.TrimPrefix(apexSrv.URL, "http://"),
+					"links":   []map[string]any{{"rel": "self", "type": "application/activity+json", "href": apSrv.URL + "/users/alice"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": "acct:ceo@" + strings.TrimPrefix(apexSrv.URL, "http://"),
+				"links":   []map[string]any{{"rel": "self", "type": "application/activity+json", "href": apSrv.URL + "/users/mallory"}},
+			})
+		case "/users/alice", "/users/mallory":
+			u := strings.TrimPrefix(r.URL.Path, "/users/")
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                apSrv.URL + "/users/" + u,
+				"type":              "Person",
+				"preferredUsername": u,
+				"inbox":             apSrv.URL + "/users/" + u + "/inbox",
+				"publicKey": map[string]any{
+					"id":           apSrv.URL + "/users/" + u + "#main-key",
+					"owner":        apSrv.URL + "/users/" + u,
+					"publicKeyPem": pubPEM,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apSrv.Close()
+	apexSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/webfinger" && strings.Contains(r.URL.Query().Get("resource"), "alice@") {
+			w.Header().Set("Content-Type", "application/jrd+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject": r.URL.Query().Get("resource"),
+				"links":   []map[string]any{{"rel": "self", "type": "application/activity+json", "href": apSrv.URL + "/users/alice"}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apexSrv.Close()
+
+	apHost := strings.TrimPrefix(apSrv.URL, "http://")
+	apexHost := strings.TrimPrefix(apexSrv.URL, "http://")
+
+	raAlice, err := svc.ResolveRemoteHandle(ctx, "alice", apHost)
+	if err != nil {
+		t.Fatalf("ResolveRemoteHandle alice: %v", err)
+	}
+	if raAlice.Handle != "@alice@"+apexHost {
+		t.Fatalf("expected confirmed split-domain jrd.Subject @alice@%s preserved, got %q", apexHost, raAlice.Handle)
+	}
+	raMallory, err := svc.ResolveRemoteHandle(ctx, "mallory", apHost)
+	if err != nil {
+		t.Fatalf("ResolveRemoteHandle mallory: %v", err)
+	}
+	if raMallory.Handle != "@mallory@"+apHost {
+		t.Fatalf("expected unconfirmed jrd.Subject ignored (handle @mallory@%s), got %q", apHost, raMallory.Handle)
+	}
+
+	// 3. Post-WebFinger remote actor block & agent sandbox enforcement in PublishNote and SendFollow.
+	if err := st.UpsertBlockedActor(ctx, &store.BlockedActor{
+		ActorURI: raAlice.URI, Handle: raAlice.Handle, Reason: "blocked for test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PublishNote(ctx, "req-h6-blocked-dm", admin, humanProv.Actor, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@alice@" + apHost + " hi blocked",
+	}); err == nil {
+		t.Fatal("expected DM to blocked remote actor to fail with zero permitted recipients")
+	}
+	if _, err := svc.SendFollow(ctx, humanProv.Actor, "@alice@"+apHost); !errors.Is(err, governance.ErrForbidden) {
+		t.Fatalf("expected SendFollow to blocked remote actor to return ErrForbidden, got %v", err)
+	}
+	// Agent sandbox (AllowedDomains = ["allowed.example"]) must reject apHost/apexHost in both PublishNote DM and SendFollow.
+	if _, err := svc.PublishNote(ctx, "req-h6-sandbox-dm", admin, agent, PublishNoteInput{
+		Visibility:  "direct",
+		ContentText: "@mallory@" + apHost + " hi outside sandbox",
+	}); err == nil {
+		t.Fatal("expected agent DM outside AllowedDomains sandbox to fail")
+	}
+	if _, err := svc.SendFollow(ctx, agent, "@mallory@"+apHost); !errors.Is(err, governance.ErrForbidden) {
+		t.Fatalf("expected agent SendFollow outside AllowedDomains sandbox to return ErrForbidden, got %v", err)
+	}
+}
+
+// M1 + M4: cross-tenant private parentNote privacy guard and local parent reply addressing.
+func TestCrossTenantParentNotePrivacyAndLocalParentReplyAddressing(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-m1", DisplayName: "Sponsor", Status: "active", MaxAgents: 10}); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(handle, kind string) *store.Actor {
+		p, err := gov.ProvisionActor(ctx, "req-"+handle, nil, governance.ProvisionActorInput{
+			Handle: handle, Kind: kind, SponsorID: "sp-m1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Actor
+	}
+	alice := mk("alice", "agent")
+	bob := mk("bob", "human")
+	charlie := mk("charlie", "agent")
+	admin := &auth.Principal{Mode: auth.ModeAdmin, IsAdmin: true}
+
+	// 1. M1: Alice sends a private DM to Bob with a secret conversation_uri and BotHopCount=1.
+	dmURI := "http://local.test/users/alice/notes/secret-dm-1"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "secret-dm-1", URI: dmURI, ActorURI: "http://local.test/users/alice",
+		LocalActorID: alice.ID, Direction: "outbound", Visibility: "direct",
+		ConversationURI: "urn:secret-conv-42", ContentText: "secret",
+		SenderIsBot: true, BotHopCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Charlie (neither author nor recipient) replies to dmURI: must NOT inherit secret-conv-42 or BotHopCount=1.
+	resCharlie, err := svc.PublishNote(ctx, "req-m1-charlie", admin, charlie, PublishNoteInput{
+		Visibility:   "public",
+		InReplyToURI: dmURI,
+		ContentText:  "probing private thread",
+	})
+	if err != nil {
+		t.Fatalf("PublishNote charlie: %v", err)
+	}
+	if resCharlie.Note.ConversationURI != dmURI {
+		t.Fatalf("expected Charlie not to inherit private conversation_uri, got %q", resCharlie.Note.ConversationURI)
+	}
+	if resCharlie.Note.BotHopCount != 1 {
+		t.Fatalf("expected Charlie BotHopCount=1 (not 2 from invisible parent), got %d", resCharlie.Note.BotHopCount)
+	}
+
+	// 2. M4: Alice publishes a public note, Bob receives a Direction="local" copy (LocalActorID == ""),
+	//    and Bob replies WITHOUT mentioning Alice -> Alice gets a DirectlyAddressed=true local copy.
+	resRoot, err := svc.PublishNote(ctx, "req-m4-root", admin, alice, PublishNoteInput{
+		Visibility:  "public",
+		ContentText: "@bob@local.test hello bob",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resReply, err := svc.PublishNote(ctx, "req-m4-reply", admin, bob, PublishNoteInput{
+		Visibility:   "public",
+		InReplyToURI: resRoot.Note.URI,
+		ContentText:  "reply without explicit mention",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCopy, err := st.GetNoteByURIForRecipient(ctx, resReply.Note.URI, alice.ID)
+	if err != nil {
+		t.Fatalf("expected Alice to receive local copy of Bob's unmentioned reply: %v", err)
+	}
+	if !aliceCopy.DirectlyAddressed || aliceCopy.ConversationURI != resRoot.Note.URI {
+		t.Fatalf("unexpected Alice reply copy: directlyAddressed=%v conv=%q", aliceCopy.DirectlyAddressed, aliceCopy.ConversationURI)
+	}
+
+	// If Alice blocks Bob, Bob's reply must NOT be delivered to Alice.
+	aGov := alice.Governance
+	aGov.BlockedHandles = []string{"@bob@local.test"}
+	if err := st.UpdateActorGovernance(ctx, alice.ID, aGov); err != nil {
+		t.Fatal(err)
+	}
+	resReply2, err := svc.PublishNote(ctx, "req-m4-reply-blocked", admin, bob, PublishNoteInput{
+		Visibility:   "public",
+		InReplyToURI: resRoot.Note.URI,
+		ContentText:  "reply after block",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetNoteByURIForRecipient(ctx, resReply2.Note.URI, alice.ID); err == nil {
+		t.Fatal("expected blocked sender Bob's reply NOT to be delivered to Alice")
+	}
+}
+
+// M3: inbound conversation_uri prefers parent.ConversationURI and blocks cross-origin conversation injection on top-level notes.
+func TestInboundConversationURIPrecedenceAndAntiHijack(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-m3", DisplayName: "Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	prov, err := gov.ProvisionActor(ctx, "req-m3", nil, governance.ProvisionActorInput{
+		Handle: "alice", Kind: "human", SponsorID: "sp-m3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &store.RemoteActor{
+		URI: "https://remote.example/users/eve", Handle: "@eve@remote.example", Domain: "remote.example",
+		InboxURI: "https://remote.example/users/eve/inbox",
+	}
+	if err := st.UpsertRemoteActor(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reply to stored parent note prefers parent.ConversationURI over remote obj["context"].
+	rootURI := "http://local.test/users/alice/notes/root-m3"
+	if err := st.CreateNote(ctx, &store.Note{
+		ID: "root-m3", URI: rootURI, ActorURI: "http://local.test/users/alice",
+		LocalActorID: prov.Actor.ID, Direction: "outbound", Visibility: "public",
+		ConversationURI: "http://local.test/conv/real-thread", ContentText: "root",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replyAct := map[string]any{
+		"id": "https://remote.example/act/m3-1", "type": "Create", "actor": remote.URI,
+		"object": map[string]any{
+			"id":           "https://remote.example/notes/m3-1",
+			"type":         "Note",
+			"attributedTo": remote.URI,
+			"inReplyTo":    rootURI,
+			"context":      "https://remote.example/hijacked-context",
+			"to":           []any{PublicCollection, "http://local.test/users/alice"},
+			"content":      "<p>reply</p>",
+		},
+	}
+	b1, _ := json.Marshal(replyAct)
+	if err := svc.handleInboundCreate(ctx, remote, replyAct, "", string(b1)); err != nil {
+		t.Fatal(err)
+	}
+	got1, err := st.GetNoteByURIForRecipient(ctx, "https://remote.example/notes/m3-1", prov.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1.ConversationURI != "http://local.test/conv/real-thread" {
+		t.Fatalf("expected parent.ConversationURI preferred, got %q", got1.ConversationURI)
+	}
+
+	// 2. Top-level note claiming cross-origin context (local.test) must fall back to noteURI.
+	hijackAct := map[string]any{
+		"id": "https://remote.example/act/m3-2", "type": "Create", "actor": remote.URI,
+		"object": map[string]any{
+			"id":           "https://remote.example/notes/m3-2",
+			"type":         "Note",
+			"attributedTo": remote.URI,
+			"context":      "http://local.test/conv/real-thread",
+			"to":           []any{PublicCollection, "http://local.test/users/alice"},
+			"content":      "<p>cross-origin injection</p>",
+		},
+	}
+	b2, _ := json.Marshal(hijackAct)
+	if err := svc.handleInboundCreate(ctx, remote, hijackAct, "", string(b2)); err != nil {
+		t.Fatal(err)
+	}
+	got2, err := st.GetNoteByURIForRecipient(ctx, "https://remote.example/notes/m3-2", prov.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.ConversationURI != "https://remote.example/notes/m3-2" {
+		t.Fatalf("expected cross-origin context rejected and fallback to noteURI, got %q", got2.ConversationURI)
+	}
+
+	// 3. Top-level note with same-origin context is accepted.
+	sameOriginAct := map[string]any{
+		"id": "https://remote.example/act/m3-3", "type": "Create", "actor": remote.URI,
+		"object": map[string]any{
+			"id":           "https://remote.example/notes/m3-3",
+			"type":         "Note",
+			"attributedTo": remote.URI,
+			"context":      "https://remote.example/contexts/ok-1",
+			"to":           []any{PublicCollection, "http://local.test/users/alice"},
+			"content":      "<p>same-origin context</p>",
+		},
+	}
+	b3, _ := json.Marshal(sameOriginAct)
+	if err := svc.handleInboundCreate(ctx, remote, sameOriginAct, "", string(b3)); err != nil {
+		t.Fatal(err)
+	}
+	got3, err := st.GetNoteByURIForRecipient(ctx, "https://remote.example/notes/m3-3", prov.Actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got3.ConversationURI != "https://remote.example/contexts/ok-1" {
+		t.Fatalf("expected same-origin context accepted, got %q", got3.ConversationURI)
+	}
+}
+
+// M5: personal inbox deliveries scope inbox_dedup by targetHandle so bto/bcc DMs to alice and bob both deliver.
+func TestHandleInboxPerTargetDedupForPersonalInboxes(t *testing.T) {
+	ctx := context.Background()
+	st, _, _, svc := newTestService(t, "local.test", "local.test")
+
+	privPEM, pubPEM, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	privKey, err := crypto.ParseRSAPrivateKey(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &store.RemoteActor{
+		URI:          "https://remote.example/users/sender",
+		Handle:       "@sender@remote.example",
+		Domain:       "remote.example",
+		InboxURI:     "https://remote.example/users/sender/inbox",
+		PublicKeyID:  "https://remote.example/users/sender#main-key",
+		PublicKeyPEM: pubPEM,
+	}
+	if err := st.UpsertRemoteActor(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(`{"id":"https://remote.example/act/bcc-1","type":"Create","actor":"https://remote.example/users/sender","object":{"id":"https://remote.example/notes/bcc-1","type":"Note","attributedTo":"https://remote.example/users/sender","content":"<p>secret bcc</p>"}}`)
+	postTo := func(path, target string) int {
+		req := httptest.NewRequest(http.MethodPost, "http://local.test"+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/activity+json")
+		if err := crypto.SignRequest(req, body, remote.PublicKeyID, privKey, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		svc.HandleInbox(rec, req, target)
+		return rec.Code
+	}
+
+	if code := postTo("/users/alice/inbox", "alice"); code != http.StatusAccepted {
+		t.Fatalf("alice inbox: expected 202, got %d", code)
+	}
+	if code := postTo("/users/bob/inbox", "bob"); code != http.StatusAccepted {
+		t.Fatalf("bob inbox: expected 202, got %d", code)
+	}
+	// Replay to alice must be deduplicated.
+	if code := postTo("/users/alice/inbox", "alice"); code != http.StatusAccepted {
+		t.Fatalf("alice replay: expected 202, got %d", code)
+	}
+
+	items, err := st.ClaimDueInboxItems(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 enqueued inbox items (alice + bob), got %d", len(items))
+	}
+	targets := map[string]bool{items[0].TargetHandle: true, items[1].TargetHandle: true}
+	if !targets["alice"] || !targets["bob"] {
+		t.Fatalf("expected both alice and bob targets, got %+v", targets)
+	}
+}
+
+// M6 + L2: signed Authorized-Fetch redirect loop, 410 Tombstone publicKey verification on Delete(Actor),
+// BuildTombstoneDocument formerType derivation, and 404 vs 410 failedKeys TTL.
+func TestSignedRedirectsTombstoneKeyVerificationAndFailedKeysTTL(t *testing.T) {
+	ctx := context.Background()
+	st, _, gov, svc := newTestService(t, "local.test", "local.test")
+
+	if err := st.CreateSponsor(ctx, &store.Sponsor{ID: "sp-m6", DisplayName: "Sponsor", Status: "active", MaxAgents: 5}); err != nil {
+		t.Fatal(err)
+	}
+	humanProv, err := gov.ProvisionActor(ctx, "req-m6-human", nil, governance.ProvisionActorInput{
+		Handle: "signer", Kind: "human", SponsorID: "sp-m6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentProv, err := gov.ProvisionActor(ctx, "req-m6-agent", nil, governance.ProvisionActorInput{
+		Handle: "bot", Kind: "agent", SponsorID: "sp-m6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerPubKey, err := crypto.ParseRSAPublicKey(humanProv.Actor.RSAPublicKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentPubKey, err := crypto.ParseRSAPublicKey(agentProv.Actor.RSAPublicKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyAnyLocalSig := func(r *http.Request) bool {
+		sig, err := crypto.ParseCavageSignature(r.Header.Get("Signature"))
+		if err != nil {
+			return false
+		}
+		return crypto.VerifyRequestSignature(r, nil, sig, signerPubKey, time.Now().UTC()) == nil ||
+			crypto.VerifyRequestSignature(r, nil, sig, agentPubKey, time.Now().UTC()) == nil
+	}
+
+	// 1. Authorized-Fetch redirect loop: /@alice -> 302 -> /users/alice, verifying HTTP Signature on EVERY hop.
+	remotePrivPEM, remotePubPEM, err := crypto.GenerateRSAKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remotePrivKey, err := crypto.ParseRSAPrivateKey(remotePrivPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hopsVerified int
+	var remoteSrv *httptest.Server
+	remoteSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/@alice":
+			if !verifyAnyLocalSig(r) {
+				http.Error(w, "unauthorized hop 1", http.StatusUnauthorized)
+				return
+			}
+			hopsVerified++
+			http.Redirect(w, r, "/users/alice", http.StatusFound)
+		case "/users/alice":
+			if !verifyAnyLocalSig(r) {
+				http.Error(w, "unauthorized hop 2", http.StatusUnauthorized)
+				return
+			}
+			hopsVerified++
+			w.Header().Set("Content-Type", ContentTypeAP)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                remoteSrv.URL + "/users/alice",
+				"type":              "Person",
+				"preferredUsername": "alice",
+				"inbox":             remoteSrv.URL + "/users/alice/inbox",
+				"publicKey": map[string]any{
+					"id":           remoteSrv.URL + "/users/alice#main-key",
+					"owner":        remoteSrv.URL + "/users/alice",
+					"publicKeyPem": remotePubPEM,
+				},
+			})
+		case "/users/retired":
+			w.Header().Set("Content-Type", ContentTypeAP)
+			w.WriteHeader(http.StatusGone)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         remoteSrv.URL + "/users/retired",
+				"type":       "Tombstone",
+				"formerType": "Person",
+				"publicKey": map[string]any{
+					"id":           remoteSrv.URL + "/users/retired#main-key",
+					"owner":        remoteSrv.URL + "/users/retired",
+					"publicKeyPem": remotePubPEM,
+				},
+			})
+		case "/users/missing404":
+			http.NotFound(w, r)
+		case "/users/gone410":
+			http.Error(w, "gone", http.StatusGone)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	ra, err := svc.FetchRemoteActor(ctx, remoteSrv.URL+"/@alice", true)
+	if err != nil {
+		t.Fatalf("FetchRemoteActor across signed redirect: %v", err)
+	}
+	if hopsVerified != 2 || ra.URI != remoteSrv.URL+"/users/alice" {
+		t.Fatalf("expected 2 verified signed hops and resolved actor URI, got hops=%d uri=%q", hopsVerified, ra.URI)
+	}
+
+	// 2. 410 Gone JSON Tombstone with publicKey allows verifying signed Delete(Actor) and purging cached remote actor.
+	retiredURI := remoteSrv.URL + "/users/retired"
+	if err := st.UpsertRemoteActor(ctx, &store.RemoteActor{
+		URI:          retiredURI,
+		Handle:       "@retired@" + strings.TrimPrefix(remoteSrv.URL, "http://"),
+		Domain:       strings.TrimPrefix(remoteSrv.URL, "http://"),
+		InboxURI:     retiredURI + "/inbox",
+		PublicKeyID:  retiredURI + "#old-key",
+		PublicKeyPEM: "stale-key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delBody := []byte(fmt.Sprintf(`{"id":"%s#delete-1","type":"Delete","actor":"%s","object":"%s"}`, retiredURI, retiredURI, retiredURI))
+	delReq := httptest.NewRequest(http.MethodPost, "http://local.test/inbox", bytes.NewReader(delBody))
+	delReq.Header.Set("Content-Type", "application/activity+json")
+	if err := crypto.SignRequest(delReq, delBody, retiredURI+"#main-key", remotePrivKey, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	delRec := httptest.NewRecorder()
+	svc.HandleInbox(delRec, delReq, "")
+	if delRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for Tombstone-verified Delete(Actor), got %d (%s)", delRec.Code, delRec.Body.String())
+	}
+	if _, err := svc.ProcessInboxBatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetRemoteActorByURI(ctx, retiredURI); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected retired remote actor to be purged after Tombstone-verified Delete, got err=%v", err)
+	}
+
+	// 3. BuildTombstoneDocument derives formerType from actor.Kind ("Person" for human, "Service" for agent).
+	now := time.Now().UTC()
+	humanTomb := svc.BuildTombstoneDocument(&store.RetiredHandle{
+		Handle: humanProv.Actor.Handle, ActorURI: "http://local.test/users/" + humanProv.Actor.Handle, RetiredAt: now,
+	})
+	if humanTomb["formerType"] != "Person" {
+		t.Fatalf("expected formerType=Person for human actor, got %v", humanTomb["formerType"])
+	}
+	agentTomb := svc.BuildTombstoneDocument(&store.RetiredHandle{
+		Handle: agentProv.Actor.Handle, ActorURI: "http://local.test/users/" + agentProv.Actor.Handle, RetiredAt: now,
+	})
+	if agentTomb["formerType"] != "Service" {
+		t.Fatalf("expected formerType=Service for agent actor, got %v", agentTomb["formerType"])
+	}
+
+	// 4. L2: 404 key fetch caches ~1m non-tombstoned TTL; 410 key fetch caches ~24h tombstoned TTL.
+	sendSigned := func(keyID string) int {
+		b := []byte(`{"id":"` + remoteSrv.URL + `/act/k1","type":"Create","actor":"` + remoteSrv.URL + `/users/x","object":{"id":"` + remoteSrv.URL + `/n/1","type":"Note"}}`)
+		req := httptest.NewRequest(http.MethodPost, "http://local.test/inbox", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/activity+json")
+		_ = crypto.SignRequest(req, b, keyID, remotePrivKey, time.Now().UTC())
+		rec := httptest.NewRecorder()
+		svc.HandleInbox(rec, req, "")
+		return rec.Code
+	}
+	k404 := remoteSrv.URL + "/users/missing404#main-key"
+	if code := sendSigned(k404); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for 404 key, got %d", code)
+	}
+	v404, ok := svc.failedKeys.Load(k404)
+	if !ok {
+		t.Fatal("expected 404 key cached in failedKeys")
+	}
+	e404 := v404.(failedKeyEntry)
+	if e404.tombstoned || time.Until(e404.until) > 2*time.Minute {
+		t.Fatalf("expected 404 key non-tombstoned with ~1m TTL, got %+v", e404)
+	}
+
+	k410 := remoteSrv.URL + "/users/gone410#main-key"
+	if code := sendSigned(k410); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for 410 key on Create, got %d", code)
+	}
+	v410, ok := svc.failedKeys.Load(k410)
+	if !ok {
+		t.Fatal("expected 410 key cached in failedKeys")
+	}
+	e410 := v410.(failedKeyEntry)
+	if !e410.tombstoned || time.Until(e410.until) < 23*time.Hour {
+		t.Fatalf("expected 410 key tombstoned with ~24h TTL, got %+v", e410)
 	}
 }

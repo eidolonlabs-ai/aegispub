@@ -66,9 +66,10 @@ type Service struct {
 	Sealer     *crypto.Sealer
 	Governance *governance.Engine
 	Webhooks   *webhooks.Dispatcher
-	Telemetry  *telemetry.Telemetry
-	Client     *http.Client
-	Sanitizer  *bluemonday.Policy
+	Telemetry        *telemetry.Telemetry
+	Client           *http.Client
+	noRedirectClient *http.Client
+	Sanitizer        *bluemonday.Policy
 
 	inboxLimiter       *ratelimit.Keyed
 	senderLimiter      *ratelimit.Keyed
@@ -81,6 +82,7 @@ type Service struct {
 	outboundSignMu  sync.RWMutex
 	outboundActorID string
 	outboundKeyID   string
+	outboundPubPEM  string
 	outboundKey     *rsa.PrivateKey
 	outboundKeyExp  time.Time
 }
@@ -104,6 +106,35 @@ func isGoneStatus(err error) bool {
 	return errors.As(err, &se) && (se.StatusCode == http.StatusGone || se.StatusCode == http.StatusNotFound)
 }
 
+func isTombstonedStatus(err error) bool {
+	var se *httpStatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusGone
+}
+
+func isTransientResolveError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return se.StatusCode == http.StatusTooManyRequests ||
+			se.StatusCode == http.StatusRequestTimeout ||
+			se.StatusCode >= http.StatusInternalServerError
+	}
+	if strings.Contains(err.Error(), "ssrf:") {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 // NewService constructs an ActivityPub Service.
 func NewService(
 	st *store.Store,
@@ -118,6 +149,12 @@ func NewService(
 		AllowPrivate: cfg.AllowPrivateFederation,
 		RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
 	})
+	noRedirectClient := httpclient.NewSafeClient(httpclient.Options{
+		Timeout:      15 * time.Second,
+		AllowPrivate: cfg.AllowPrivateFederation,
+		RequireHTTPS: !cfg.AllowPrivateFederation && cfg.Scheme == "https",
+		NoRedirects:  true,
+	})
 	var senderLim *ratelimit.Keyed
 	if cfg.InboxRatePerMin > 0 {
 		senderLim = ratelimit.NewPerMinute(12, 6)
@@ -130,6 +167,7 @@ func NewService(
 		Webhooks:           wh,
 		Telemetry:          tel,
 		Client:             client,
+		noRedirectClient:   noRedirectClient,
 		Sanitizer:          bluemonday.UGCPolicy(),
 		inboxLimiter:       ratelimit.NewPerMinute(cfg.InboxRatePerMin, max(cfg.InboxRatePerMin/3, 1)),
 		senderLimiter:      senderLim,
@@ -148,6 +186,7 @@ func NewService(
 			return ""
 		},
 		Handle: s.handleInboxJob,
+		Done:   s.doneInboxJob,
 		Deferred: func(ctx context.Context, it *store.InboxItem, until time.Time) {
 			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
@@ -181,7 +220,10 @@ func (s *Service) storeFailedKey(keyID string, entry failedKeyEntry) {
 		return
 	}
 	if s.failedKeysCount.Load() >= maxFailedKeysEntries {
-		return
+		s.sweepFailedKeys()
+		if s.failedKeysCount.Load() >= maxFailedKeysEntries {
+			return
+		}
 	}
 	if _, loaded := s.failedKeys.LoadOrStore(keyID, entry); !loaded {
 		s.failedKeysCount.Add(1)
@@ -192,16 +234,14 @@ func (s *Service) storeFailedKey(keyID string, entry failedKeyEntry) {
 
 func (s *Service) sweepFailedKeys() {
 	now := time.Now()
-	var remaining int64
 	s.failedKeys.Range(func(k, v any) bool {
 		if entry, ok := v.(failedKeyEntry); ok && now.After(entry.until) {
-			s.failedKeys.Delete(k)
-			return true
+			if _, loaded := s.failedKeys.LoadAndDelete(k); loaded {
+				s.failedKeysCount.Add(-1)
+			}
 		}
-		remaining++
 		return true
 	})
-	s.failedKeysCount.Store(remaining)
 }
 
 // RunInboxLoop processes queued inbound activities until ctx is cancelled.
@@ -240,6 +280,14 @@ func (s *Service) handleInboxJob(ctx context.Context, it *store.InboxItem) error
 	defer span.End()
 
 	err := s.processInboxItem(ctx, it)
+	if err != nil && !(ctx.Err() != nil && errors.Is(err, context.Canceled)) {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
+}
+
+func (s *Service) doneInboxJob(ctx context.Context, it *store.InboxItem, err error) {
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 
@@ -247,28 +295,25 @@ func (s *Service) handleInboxJob(ctx context.Context, it *store.InboxItem) error
 		if dErr := s.Store.DeferInboxItem(dbCtx, it.ID, time.Now().UTC()); dErr != nil {
 			slog.ErrorContext(dbCtx, "defer inbox item on cancel failed", "item_id", it.ID, "error", dErr.Error())
 		}
-		return err
+		return
 	}
 	if err == nil {
 		if cErr := s.Store.CompleteInboxItem(dbCtx, it.ID); cErr != nil {
 			slog.ErrorContext(dbCtx, "complete inbox item failed", "item_id", it.ID, "error", cErr.Error())
 		}
-		return nil
+		return
 	}
-	span.RecordError(err)
-	span.SetStatus(codes.Error, err.Error())
 	next := it.Attempt + 1
 	if jobs.IsPermanent(err) || next >= it.MaxAttempts {
 		slog.ErrorContext(dbCtx, "inbox item dead-lettered", "item_id", it.ID, "remote", it.RemoteActorURI, "error", err.Error())
 		if fErr := s.Store.FailInboxItem(dbCtx, it.ID, next, time.Now().UTC(), "dead_letter", err.Error()); fErr != nil {
 			slog.ErrorContext(dbCtx, "fail inbox item (dead_letter) update failed", "item_id", it.ID, "error", fErr.Error())
 		}
-		return err
+		return
 	}
 	if fErr := s.Store.FailInboxItem(dbCtx, it.ID, next, time.Now().UTC().Add(inboxRetryBackoff(next)), "pending", err.Error()); fErr != nil {
 		slog.ErrorContext(dbCtx, "fail inbox item (retry) update failed", "item_id", it.ID, "error", fErr.Error())
 	}
-	return err
 }
 
 func inboxRetryBackoff(attempt int) time.Duration {
@@ -471,11 +516,27 @@ func (s *Service) BuildActorDocument(ctx context.Context, actor *store.Actor) ma
 
 // BuildTombstoneDocument returns the ActivityStreams Tombstone for a retired handle (HTTP 410).
 func (s *Service) BuildTombstoneDocument(rh *store.RetiredHandle) map[string]any {
+	kind := ""
+	if s.Store != nil && rh != nil && rh.Handle != "" {
+		if actor, err := s.Store.GetActorByHandle(context.Background(), rh.Handle); err == nil && actor != nil {
+			kind = actor.Kind
+		}
+	}
+	return s.BuildTombstoneDocumentForKind(rh, kind)
+}
+
+// BuildTombstoneDocumentForKind returns the ActivityStreams Tombstone for a retired handle with
+// formerType derived from the retired actor's kind ("Person" for "human", "Service" otherwise).
+func (s *Service) BuildTombstoneDocumentForKind(rh *store.RetiredHandle, kind string) map[string]any {
+	formerType := "Service"
+	if strings.EqualFold(strings.TrimSpace(kind), "human") {
+		formerType = "Person"
+	}
 	return map[string]any{
 		"@context":   "https://www.w3.org/ns/activitystreams",
 		"id":         rh.ActorURI,
 		"type":       "Tombstone",
-		"formerType": "Service",
+		"formerType": formerType,
 		"deleted":    rh.RetiredAt.UTC().Format(time.RFC3339),
 	}
 }
@@ -559,14 +620,33 @@ func (s *Service) mentionHref(ctx context.Context, handle string) string {
 	return ""
 }
 
+// visibleParentNoteForActor resolves a parent note only if it is visible to actorID:
+// either actorID has a recipient-scoped copy, or the note is public/unlisted, or owned/addressed to actorID.
+func (s *Service) visibleParentNoteForActor(ctx context.Context, actorID, inReplyToURI string) *store.Note {
+	if inReplyToURI == "" {
+		return nil
+	}
+	if actorID != "" {
+		if p, err := s.Store.GetNoteByURIForRecipient(ctx, inReplyToURI, actorID); err == nil && p != nil {
+			return p
+		}
+	}
+	if p, err := s.Store.GetNoteByURI(ctx, inReplyToURI); err == nil && p != nil {
+		if p.Visibility == "public" || p.Visibility == "unlisted" || (actorID != "" && (p.LocalActorID == actorID || p.RecipientActorID == actorID)) {
+			return p
+		}
+	}
+	return nil
+}
+
 // botChainLength returns the length of the consecutive automated-author chain ending at parentURI
-// (0 if the parent is unknown or human-authored). Stored notes carry their own chain length.
-func (s *Service) botChainLength(ctx context.Context, parentURI string) int {
+// (0 if the parent is unknown, invisible to actorID, or human-authored). Stored notes carry their own chain length.
+func (s *Service) botChainLength(ctx context.Context, actorID, parentURI string) int {
 	if parentURI == "" {
 		return 0
 	}
-	parent, err := s.Store.GetNoteByURI(ctx, parentURI)
-	if err != nil || !parent.SenderIsBot {
+	parent := s.visibleParentNoteForActor(ctx, actorID, parentURI)
+	if parent == nil || !parent.SenderIsBot {
 		return 0
 	}
 	return parent.BotHopCount
@@ -619,11 +699,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	var parentNote *store.Note
 	var conversationURI string
 	if in.InReplyToURI != "" {
-		if pNote, err := s.Store.GetNoteByURIForRecipient(ctx, in.InReplyToURI, actor.ID); err == nil && pNote != nil {
-			parentNote = pNote
-		} else if pNote, err := s.Store.GetNoteByURI(ctx, in.InReplyToURI); err == nil && pNote != nil {
-			parentNote = pNote
-		}
+		parentNote = s.visibleParentNoteForActor(ctx, actor.ID, in.InReplyToURI)
 		if parentNote != nil && parentNote.ConversationURI != "" {
 			conversationURI = parentNote.ConversationURI
 		} else {
@@ -634,7 +710,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 	// Bot-hop count is computed by the server from the reply chain, never taken from the caller.
 	hopCount := 0
 	if actor.Kind == "agent" {
-		hopCount = 1 + s.botChainLength(ctx, in.InReplyToURI)
+		hopCount = 1 + s.botChainLength(ctx, actor.ID, in.InReplyToURI)
 	}
 
 	decision, err := s.Governance.EvaluateOutboundNote(ctx, reqID, p, actor, governance.OutboundCheckRequest{
@@ -739,7 +815,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 			continue
 		}
 		ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain)
-		if err != nil || ra == nil {
+		if err != nil && isTransientResolveError(err) {
 			if cached, cErr := s.Store.GetRemoteActorByHandle(ctx, canon); cErr == nil && cached != nil && cached.InboxURI != "" {
 				ra = cached
 				err = nil
@@ -762,6 +838,17 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 		if dp, dErr := s.Store.GetDomainPolicy(ctx, ra.Domain); dErr == nil && dp.Action == "block" {
 			continue
 		}
+		if _, rd := splitHandle(ra.Handle); rd != "" && !strings.EqualFold(rd, ra.Domain) {
+			if dp, dErr := s.Store.GetDomainPolicy(ctx, rd); dErr == nil && dp.Action == "block" {
+				continue
+			}
+		}
+		if s.isRemoteActorBlocked(ctx, ra) {
+			continue
+		}
+		if actor.Kind == "agent" && HandleBlockedOrSandboxed(actor, ra) {
+			continue
+		}
 		if ra.InboxURI != "" {
 			targetInboxes[ra.InboxURI] = true
 			resolvedDMTargets++
@@ -770,6 +857,27 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 
 	if vis == "direct" && resolvedDMTargets == 0 {
 		return nil, errors.New("direct message resolved zero valid recipients")
+	}
+
+	// Resolve local author of the parent note (works for both outbound parents with LocalActorID
+	// and local inbox copies with Direction == "local" whose ActorURI points to the local author).
+	var parentLocalAuthor *store.Actor
+	if parentNote != nil {
+		if parentNote.LocalActorID != "" {
+			if pa, err := s.Store.GetActorByID(ctx, parentNote.LocalActorID); err == nil && pa != nil {
+				parentLocalAuthor = pa
+			}
+		} else if parentNote.ActorURI != "" {
+			parentLocalAuthor = s.resolveLocalActorFromURIOrHandle(ctx, parentNote.ActorURI, "")
+		}
+	}
+
+	// For public/unlisted/followers replies to a local actor's note, deliver a DirectlyAddressed local copy
+	// to the parent author even when they were not explicitly @mentioned.
+	if vis != "direct" && parentLocalAuthor != nil && parentLocalAuthor.ID != actor.ID && parentLocalAuthor.Status == "active" {
+		if !HandleBlockedOrSandboxed(parentLocalAuthor, senderAsRemote) {
+			addLocal(parentLocalAuthor, true)
+		}
 	}
 
 	// For public/unlisted/followers notes, also deliver to all accepted followers' shared inboxes.
@@ -795,7 +903,7 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 				if fid == actor.ID {
 					continue
 				}
-				repliedTo := parentNote != nil && parentNote.LocalActorID == fid
+				repliedTo := parentLocalAuthor != nil && parentLocalAuthor.ID == fid
 				if existing, ok := localByID[fid]; ok {
 					if repliedTo {
 						existing.directlyAddressed = true
@@ -956,6 +1064,9 @@ func (s *Service) PublishNote(ctx context.Context, reqID string, p *auth.Princip
 }
 
 func (s *Service) emitLocalNoteWebhook(ctx context.Context, sender *store.Actor, recipient *store.Actor, outbound *store.Note, directlyAddressed bool) {
+	if !directlyAddressed {
+		return
+	}
 	var sponsor *store.Sponsor
 	if recipient.SponsorID != "" {
 		sponsor, _ = s.Store.GetSponsorByID(ctx, recipient.SponsorID)
@@ -963,13 +1074,14 @@ func (s *Service) emitLocalNoteWebhook(ctx context.Context, sender *store.Actor,
 	webhookPayload := map[string]any{
 		"recipient_handle":         s.Cfg.FullHandle(recipient.Handle),
 		"note_id":                  outbound.URI,
+		"conversation_uri":         outbound.ConversationURI,
 		"sender_handle":            s.Cfg.FullHandle(sender.Handle),
 		"sender_uri":               outbound.ActorURI,
 		"sender_name":              sender.DisplayName,
 		"sender_is_bot":            sender.Kind == "agent",
 		"trust_tier":               "local",
 		"signature_verified":       true,
-		"untrusted_remote_content": true,
+		"untrusted_remote_content": false,
 		"directly_addressed":       directlyAddressed,
 		"visibility":               outbound.Visibility,
 		"in_reply_to":              outbound.InReplyToURI,
@@ -1040,6 +1152,20 @@ func (s *Service) SendFollow(ctx context.Context, actor *store.Actor, targetHand
 	ra, err := s.ResolveRemoteHandle(ctx, uHandle, domain)
 	if err != nil {
 		return nil, err
+	}
+	if dp, dErr := s.Store.GetDomainPolicy(ctx, ra.Domain); dErr == nil && dp.Action == "block" {
+		return nil, fmt.Errorf("%w: domain_blocked:%s", governance.ErrForbidden, ra.Domain)
+	}
+	if _, rd := splitHandle(ra.Handle); rd != "" && !strings.EqualFold(rd, ra.Domain) {
+		if dp, dErr := s.Store.GetDomainPolicy(ctx, rd); dErr == nil && dp.Action == "block" {
+			return nil, fmt.Errorf("%w: domain_blocked:%s", governance.ErrForbidden, rd)
+		}
+	}
+	if s.isRemoteActorBlocked(ctx, ra) {
+		return nil, fmt.Errorf("%w: remote_actor_blocked:%s", governance.ErrForbidden, ra.Handle)
+	}
+	if actor.Kind == "agent" && HandleBlockedOrSandboxed(actor, ra) {
+		return nil, fmt.Errorf("%w: handle_blocked_or_sandboxed:%s", governance.ErrForbidden, ra.Handle)
 	}
 	actID := fmt.Sprintf("%s/activities/follow/%s", s.Cfg.BaseURL(), uuid.NewString())
 	if err := s.Store.UpsertFollow(ctx, &store.Follow{
@@ -1536,15 +1662,16 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	}
 
 	// Resolve remote actor & verify signature (with 1 forced key refresh on mismatch).
-	remoteActor, err := s.resolveKeyOwner(ctx, parsedSig.KeyID, false)
+	allowTombstone := actType == "Delete"
+	remoteActor, err := s.resolveKeyOwner(ctx, parsedSig.KeyID, false, allowTombstone)
 	if err != nil {
-		gone := isGoneStatus(err)
+		tombstoned := isTombstonedStatus(err)
 		ttl := time.Minute
-		if gone {
+		if tombstoned {
 			ttl = 24 * time.Hour
 		}
-		s.storeFailedKey(parsedSig.KeyID, failedKeyEntry{until: time.Now().Add(ttl), tombstoned: gone})
-		if gone && actType == "Delete" {
+		s.storeFailedKey(parsedSig.KeyID, failedKeyEntry{until: time.Now().Add(ttl), tombstoned: tombstoned})
+		if tombstoned && actType == "Delete" {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
@@ -1553,22 +1680,14 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 	}
 	// Per-remote-actor blocklist (checked before crypto; static DB read).
 	// Check both the cached handle and (for split-domain actors) the canonical host handle.
-	if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remoteActor.URI, remoteActor.Handle); blocked {
+	if s.isRemoteActorBlocked(ctx, remoteActor) {
 		s.rejectInbox(ctx, w, r, http.StatusForbidden, "actor_blocked", "actor blocked", "remote_host", keyHost, "remote", remoteActor.URI, "activity_type", actType)
 		return
-	}
-	if remoteActor.Domain != "" && remoteActor.Handle != "" {
-		if u, d := splitHandle(remoteActor.Handle); u != "" && !strings.EqualFold(d, remoteActor.Domain) {
-			if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remoteActor.URI, "@"+u+"@"+remoteActor.Domain); blocked {
-				s.rejectInbox(ctx, w, r, http.StatusForbidden, "actor_blocked", "actor blocked", "remote_host", keyHost, "remote", remoteActor.URI, "activity_type", actType)
-				return
-			}
-		}
 	}
 	pubKey, err := crypto.ParseRSAPublicKey(remoteActor.PublicKeyPEM)
 	if err != nil || crypto.VerifyRequestSignature(r, body, parsedSig, pubKey, time.Now().UTC()) != nil {
 		// Retry once with forced refresh in case remote actor rotated keys.
-		remoteActor, err = s.resolveKeyOwner(ctx, parsedSig.KeyID, true)
+		remoteActor, err = s.resolveKeyOwner(ctx, parsedSig.KeyID, true, allowTombstone)
 		if err != nil {
 			s.rejectInbox(ctx, w, r, http.StatusUnauthorized, "key_refresh_failed", "signature verification failed", "remote_host", keyHost, "key_id", parsedSig.KeyID, "activity_type", actType, "error", err.Error())
 			return
@@ -1616,6 +1735,9 @@ func (s *Service) HandleInbox(w http.ResponseWriter, r *http.Request, targetHand
 		_, _ = h.Write([]byte("\n"))
 		_, _ = h.Write(body)
 		dedupID = "anon:" + hex.EncodeToString(h.Sum(nil))
+	}
+	if targetHandle != "" {
+		dedupID = strings.ToLower(targetHandle) + "|" + dedupID
 	}
 
 	var item *store.InboxItem
@@ -1880,7 +2002,7 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 	}
 	hopCount := 0
 	if remote.IsBot {
-		hopCount = 1 + s.botChainLength(ctx, inReplyTo)
+		hopCount = 1 + s.botChainLength(ctx, "", inReplyTo)
 	}
 
 	// Collect all targeted local actors (from targetHandle, object/activity to/cc/bto/bcc, and Mention tags).
@@ -1939,18 +2061,29 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 		}
 	}
 
-	conversationURI := extractFirstIRI(obj["context"])
-	if conversationURI == "" {
-		conversationURI = extractFirstIRI(obj["conversation"])
-	}
-	if conversationURI == "" && parent != nil && parent.ConversationURI != "" {
+	var conversationURI string
+	if parent != nil && parent.ConversationURI != "" {
 		conversationURI = parent.ConversationURI
-	}
-	if conversationURI == "" && inReplyTo != "" {
-		conversationURI = inReplyTo
-	}
-	if conversationURI == "" {
-		conversationURI = noteURI
+	} else {
+		rawConv := extractFirstIRI(obj["context"])
+		if rawConv == "" {
+			rawConv = extractFirstIRI(obj["conversation"])
+		}
+		if parent == nil && inReplyTo == "" {
+			if rawConv != "" && conversationMatchesAuthority(rawConv, remote) {
+				conversationURI = rawConv
+			} else {
+				conversationURI = noteURI
+			}
+		} else {
+			if rawConv != "" {
+				conversationURI = rawConv
+			} else if inReplyTo != "" {
+				conversationURI = inReplyTo
+			} else {
+				conversationURI = noteURI
+			}
+		}
 	}
 
 	for _, recip := range recipients {
@@ -2001,35 +2134,38 @@ func (s *Service) handleInboundCreate(ctx context.Context, remote *store.RemoteA
 			return err
 		}
 
-		var sponsor *store.Sponsor
-		if recip.SponsorID != "" {
-			sponsor, _ = s.Store.GetSponsorByID(ctx, recip.SponsorID)
+		if directlyAddressed {
+			var sponsor *store.Sponsor
+			if recip.SponsorID != "" {
+				sponsor, _ = s.Store.GetSponsorByID(ctx, recip.SponsorID)
+			}
+			webhookPayload := map[string]any{
+				"recipient_handle":         s.Cfg.FullHandle(recip.Handle),
+				"note_id":                  noteURI,
+				"conversation_uri":         conversationURI,
+				"sender_handle":            remote.Handle,
+				"sender_uri":               remote.URI,
+				"sender_name":              remote.DisplayName,
+				"sender_is_bot":            remote.IsBot,
+				"trust_tier":               trustTier,
+				"signature_verified":       true,
+				"untrusted_remote_content": true,
+				"directly_addressed":       directlyAddressed,
+				"visibility":               vis,
+				"in_reply_to":              inReplyTo,
+				"bot_hop_count":            hopCount,
+				"summary_cw":               summaryCW,
+				"content_text":             plainText,
+				"created_at":               note.CreatedAt.Format(time.RFC3339),
+			}
+			if len(inboundMentions) > 0 {
+				webhookPayload["mentions"] = inboundMentions
+			}
+			if len(inboundAtts) > 0 {
+				webhookPayload["attachments"] = inboundAtts
+			}
+			_ = s.Webhooks.Emit(ctx, recip, sponsor, "note.received", webhookPayload)
 		}
-		webhookPayload := map[string]any{
-			"recipient_handle":         s.Cfg.FullHandle(recip.Handle),
-			"note_id":                  noteURI,
-			"sender_handle":            remote.Handle,
-			"sender_uri":               remote.URI,
-			"sender_name":              remote.DisplayName,
-			"sender_is_bot":            remote.IsBot,
-			"trust_tier":               trustTier,
-			"signature_verified":       true,
-			"untrusted_remote_content": true,
-			"directly_addressed":       directlyAddressed,
-			"visibility":               vis,
-			"in_reply_to":              inReplyTo,
-			"bot_hop_count":            hopCount,
-			"summary_cw":               summaryCW,
-			"content_text":             plainText,
-			"created_at":               note.CreatedAt.Format(time.RFC3339),
-		}
-		if len(inboundMentions) > 0 {
-			webhookPayload["mentions"] = inboundMentions
-		}
-		if len(inboundAtts) > 0 {
-			webhookPayload["attachments"] = inboundAtts
-		}
-		_ = s.Webhooks.Emit(ctx, recip, sponsor, "note.received", webhookPayload)
 	}
 	return nil
 }
@@ -2229,7 +2365,7 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 		return nil, err
 	}
 	if statusCode == http.StatusGone {
-		return nil, fmt.Errorf("webfinger %s returned HTTP 410 Gone", wfURL)
+		return nil, &httpStatusError{URL: wfURL, StatusCode: http.StatusGone}
 	}
 	if statusCode != http.StatusOK && statusCode < 500 {
 		// Split-domain servers (e.g. @user@example.com hosted at social.example.com) often
@@ -2247,7 +2383,7 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 		}
 	}
 	if statusCode != http.StatusOK {
-		return nil, fmt.Errorf("webfinger %s returned HTTP %d", wfURL, statusCode)
+		return nil, &httpStatusError{URL: wfURL, StatusCode: statusCode}
 	}
 
 	var jrd struct {
@@ -2277,12 +2413,17 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 	}
 
 	// Preserve the authoritative split-domain WebFinger handle (e.g. @alice@example.com when
-	// actorURI lives on ap.example.com), but ONLY if the actor's own host confirms that handle.
+	// actorURI lives on ap.example.com), but ONLY if both the account domain and actor host agree.
 	// This prevents an unrelated domain from poisoning another server's cached RemoteActor handle.
 	targetUser := username
+	var subjectUser, subjectDomain string
 	if subj := strings.TrimSpace(jrd.Subject); strings.HasPrefix(strings.ToLower(subj), "acct:") {
-		if su, sd := splitHandle(strings.TrimPrefix(subj, "acct:")); su != "" && strings.EqualFold(sd, punyDomain) {
-			targetUser = su
+		if su, sd := splitHandle(strings.TrimPrefix(subj, "acct:")); su != "" && sd != "" {
+			subjectUser = su
+			subjectDomain = punycodeHostPort(sd)
+			if strings.EqualFold(subjectDomain, punyDomain) {
+				targetUser = su
+			}
 		}
 	}
 	expectedAcct := strings.ToLower(fmt.Sprintf("acct:%s@%s", targetUser, punyDomain))
@@ -2295,29 +2436,38 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 				confirmURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
 					au.Scheme, au.Host, url.QueryEscape(expectedAcct))
 				if s.allowedWebFingerURL(confirmURL) {
-					if cData, cStatus, cErr := s.fetchWebFingerJRD(ctx, confirmURL); cErr == nil && cStatus == http.StatusOK {
-						var cJRD struct {
-							Subject string `json:"subject"`
-							Links   []struct {
-								Rel  string `json:"rel"`
-								Type string `json:"type"`
-								Href string `json:"href"`
-							} `json:"links"`
-						}
-						if json.Unmarshal(cData, &cJRD) == nil && strings.EqualFold(strings.TrimSpace(cJRD.Subject), expectedAcct) {
-							for _, l := range cJRD.Links {
-								if l.Rel == "self" && (strings.Contains(l.Type, "activity+json") || strings.Contains(l.Type, "ld+json")) && l.Href == ra.URI {
-									confirmed = true
-									break
-								}
-							}
-						}
-					}
+					confirmed = s.confirmWebFingerSelfLink(ctx, confirmURL, expectedAcct, ra.URI)
 				}
 			}
 		}
 		if !confirmed {
 			return nil, fmt.Errorf("cross-domain webfinger %s -> %s not confirmed by actor host %s", authoritativeHandle, ra.URI, ra.Domain)
+		}
+	} else if subjectUser != "" && subjectDomain != "" && !strings.EqualFold(subjectDomain, punyDomain) {
+		// Actor's own host returned a split-domain jrd.Subject (e.g. resolving @alice@ap.example.com
+		// returned subject acct:alice@example.com). Adopt it if subjectDomain confirms it via WebFinger
+		// or host-meta delegation.
+		subjScheme := "https"
+		if s.Cfg.AllowPrivateFederation && (strings.HasPrefix(subjectDomain, "127.0.0.1") || strings.HasPrefix(subjectDomain, "localhost")) {
+			subjScheme = "http"
+		}
+		subjAcct := strings.ToLower(fmt.Sprintf("acct:%s@%s", subjectUser, subjectDomain))
+		subjWFURL := fmt.Sprintf("%s://%s/.well-known/webfinger?resource=%s",
+			subjScheme, subjectDomain, url.QueryEscape(subjAcct))
+		confirmed := false
+		if s.allowedWebFingerURL(subjWFURL) {
+			confirmed = s.confirmWebFingerSelfLink(ctx, subjWFURL, subjAcct, ra.URI)
+		}
+		if !confirmed {
+			if tmpl, hmErr := s.discoverWebFingerTemplate(ctx, subjScheme, subjectDomain); hmErr == nil && tmpl != "" {
+				delegatedURL := strings.ReplaceAll(tmpl, "{uri}", url.QueryEscape(subjAcct))
+				if delegatedURL != subjWFURL && s.allowedWebFingerURL(delegatedURL) {
+					confirmed = s.confirmWebFingerSelfLink(ctx, delegatedURL, subjAcct, ra.URI)
+				}
+			}
+		}
+		if confirmed {
+			authoritativeHandle = strings.ToLower(fmt.Sprintf("@%s@%s", subjectUser, subjectDomain))
 		}
 	}
 	if ra.Handle != authoritativeHandle {
@@ -2325,6 +2475,33 @@ func (s *Service) ResolveRemoteHandle(ctx context.Context, username, domain stri
 		_ = s.Store.UpsertRemoteActor(ctx, ra)
 	}
 	return ra, nil
+}
+
+func (s *Service) confirmWebFingerSelfLink(ctx context.Context, wfURL, expectedAcct, actorURI string) bool {
+	cData, cStatus, cErr := s.fetchWebFingerJRD(ctx, wfURL)
+	if cErr != nil || cStatus != http.StatusOK {
+		return false
+	}
+	var cJRD struct {
+		Subject string `json:"subject"`
+		Links   []struct {
+			Rel  string `json:"rel"`
+			Type string `json:"type"`
+			Href string `json:"href"`
+		} `json:"links"`
+	}
+	if json.Unmarshal(cData, &cJRD) != nil {
+		return false
+	}
+	if subj := strings.TrimSpace(cJRD.Subject); subj != "" && !strings.EqualFold(subj, expectedAcct) {
+		return false
+	}
+	for _, l := range cJRD.Links {
+		if l.Rel == "self" && (strings.Contains(l.Type, "activity+json") || strings.Contains(l.Type, "ld+json")) && l.Href == actorURI {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) fetchWebFingerJRD(ctx context.Context, wfURL string) ([]byte, int, error) {
@@ -2414,7 +2591,7 @@ func punycodeHostPort(domain string) string {
 	return strings.ToLower(net.JoinHostPort(ascii, port))
 }
 
-func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefresh bool) (*store.RemoteActor, error) {
+func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefresh, allowTombstone bool) (*store.RemoteActor, error) {
 	if !forceRefresh {
 		if ra, err := s.Store.GetRemoteActorByKeyID(ctx, keyID); err == nil && ra.PublicKeyPEM != "" {
 			return ra, nil
@@ -2426,9 +2603,15 @@ func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefres
 	}
 	// Fragment-style key IDs are "<actor>#main-key" (serving the full actor document with "inbox");
 	// path-style key IDs are "<actor>/main-key" (which may serve a standalone key document whose owner is the actor).
-	doc, finalURL, err := s.fetchJSON(ctx, keyDocURI)
+	doc, finalURL, statusCode, err := s.fetchJSONWithStatus(ctx, keyDocURI, allowTombstone)
 	if err != nil {
 		return nil, err
+	}
+	if statusCode == http.StatusGone {
+		if ra, ok := parseTombstoneKeyOwner(keyDocURI, keyID, doc, finalURL); ok {
+			return ra, nil
+		}
+		return nil, &httpStatusError{URL: keyDocURI, StatusCode: http.StatusGone}
 	}
 	var ra *store.RemoteActor
 	if _, hasInbox := doc["inbox"]; hasInbox {
@@ -2456,6 +2639,43 @@ func (s *Service) resolveKeyOwner(ctx context.Context, keyID string, forceRefres
 		return nil, fmt.Errorf("actor %s does not publish key %s", ra.URI, keyID)
 	}
 	return ra, nil
+}
+
+func parseTombstoneKeyOwner(keyDocURI, keyID string, doc map[string]any, finalURL string) (*store.RemoteActor, bool) {
+	if doc == nil || !slices.Contains(objectTypes(doc["type"]), "Tombstone") {
+		return nil, false
+	}
+	id, _ := doc["id"].(string)
+	if id == "" {
+		id = keyDocURI
+	}
+	if sameHost(id, finalURL) != nil || sameHost(keyID, id) != nil {
+		return nil, false
+	}
+	pk, ok := doc["publicKey"].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	pubKeyID, _ := pk["id"].(string)
+	pubKeyPEM, _ := pk["publicKeyPem"].(string)
+	owner, _ := pk["owner"].(string)
+	if pubKeyID != keyID || strings.TrimSpace(pubKeyPEM) == "" {
+		return nil, false
+	}
+	if owner != "" && owner != id {
+		return nil, false
+	}
+	u, _ := url.Parse(id)
+	dom := ""
+	if u != nil {
+		dom = u.Host
+	}
+	return &store.RemoteActor{
+		URI:          id,
+		Domain:       dom,
+		PublicKeyID:  pubKeyID,
+		PublicKeyPEM: pubKeyPEM,
+	}, true
 }
 
 // FetchRemoteActor fetches and caches a remote ActivityPub actor JSON-LD document.
@@ -3231,47 +3451,105 @@ func ReadBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 // fetchJSON GETs an ActivityPub JSON document (signed with a local actor's RSA key when available,
 // required by Authorized-Fetch servers) and returns it with the final URL after redirects.
 func (s *Service) fetchJSON(ctx context.Context, uri string) (map[string]any, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Accept", "application/activity+json, application/ld+json")
-	req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
-	s.signOutboundGet(ctx, req)
-	resp, err := s.Client.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusGone {
-			slog.WarnContext(ctx, "remote activitypub fetch failed",
-				"uri", uri,
-				"status", resp.StatusCode,
-				"content_type", resp.Header.Get("Content-Type"),
-			)
+	doc, finalURL, _, err := s.fetchJSONWithStatus(ctx, uri, false)
+	return doc, finalURL, err
+}
+
+func (s *Service) fetchJSONWithStatus(ctx context.Context, uri string, allow410 bool) (map[string]any, string, int, error) {
+	const maxRedirects = 5
+	requireHTTPS := s.Cfg != nil && !s.Cfg.AllowPrivateFederation && s.Cfg.Scheme == "https"
+	client := s.noRedirectClient
+	if client == nil {
+		if s.Client != nil {
+			c := *s.Client
+			c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			client = &c
+		} else {
+			client = httpclient.NewSafeClient(httpclient.Options{
+				Timeout:      15 * time.Second,
+				AllowPrivate: s.Cfg != nil && s.Cfg.AllowPrivateFederation,
+				RequireHTTPS: requireHTTPS,
+				NoRedirects:  true,
+			})
 		}
-		return nil, "", &httpStatusError{URL: uri, StatusCode: resp.StatusCode}
 	}
-	body, err := httpclient.ReadBounded(resp.Body, 512<<10)
-	if err != nil {
-		slog.WarnContext(ctx, "remote activitypub fetch body read failed",
-			"uri", uri,
-			"content_type", resp.Header.Get("Content-Type"),
-			"error", err.Error(),
-		)
-		return nil, "", err
+
+	currentURL := uri
+	for hop := 0; hop <= maxRedirects; hop++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, currentURL, nil)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		req.Header.Set("Accept", "application/activity+json, application/ld+json")
+		req.Header.Set("User-Agent", fmt.Sprintf("AegisPub/1.0 (+%s)", s.Cfg.BaseURL()))
+		s.signOutboundGet(ctx, req)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, "", 0, err
+		}
+
+		switch resp.StatusCode {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			_ = resp.Body.Close()
+			if loc == "" {
+				return nil, "", resp.StatusCode, &httpStatusError{URL: currentURL, StatusCode: resp.StatusCode}
+			}
+			if hop == maxRedirects {
+				return nil, "", resp.StatusCode, errors.New("ssrf: too many redirects")
+			}
+			nextURL, err := req.URL.Parse(loc)
+			if err != nil {
+				return nil, "", resp.StatusCode, fmt.Errorf("invalid redirect location %q: %w", loc, err)
+			}
+			if nextURL.Scheme != "http" && nextURL.Scheme != "https" {
+				return nil, "", resp.StatusCode, fmt.Errorf("ssrf: redirect to unsupported scheme %q blocked", nextURL.Scheme)
+			}
+			if requireHTTPS && nextURL.Scheme != "https" {
+				return nil, "", resp.StatusCode, fmt.Errorf("ssrf: redirect to non-https scheme %q blocked", nextURL.Scheme)
+			}
+			currentURL = nextURL.String()
+			continue
+		}
+
+		body, readErr := httpclient.ReadBounded(resp.Body, 512<<10)
+		_ = resp.Body.Close()
+		status := resp.StatusCode
+		if status != http.StatusOK && !(allow410 && status == http.StatusGone) {
+			if status != http.StatusNotFound && status != http.StatusGone {
+				slog.WarnContext(ctx, "remote activitypub fetch failed",
+					"uri", currentURL,
+					"status", status,
+					"content_type", resp.Header.Get("Content-Type"),
+				)
+			}
+			return nil, "", status, &httpStatusError{URL: currentURL, StatusCode: status}
+		}
+		if readErr != nil {
+			slog.WarnContext(ctx, "remote activitypub fetch body read failed",
+				"uri", currentURL,
+				"content_type", resp.Header.Get("Content-Type"),
+				"error", readErr.Error(),
+			)
+			return nil, "", status, readErr
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(body, &doc); err != nil {
+			if status == http.StatusGone {
+				return nil, "", status, &httpStatusError{URL: currentURL, StatusCode: status}
+			}
+			slog.WarnContext(ctx, "remote activitypub fetch invalid json",
+				"uri", currentURL,
+				"content_type", resp.Header.Get("Content-Type"),
+				"error", err.Error(),
+			)
+			return nil, "", status, err
+		}
+		return doc, resp.Request.URL.String(), status, nil
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
-		slog.WarnContext(ctx, "remote activitypub fetch invalid json",
-			"uri", uri,
-			"content_type", resp.Header.Get("Content-Type"),
-			"error", err.Error(),
-		)
-		return nil, "", err
-	}
-	return doc, resp.Request.URL.String(), nil
+	return nil, "", 0, errors.New("ssrf: too many redirects")
 }
 
 // InvalidateSigningKeyCache clears the cached outbound HTTP Signature key so rotated,
@@ -3280,6 +3558,7 @@ func (s *Service) InvalidateSigningKeyCache() {
 	s.outboundSignMu.Lock()
 	s.outboundActorID = ""
 	s.outboundKeyID = ""
+	s.outboundPubPEM = ""
 	s.outboundKey = nil
 	s.outboundKeyExp = time.Time{}
 	s.outboundSignMu.Unlock()
@@ -3293,15 +3572,14 @@ func (s *Service) signOutboundGet(ctx context.Context, req *http.Request) {
 	}
 	now := time.Now().UTC()
 	s.outboundSignMu.RLock()
-	actorID, keyID, key, exp := s.outboundActorID, s.outboundKeyID, s.outboundKey, s.outboundKeyExp
+	actorID, keyID, pubPEM, key, exp := s.outboundActorID, s.outboundKeyID, s.outboundPubPEM, s.outboundKey, s.outboundKeyExp
 	s.outboundSignMu.RUnlock()
 
-	if key != nil && keyID != "" && now.Before(exp) {
-		stillActive := actorID == ""
-		if actorID != "" {
-			if a, err := s.Store.GetActorByID(ctx, actorID); err == nil && a != nil && a.Status == "active" && a.PublicKeyURI == keyID {
-				stillActive = true
-			}
+	if key != nil && actorID != "" && keyID != "" && now.Before(exp) {
+		stillActive := false
+		if a, err := s.Store.GetActorByID(ctx, actorID); err == nil && a != nil &&
+			a.Status == "active" && a.PublicKeyURI == keyID && a.RSAPublicKeyPEM == pubPEM {
+			stillActive = true
 		}
 		if stillActive {
 			_ = crypto.SignRequest(req, nil, keyID, key, now)
@@ -3329,11 +3607,69 @@ func (s *Service) signOutboundGet(ctx context.Context, req *http.Request) {
 	s.outboundSignMu.Lock()
 	s.outboundActorID = actor.ID
 	s.outboundKeyID = actor.PublicKeyURI
+	s.outboundPubPEM = actor.RSAPublicKeyPEM
 	s.outboundKey = privKey
 	s.outboundKeyExp = now.Add(5 * time.Minute)
 	s.outboundSignMu.Unlock()
 
 	_ = crypto.SignRequest(req, nil, actor.PublicKeyURI, privKey, now)
+}
+
+func (s *Service) isRemoteActorBlocked(ctx context.Context, remote *store.RemoteActor) bool {
+	if remote == nil {
+		return false
+	}
+	if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remote.URI, remote.Handle); blocked {
+		return true
+	}
+	if remote.Domain != "" && remote.Handle != "" {
+		if u, d := splitHandle(remote.Handle); u != "" && !strings.EqualFold(d, remote.Domain) {
+			if blocked, _ := s.Store.IsRemoteActorBlocked(ctx, remote.URI, "@"+u+"@"+remote.Domain); blocked {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func conversationMatchesAuthority(convURI string, remote *store.RemoteActor) bool {
+	if convURI == "" || remote == nil {
+		return false
+	}
+	allowedDomain := func(cand string) bool {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return false
+		}
+		if remote.Domain != "" && strings.EqualFold(cand, remote.Domain) {
+			return true
+		}
+		if _, handleDom := splitHandle(remote.Handle); handleDom != "" && strings.EqualFold(cand, handleDom) {
+			return true
+		}
+		return false
+	}
+	lower := strings.ToLower(convURI)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		u, err := url.Parse(convURI)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return allowedDomain(u.Host)
+	}
+	if strings.HasPrefix(lower, "tag:") {
+		rest := convURI[4:]
+		comma := strings.IndexByte(rest, ',')
+		if comma <= 0 {
+			return false
+		}
+		authority := rest[:comma]
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			authority = authority[at+1:]
+		}
+		return allowedDomain(authority)
+	}
+	return false
 }
 
 // sameHost returns an error unless both URIs parse and share the same host (including port).
